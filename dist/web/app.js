@@ -23196,22 +23196,31 @@ function editable2(tab) {
   const connection = connectionFor(tab);
   return !connection?.readOnly && tab.columns.some((column) => column.key === "PK");
 }
+function sameCellValue(a, b) {
+  const left = a === void 0 ? null : a;
+  const right = b === void 0 ? null : b;
+  if (left === null || right === null) return left === right;
+  return String(left) === String(right);
+}
 function editCell(tab, rowIndex, column, value) {
   const name2 = tab.columns[column]?.name;
   if (!name2) return;
   const tempId = rowTempId(tab, rowIndex);
   const resultRows = tab.result?.rows ?? [];
   const original = resultRows[rowIndex] ?? [];
-  const values = columnMap(tab, original);
-  values[name2] = value === "" ? null : value;
-  const key = {};
-  for (const pk of pkColumns(tab)) key[pk] = values[pk] ?? null;
+  const originalValues = columnMap(tab, original);
   const existing = tab.drafts.get(tempId);
-  if (existing) {
-    existing.values[name2] = values[name2];
-  } else {
-    tab.drafts.set(tempId, { tempId, kind: "update", key, values });
+  const values = existing ? { ...existing.values } : { ...originalValues };
+  values[name2] = value === "" ? null : value;
+  const changed = Object.keys(originalValues).some((columnName) => !sameCellValue(originalValues[columnName], values[columnName]));
+  if (!changed) {
+    tab.drafts.delete(tempId);
+    renderStatus();
+    return;
   }
+  const key = {};
+  for (const pk of pkColumns(tab)) key[pk] = originalValues[pk] ?? null;
+  tab.drafts.set(tempId, { tempId, kind: "update", key, values });
   renderStatus();
 }
 function addRow(tab) {

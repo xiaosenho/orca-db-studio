@@ -8,9 +8,13 @@ import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOption
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
 
-type ColumnRow = {
+type TableRow = {
   TABLE_NAME: string
   TABLE_TYPE: string
+}
+
+type ColumnRow = {
+  TABLE_NAME: string
   COLUMN_NAME: string
   COLUMN_TYPE: string
   IS_NULLABLE: string
@@ -54,26 +58,35 @@ export class MysqlDriver implements DatabaseDriver {
   }
 
   async listTables(schema: string): Promise<TableInfo[]> {
-    const [result] = await this.requireConnection().query(
-      `SELECT t.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, ` +
-      `c.COLUMN_COMMENT, c.COLUMN_DEFAULT, c.EXTRA ` +
-      `FROM information_schema.TABLES t ` +
-      `JOIN information_schema.COLUMNS c ` +
-      `  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME ` +
-      `WHERE t.TABLE_SCHEMA = ? ORDER BY t.TABLE_NAME, c.ORDINAL_POSITION`,
+    const connection = this.requireConnection()
+    // Joining information_schema.TABLES and COLUMNS is extremely slow on some MySQL 5.7
+    // servers (several seconds); two single-table queries against COLUMNS/TABLES are ~40ms.
+    const [tableResult] = await connection.query(
+      `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES ` +
+      `WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`,
       [schema]
     )
-    const rows = result as unknown as ColumnRow[]
+    const tableRows = tableResult as unknown as TableRow[]
+    const [columnResult] = await connection.query(
+      `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT, ` +
+      `COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS ` +
+      `WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+      [schema]
+    )
+    const columnRows = columnResult as unknown as ColumnRow[]
     const tables = new Map<string, TableInfo>()
-    for (const row of rows) {
+    for (const row of tableRows) {
+      tables.set(row.TABLE_NAME, {
+        schema,
+        name: row.TABLE_NAME,
+        kind: row.TABLE_TYPE === 'VIEW' ? 'view' : 'table',
+        columns: []
+      })
+    }
+    for (const row of columnRows) {
       let table = tables.get(row.TABLE_NAME)
       if (!table) {
-        table = {
-          schema,
-          name: row.TABLE_NAME,
-          kind: row.TABLE_TYPE === 'VIEW' ? 'view' : 'table',
-          columns: []
-        }
+        table = { schema, name: row.TABLE_NAME, kind: 'table', columns: [] }
         tables.set(row.TABLE_NAME, table)
       }
       const column: ColumnInfo = {

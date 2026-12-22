@@ -561,22 +561,32 @@ function editable(tab: Tab): boolean {
   return !connection?.readOnly && tab.columns.some((column) => column.key === 'PK')
 }
 
+function sameCellValue(a: Cell | undefined, b: Cell | undefined): boolean {
+  const left = a === undefined ? null : a
+  const right = b === undefined ? null : b
+  if (left === null || right === null) return left === right
+  return String(left) === String(right)
+}
+
 function editCell(tab: TableTab, rowIndex: number, column: number, value: string): void {
   const name = tab.columns[column]?.name
   if (!name) return
   const tempId = rowTempId(tab, rowIndex)
   const resultRows = tab.result?.rows ?? []
   const original = resultRows[rowIndex] ?? []
-  const values = columnMap(tab, original)
-  values[name] = value === '' ? null : value
-  const key: Record<string, Cell> = {}
-  for (const pk of pkColumns(tab)) key[pk] = values[pk] ?? null
+  const originalValues = columnMap(tab, original)
   const existing = tab.drafts.get(tempId)
-  if (existing) {
-    existing.values[name] = values[name]
-  } else {
-    tab.drafts.set(tempId, { tempId, kind: 'update', key, values })
+  const values: Record<string, Cell> = existing ? { ...existing.values } : { ...originalValues }
+  values[name] = value === '' ? null : value
+  const changed = Object.keys(originalValues).some((columnName) => !sameCellValue(originalValues[columnName], values[columnName]))
+  if (!changed) {
+    tab.drafts.delete(tempId)
+    renderStatus()
+    return
   }
+  const key: Record<string, Cell> = {}
+  for (const pk of pkColumns(tab)) key[pk] = originalValues[pk] ?? null
+  tab.drafts.set(tempId, { tempId, kind: 'update', key, values })
   renderStatus()
 }
 
