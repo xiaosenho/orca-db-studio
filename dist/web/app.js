@@ -22796,6 +22796,8 @@ var state = {
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
 var persist = null;
+var pendingWorkbench = null;
+var saveTimer = 0;
 var confirmAction = null;
 var uiReady = false;
 var lastIntentId = "";
@@ -22944,33 +22946,49 @@ async function boot() {
   });
   await loadPinnedDatabases();
   await loadConnections();
-  const editorDocument = orca.document && typeof orca.document.session === "function" ? orca.document : null;
+  const editorDocument = orca.document ?? null;
   await loadHistory();
-  if (editorDocument) {
+  let savedFile = null;
+  try {
+    const answer = await request("db.workbench.load");
+    if (answer.file) savedFile = normalizeWorkbench(answer.file);
+  } catch {
+  }
+  if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === "function") {
     try {
-      const session = await editorDocument.session({
-        decode: (content2) => content2.kind === "text" ? safeParse(content2.text) : emptyFile(),
-        encode: (value) => ({ kind: "text", text: JSON.stringify(value, null, 2) }),
-        merge: (base2, outside, mine) => mergeWorkbench(base2, outside, mine),
-        debounceMs: 300
-      });
-      persist = (value) => session.change(value);
-      session.onReplace((value) => {
-        applyWorkbenchFile(value);
-        for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, tab.offset);
-        renderAll();
-      });
-      applyWorkbenchFile(session.value);
-      for (const tab of state.tabs) {
-        if (tab.kind === "table") void loadTable(tab, tab.offset);
-        else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
-          void loadQueryTabContext(tab, tab.schema || state.activeSchema);
-        }
+      const document2 = await editorDocument.get();
+      if (document2.content.kind === "text") {
+        const parsed = safeParse(document2.content.text);
+        if (parsed.tabs.length > 0) savedFile = parsed;
       }
-    } catch (error) {
-      toast(`\u7F16\u8F91\u5668\u6587\u6863\u540C\u6B65\u5931\u8D25\uFF1A${message(error)}`, "error");
+    } catch {
     }
   }
+  const initialFile = savedFile ?? emptyFile();
+  persist = (value) => {
+    pendingWorkbench = value;
+    if (saveTimer) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => {
+      const next = pendingWorkbench;
+      pendingWorkbench = null;
+      if (next) void request("db.workbench.save", { file: next }).catch(() => {
+      });
+    }, 250);
+  };
+  applyWorkbenchFile(initialFile);
+  for (const tab of state.tabs) {
+    if (tab.kind === "table") void loadTable(tab, tab.offset);
+    else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
+      void loadQueryTabContext(tab, tab.schema || state.activeSchema);
+    }
+  }
+  window.addEventListener("pagehide", () => {
+    if (!pendingWorkbench) return;
+    const file = pendingWorkbench;
+    pendingWorkbench = null;
+    void request("db.workbench.save", { file }).catch(() => {
+    });
+  });
   uiReady = true;
   try {
     const pending = await request("db.takeOpenIntent");
@@ -23065,16 +23083,11 @@ function safeParse(text) {
   }
   return emptyFile();
 }
-function mergeWorkbench(_base, outside, mine) {
-  const byId = /* @__PURE__ */ new Map();
-  for (const tab of outside.tabs) byId.set(tab.id, tab);
-  for (const tab of mine.tabs) byId.set(tab.id, tab);
-  return {
-    version: 1,
-    tabs: [...byId.values()],
-    activeTabId: mine.activeTabId ?? outside.activeTabId,
-    rowLimit: mine.rowLimit ?? outside.rowLimit
-  };
+function normalizeWorkbench(value) {
+  if (value && typeof value === "object" && Array.isArray(value.tabs)) {
+    return value;
+  }
+  return emptyFile();
 }
 function applyWorkbenchFile(file) {
   for (const handle of editors.values()) handle.destroy();

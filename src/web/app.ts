@@ -133,6 +133,8 @@ const state: State = {
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
 const editors = new Map<string, EditorHandle>()
 let persist: ((value: WorkbenchFile) => void) | null = null
+let pendingWorkbench: WorkbenchFile | null = null
+let saveTimer = 0
 let confirmAction: (() => void) | null = null
 let uiReady = false
 let lastIntentId = ''
@@ -298,35 +300,49 @@ async function boot(): Promise<void> {
 
   await loadPinnedDatabases()
   await loadConnections()
-  const editorDocument = orca.document && typeof orca.document.session === 'function' ? orca.document : null
+  const editorDocument = orca.document ?? null
   await loadHistory()
 
-  if (editorDocument) {
+  // Workbench tab state lives in per-workspace plugin storage. We only READ the
+  // .dbstudio document (for legacy state) and never edit it, so Orca never marks
+  // workbench.dbstudio dirty or asks to save on close.
+  let savedFile: WorkbenchFile | null = null
+  try {
+    const answer = await request('db.workbench.load')
+    if (answer.file) savedFile = normalizeWorkbench(answer.file)
+  } catch { /* fresh workspace */ }
+  if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === 'function') {
     try {
-      const session = await editorDocument.session<WorkbenchFile>({
-        decode: (content) => (content.kind === 'text' ? safeParse(content.text) : emptyFile()),
-        encode: (value) => ({ kind: 'text', text: JSON.stringify(value, null, 2) }),
-        merge: (base, outside, mine) => mergeWorkbench(base, outside, mine),
-        debounceMs: 300
-      })
-      persist = (value) => session.change(value)
-      session.onReplace((value) => {
-        applyWorkbenchFile(value)
-        for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, tab.offset)
-        renderAll()
-      })
-      applyWorkbenchFile(session.value)
-      for (const tab of state.tabs) {
-        if (tab.kind === 'table') void loadTable(tab, tab.offset)
-        else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
-          void loadQueryTabContext(tab, tab.schema || state.activeSchema)
-        }
+      const document = await editorDocument.get()
+      if (document.content.kind === 'text') {
+        const parsed = safeParse(document.content.text)
+        if (parsed.tabs.length > 0) savedFile = parsed
       }
-    } catch (error) {
-      // HTML panels do not have an editable document; fall back to a normal workbench pane.
-      toast(`编辑器文档同步失败：${message(error)}`, 'error')
+    } catch { /* no legacy document content */ }
+  }
+  const initialFile = savedFile ?? emptyFile()
+  persist = (value) => {
+    pendingWorkbench = value
+    if (saveTimer) window.clearTimeout(saveTimer)
+    saveTimer = window.setTimeout(() => {
+      const next = pendingWorkbench
+      pendingWorkbench = null
+      if (next) void request('db.workbench.save', { file: next as unknown }).catch(() => {})
+    }, 250)
+  }
+  applyWorkbenchFile(initialFile)
+  for (const tab of state.tabs) {
+    if (tab.kind === 'table') void loadTable(tab, tab.offset)
+    else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
+      void loadQueryTabContext(tab, tab.schema || state.activeSchema)
     }
   }
+  window.addEventListener('pagehide', () => {
+    if (!pendingWorkbench) return
+    const file = pendingWorkbench
+    pendingWorkbench = null
+    void request('db.workbench.save', { file: file as unknown }).catch(() => {})
+  })
 
   uiReady = true
   try {
@@ -427,6 +443,13 @@ function safeParse(text: string): WorkbenchFile {
     const value = JSON.parse(text) as WorkbenchFile
     if (value && Array.isArray(value.tabs)) return value
   } catch { /* a fresh .dbstudio file may be empty */ }
+  return emptyFile()
+}
+
+function normalizeWorkbench(value: unknown): WorkbenchFile {
+  if (value && typeof value === 'object' && Array.isArray((value as WorkbenchFile).tabs)) {
+    return value as WorkbenchFile
+  }
   return emptyFile()
 }
 

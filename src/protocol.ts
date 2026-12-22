@@ -245,6 +245,14 @@ declare module 'orca' {
     'db.history': {
       output: { entries: QueryHistoryEntry[] }
     }
+    'db.workbench.load': {
+      input?: { workspaceId?: string }
+      output: { file: unknown }
+    }
+    'db.workbench.save': {
+      input: { file: unknown; workspaceId?: string }
+      output: { ok: true }
+    }
     'db.pinnedDatabases.list': {
       output: { keys: string[] }
     }

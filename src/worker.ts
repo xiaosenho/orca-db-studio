@@ -135,6 +135,7 @@ const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects 
 const TABLE_CACHE_TTL = 60_000
 const PINNED_DATABASES_KEY = 'db-studio.pinnedDatabases'
 const ACTIVE_SCHEMAS_KEY = 'db-studio.activeSchemas'
+const WORKBENCH_KEY = 'db-studio.workbench'
 
 function emptyObjects(): SchemaObjects {
   return { procedures: [], functions: [], triggers: [], events: [] }
@@ -529,6 +530,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...(statements.length ? { sql: statements.map((statement) => statement.preview) } : {})
       }
     }
+  })
+
+  orca.panels.handle('db.workbench.load', async (rawInput) => {
+    const { storage } = await scopeFor(orca, rawInput)
+    const value = await storage.get(WORKBENCH_KEY)
+    return { file: value ?? null }
+  })
+
+  orca.panels.handle('db.workbench.save', async (rawInput) => {
+    const { storage } = await scopeFor(orca, rawInput)
+    const file = rawInput.file
+    if (!file || typeof file !== 'object' || !Array.isArray((file as { tabs?: unknown[] }).tabs)) {
+      throw new QueryError('Invalid workbench state.')
+    }
+    await storage.set(WORKBENCH_KEY, file)
+    return { ok: true as const }
   })
 
   orca.panels.handle('db.history', async (rawInput) => {
