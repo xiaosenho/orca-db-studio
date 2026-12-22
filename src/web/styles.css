@@ -330,8 +330,8 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   .toolbar-sep, .toolbar-conn { display: none; }
 }
 
-/* Below 700px the connection tree becomes an overlay drawer instead of squeezing the workbench. */
-@media (max-width: 700px) {
+/* Below 620px the connection tree becomes an overlay drawer instead of squeezing the workbench. */
+@media (max-width: 620px) {
   .sidebar {
     position: absolute; left: 0; top: 0; bottom: 0; z-index: 25;
     width: min(300px, 84vw) !important;

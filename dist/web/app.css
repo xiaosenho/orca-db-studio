@@ -1078,7 +1078,7 @@ button:disabled {
     display: none;
   }
 }
-@media (max-width: 700px) {
+@media (max-width: 620px) {
   .sidebar {
     position: absolute;
     left: 0;

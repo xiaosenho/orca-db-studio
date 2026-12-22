@@ -22847,7 +22847,7 @@ async function boot() {
   renderShell();
   bindEvents();
   state.editorMode = Boolean(orca.document);
-  if (window.innerWidth < 700) state.sidebarCollapsed = true;
+  if (window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
   orca.on("theme", () => {
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
@@ -22860,7 +22860,7 @@ async function boot() {
   });
   await loadConnections();
   const editorDocument = orca.document && typeof orca.document.session === "function" ? orca.document : null;
-  if (!editorDocument && state.tabs.length === 0) newQuery();
+  if (state.tabs.length === 0) newQuery();
   await loadHistory();
   if (editorDocument) {
     try {
@@ -23139,7 +23139,7 @@ function openTable(schema, name2) {
   void loadTable(table, 0);
 }
 function collapseDrawerIfNarrow() {
-  if (window.innerWidth < 700) {
+  if (window.innerWidth < 620) {
     state.sidebarCollapsed = true;
     applyLayout();
   }
@@ -23784,9 +23784,9 @@ function renderAll() {
 }
 function bindEvents() {
   const root = q("app");
-  let wasNarrow = window.innerWidth < 700;
+  let wasNarrow = window.innerWidth < 620;
   window.addEventListener("resize", () => {
-    const narrow = window.innerWidth < 700;
+    const narrow = window.innerWidth < 620;
     if (narrow !== wasNarrow) {
       wasNarrow = narrow;
       state.sidebarCollapsed = narrow;
