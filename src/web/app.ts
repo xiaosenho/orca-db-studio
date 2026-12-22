@@ -228,23 +228,30 @@ async function boot(): Promise<void> {
   })
 
   await loadConnections()
+  const editorDocument = orca.document && typeof orca.document.session === 'function' ? orca.document : null
+  if (!editorDocument && state.tabs.length === 0) newQuery()
   await loadHistory()
 
-  if (orca.document) {
-    const session = await orca.document.session<WorkbenchFile>({
-      decode: (content) => (content.kind === 'text' ? safeParse(content.text) : emptyFile()),
-      encode: (value) => ({ kind: 'text', text: JSON.stringify(value, null, 2) }),
-      merge: (base, outside, mine) => mergeWorkbench(base, outside, mine),
-      debounceMs: 300
-    })
-    persist = (value) => session.change(value)
-    session.onReplace((value) => {
-      applyWorkbenchFile(value)
+  if (editorDocument) {
+    try {
+      const session = await editorDocument.session<WorkbenchFile>({
+        decode: (content) => (content.kind === 'text' ? safeParse(content.text) : emptyFile()),
+        encode: (value) => ({ kind: 'text', text: JSON.stringify(value, null, 2) }),
+        merge: (base, outside, mine) => mergeWorkbench(base, outside, mine),
+        debounceMs: 300
+      })
+      persist = (value) => session.change(value)
+      session.onReplace((value) => {
+        applyWorkbenchFile(value)
+        for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+        renderAll()
+      })
+      applyWorkbenchFile(session.value)
       for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
-      renderAll()
-    })
-    applyWorkbenchFile(session.value)
-    for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+    } catch (error) {
+      // HTML panels do not have an editable document; fall back to a normal workbench pane.
+      toast(`编辑器文档同步失败：${message(error)}`, 'error')
+    }
   }
 
   if (state.tabs.length === 0) newQuery()
@@ -1723,4 +1730,9 @@ async function runTransfer(tab: TableTab, dialog: Extract<Dialog, { kind: 'trans
   }
 }
 
-void boot()
+boot().catch((error) => {
+  state.busy = false
+  if (state.tabs.length === 0) newQuery()
+  renderAll()
+  toast(`初始化失败：${message(error)}`, 'error')
+})

@@ -22859,22 +22859,28 @@ async function boot() {
     void loadSchema();
   });
   await loadConnections();
+  const editorDocument = orca.document && typeof orca.document.session === "function" ? orca.document : null;
+  if (!editorDocument && state.tabs.length === 0) newQuery();
   await loadHistory();
-  if (orca.document) {
-    const session = await orca.document.session({
-      decode: (content2) => content2.kind === "text" ? safeParse(content2.text) : emptyFile(),
-      encode: (value) => ({ kind: "text", text: JSON.stringify(value, null, 2) }),
-      merge: (base2, outside, mine) => mergeWorkbench(base2, outside, mine),
-      debounceMs: 300
-    });
-    persist = (value) => session.change(value);
-    session.onReplace((value) => {
-      applyWorkbenchFile(value);
+  if (editorDocument) {
+    try {
+      const session = await editorDocument.session({
+        decode: (content2) => content2.kind === "text" ? safeParse(content2.text) : emptyFile(),
+        encode: (value) => ({ kind: "text", text: JSON.stringify(value, null, 2) }),
+        merge: (base2, outside, mine) => mergeWorkbench(base2, outside, mine),
+        debounceMs: 300
+      });
+      persist = (value) => session.change(value);
+      session.onReplace((value) => {
+        applyWorkbenchFile(value);
+        for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, 0);
+        renderAll();
+      });
+      applyWorkbenchFile(session.value);
       for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, 0);
-      renderAll();
-    });
-    applyWorkbenchFile(session.value);
-    for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, 0);
+    } catch (error) {
+      toast(`\u7F16\u8F91\u5668\u6587\u6863\u540C\u6B65\u5931\u8D25\uFF1A${message(error)}`, "error");
+    }
   }
   if (state.tabs.length === 0) newQuery();
   renderAll();
@@ -24410,4 +24416,9 @@ async function runTransfer(tab, dialog) {
     renderDialog();
   }
 }
-void boot();
+boot().catch((error) => {
+  state.busy = false;
+  if (state.tabs.length === 0) newQuery();
+  renderAll();
+  toast(`\u521D\u59CB\u5316\u5931\u8D25\uFF1A${message(error)}`, "error");
+});
