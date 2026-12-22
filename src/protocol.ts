@@ -244,10 +244,18 @@ declare module 'orca' {
     'db.history': {
       output: { entries: QueryHistoryEntry[] }
     }
+    'db.pinnedDatabases.list': {
+      output: { keys: string[] }
+    }
+    'db.pinnedDatabases.toggle': {
+      input: { key: string }
+      output: { keys: string[]; pinned: boolean }
+    }
   }
 
   interface PluginPanelEvents {
     'db.changed': { connections: ConnectionMeta[]; activeId: string | null }
     'db.openIntent': WorkbenchOpenIntent
+    'db.pinnedDatabases': { keys: string[] }
   }
 }

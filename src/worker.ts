@@ -50,6 +50,7 @@ const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
 const TABLE_CACHE_TTL = 60_000
+const PINNED_DATABASES_KEY = 'db-studio.pinnedDatabases'
 
 function emptyObjects(): SchemaObjects {
   return { procedures: [], functions: [], triggers: [], events: [] }
@@ -399,6 +400,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('db.history', async () => ({ entries: await store.history() }))
+
+  orca.panels.handle('db.pinnedDatabases.list', async () => {
+    const value = await orca.storage.get(PINNED_DATABASES_KEY)
+    return { keys: Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [] }
+  })
+
+  orca.panels.handle('db.pinnedDatabases.toggle', async ({ key }) => {
+    const value = await orca.storage.get(PINNED_DATABASES_KEY)
+    const keys = new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+    const pinned = !keys.has(key)
+    if (pinned) keys.add(key)
+    else keys.delete(key)
+    const next = [...keys]
+    await orca.storage.set(PINNED_DATABASES_KEY, next)
+    orca.panels.post('db.pinnedDatabases', { keys: next })
+    return { keys: next, pinned }
+  })
 }
 
 async function recordHistory(

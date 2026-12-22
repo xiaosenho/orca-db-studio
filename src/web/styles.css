@@ -449,3 +449,31 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .tree-tooltip .tt-row { display: flex; gap: 10px; line-height: 1.7; }
 .tree-tooltip .tt-key { flex: 0 0 48px; color: var(--orca-muted-foreground); }
 .tree-tooltip .tt-val { flex: 1; word-break: break-word; }
+
+/* SVG tree icons */
+.tree-icon { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: 0 0 16px; }
+.tree-icon svg { width: 14px; height: 14px; display: block; }
+.tree-icon.node-icon { width: 16px; flex: 0 0 16px; }
+.tree-icon.col-marker { width: 20px; flex: 0 0 20px; }
+.tree-icon.col-marker svg { width: 13px; height: 13px; }
+.cat-icon svg { width: 15px; height: 15px; }
+.cat-icon.small svg { width: 12px; height: 12px; }
+.conn-icon, .conn-icon.c-accent { color: #2563eb; }
+.conn-icon.c-success { color: #16a34a; }
+.conn-icon.c-warning { color: #d97706; }
+.conn-icon.c-danger { color: #dc2626; }
+.conn-icon.c-neutral { color: var(--orca-muted-foreground); }
+.db-icon { color: #d97706; }
+.tree-icon.node-icon.table, .tree-icon.cat-tables { color: #16a34a; }
+.tree-icon.node-icon.view { color: #9333ea; }
+.tree-icon.col-marker.plain { color: var(--orca-muted-foreground); }
+.pin-btn { color: var(--orca-muted-foreground); }
+.pin-btn.pinned { color: #2563eb; }
+.pin-btn.pinned svg { fill: currentColor; }
+
+/* the central .dbstudio editor is the query console; the database tree lives in the sidebar */
+.wb:not(.navigator) .sidebar,
+.wb:not(.navigator) .splitter-v,
+.wb:not(.navigator) .sidebar-backdrop,
+.wb:not(.navigator) .sidebar-reopen { display: none !important; }
+.wb:not(.navigator) .main { width: 100%; }
