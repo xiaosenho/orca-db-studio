@@ -131,8 +131,10 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   display: flex; align-items: center; gap: 4px; height: 23px; padding: 0 6px;
   white-space: nowrap; overflow: hidden; user-select: none;
 }
+.tree-row { transition: background-color .12s ease, color .12s ease; }
 .tree-row:hover { background: var(--orca-accent); }
 .tree-row.active { background: var(--orca-accent); color: var(--orca-primary); }
+.tree-row.selected { background: var(--orca-accent); color: var(--orca-primary); box-shadow: inset 2px 0 0 var(--orca-primary); }
 .group-row { color: var(--orca-muted-foreground); font-weight: 600; text-transform: uppercase; font-size: 10px; letter-spacing: .4px; }
 .group-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .count, .badge {

@@ -479,9 +479,32 @@ function newQuery(sql = 'SELECT 1;'): QueryTab {
   return tab
 }
 
+function quoteSqlIdent(name: string, engine: string): string {
+  return engine === 'mysql'
+    ? '`' + name.replace(/`/g, '``') + '`'
+    : '"' + name.replace(/"/g, '""') + '"'
+}
+
+/** Double-click a table: open a query tab with SELECT * ... LIMIT 100 and run it. */
+function openTableQuery(schema: string, name: string): void {
+  state.selectedTable = { schema, table: name, connectionId: state.activeId }
+  const connection = activeConnection()
+  const engine = connection?.engine ?? 'mysql'
+  const qualified = engine === 'sqlite' && schema === 'main'
+    ? quoteSqlIdent(name, engine)
+    : `${quoteSqlIdent(schema, engine)}.${quoteSqlIdent(name, engine)}`
+  const tab = newQuery(`SELECT * FROM ${qualified} LIMIT 100;`)
+  tab.title = name
+  collapseDrawerIfNarrow()
+  renderTabs()
+  renderPane()
+  void runQuery(tab)
+}
+
 function openTable(schema: string, name: string): void {
   const info = state.tables.find((table) => table.schema === schema && table.name === name)
   if (!info) return
+  state.selectedTable = { schema, table: name, connectionId: state.activeId }
   const table: TableTab = {
     id: uid('t'), kind: 'table', title: name, connectionId: state.activeId,
     schema, table: name, columns: info.columns, result: null, error: null,
@@ -789,15 +812,17 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
   const treeRows = tables.map((table) => {
     const tableKeyId = `t:${table.schema}:${table.name}`
     const tableOpen = state.expanded.has(tableKeyId)
+    const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name
     const columns = table.columns.filter((column) => !term || column.name.toLowerCase().includes(term))
     return `
-      <div class="tree-row table-row" data-act="toggle-table" data-key="${attr(tableKeyId)}"
+      <div class="tree-row table-row ${tableSelected ? 'selected' : ''}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
            data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="双击打开数据标签">
+           title="单击展开字段 · 双击执行 SELECT * LIMIT 100">
         <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
         <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
+        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="打开可编辑数据表">数据</button>
         <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
@@ -1215,6 +1240,15 @@ function onClick(event: MouseEvent): void {
     case 'select-tab': selectTab(id); break
     case 'refresh': void loadConnections(state.activeSchema); break
     case 'refresh-table': if (tableTab) void loadTable(tableTab, 0); break
+    case 'open-table': {
+      const schema = element.dataset.schema
+      const name = element.dataset.name
+      if (schema && name) {
+        state.selectedTable = { schema, table: name, connectionId: state.activeId }
+        openTable(schema, name)
+      }
+      break
+    }
     case 'toggle-group':
     case 'toggle-connection':
     case 'toggle-table': {
@@ -1423,7 +1457,7 @@ function onDblClick(event: MouseEvent): void {
   if (element.dataset.act === 'toggle-table') {
     const schema = element.dataset.schema ?? ''
     const name = element.dataset.name ?? ''
-    if (schema && name) openTable(schema, name)
+    if (schema && name) openTableQuery(schema, name)
     return
   }
   if (element.dataset.act === 'cell-click') {

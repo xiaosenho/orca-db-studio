@@ -23109,9 +23109,25 @@ function newQuery(sql2 = "SELECT 1;") {
   focusEditor(tab.id);
   return tab;
 }
+function quoteSqlIdent(name2, engine) {
+  return engine === "mysql" ? "`" + name2.replace(/`/g, "``") + "`" : '"' + name2.replace(/"/g, '""') + '"';
+}
+function openTableQuery(schema, name2) {
+  state.selectedTable = { schema, table: name2, connectionId: state.activeId };
+  const connection = activeConnection();
+  const engine = connection?.engine ?? "mysql";
+  const qualified = engine === "sqlite" && schema === "main" ? quoteSqlIdent(name2, engine) : `${quoteSqlIdent(schema, engine)}.${quoteSqlIdent(name2, engine)}`;
+  const tab = newQuery(`SELECT * FROM ${qualified} LIMIT 100;`);
+  tab.title = name2;
+  collapseDrawerIfNarrow();
+  renderTabs();
+  renderPane();
+  void runQuery(tab);
+}
 function openTable(schema, name2) {
   const info = state.tables.find((table2) => table2.schema === schema && table2.name === name2);
   if (!info) return;
+  state.selectedTable = { schema, table: name2, connectionId: state.activeId };
   const table = {
     id: uid("t"),
     kind: "table",
@@ -23427,15 +23443,17 @@ function renderConnection(connection, term) {
   const treeRows = tables.map((table) => {
     const tableKeyId = `t:${table.schema}:${table.name}`;
     const tableOpen = state.expanded.has(tableKeyId);
+    const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
     const columns = table.columns.filter((column) => !term || column.name.toLowerCase().includes(term));
     return `
-      <div class="tree-row table-row" data-act="toggle-table" data-key="${attr(tableKeyId)}"
+      <div class="tree-row table-row ${tableSelected ? "selected" : ""}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
            data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="\u53CC\u51FB\u6253\u5F00\u6570\u636E\u6807\u7B7E">
+           title="\u5355\u51FB\u5C55\u5F00\u5B57\u6BB5 \xB7 \u53CC\u51FB\u6267\u884C SELECT * LIMIT 100">
         <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
         <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25A6" : "\u25A4"}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === "view" ? '<span class="badge">view</span>' : ""}
+        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u6253\u5F00\u53EF\u7F16\u8F91\u6570\u636E\u8868">\u6570\u636E</button>
         <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? "")}" title="\u67E5\u770B\u8868 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
@@ -23855,6 +23873,15 @@ function onClick(event) {
     case "refresh-table":
       if (tableTab) void loadTable(tableTab, 0);
       break;
+    case "open-table": {
+      const schema = element.dataset.schema;
+      const name2 = element.dataset.name;
+      if (schema && name2) {
+        state.selectedTable = { schema, table: name2, connectionId: state.activeId };
+        openTable(schema, name2);
+      }
+      break;
+    }
     case "toggle-group":
     case "toggle-connection":
     case "toggle-table": {
@@ -24079,7 +24106,7 @@ function onDblClick(event) {
   if (element.dataset.act === "toggle-table") {
     const schema = element.dataset.schema ?? "";
     const name2 = element.dataset.name ?? "";
-    if (schema && name2) openTable(schema, name2);
+    if (schema && name2) openTableQuery(schema, name2);
     return;
   }
   if (element.dataset.act === "cell-click") {

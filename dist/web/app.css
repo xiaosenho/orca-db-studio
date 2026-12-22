@@ -318,12 +318,20 @@ button:disabled {
   overflow: hidden;
   user-select: none;
 }
+.tree-row {
+  transition: background-color .12s ease, color .12s ease;
+}
 .tree-row:hover {
   background: var(--orca-accent);
 }
 .tree-row.active {
   background: var(--orca-accent);
   color: var(--orca-primary);
+}
+.tree-row.selected {
+  background: var(--orca-accent);
+  color: var(--orca-primary);
+  box-shadow: inset 2px 0 0 var(--orca-primary);
 }
 .group-row {
   color: var(--orca-muted-foreground);
