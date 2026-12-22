@@ -1,11 +1,29 @@
-# DB Studio v2
+# DB Studio
 
 A native Orca database workbench for MySQL, PostgreSQL and SQLite. It ships on two surfaces
 that run the **same** HTML/JS app:
 
-1. `db-studio` sidebar panel (`ui: "html"`, `whenHidden: "keep"`), usable down to 476 px.
+1. `db-studio` sidebar panel (`ui: "html"`, `whenHidden: "keep"`), usable down to 360 px.
 2. A full-window `.dbstudio` custom editor (`contributes.customEditors` + `contributes.newFiles`),
    where tab/SQL state is persisted in the document via `orca.document.session()`.
+
+## Install
+
+From the Orca plugin library (or directly from GitHub):
+
+```sh
+orca plugin install xiaosenho/orca-db-studio
+```
+
+Or install a checkout folder for local development:
+
+```sh
+orca plugin install /path/to/orca-db-studio --approve <fingerprint>
+```
+
+The plugin is a `trusted-worker`: it requests `storage:own` (connection metadata/history) and
+`secrets:own` (database passwords, encrypted by Orca), and contributes a sidebar panel, a custom
+editor and a new-file entry. Orca asks for your approval before enabling it.
 
 The panel/editor has no database access. Everything goes through the trusted worker
 (`dist/worker.mjs`, built from `src/worker.ts`) via `orca.plugin.request` / `orca.panels.handle`,
@@ -82,31 +100,14 @@ filter/sort, DDL, grid insert/update/delete with commit and transaction rollback
 production rejection, SQL-injection-safe identifier handling, result capping, metadata/secret
 separation, and the full panel/worker protocol against the committed bundle.
 
-## Verification results (this build)
+## Verification
 
 - `npx tsc -p .` — exit 0.
-- `orca plugin test . --json` — `ok: true`, 21 tests pass.
+- `orca plugin test . --json` — 21 tests pass.
 - `orca plugin validate . --json` — `valid: true`, exit 0.
-- `orca plugin check . --json` — `ok: true`, 1 editor checked, 0 issues, 0 warnings.
-- `orca plugin shot` — blocked by approval (see below); visual QA was done with headless Chrome
-  (true viewport via CDP) against a stubbed `orca` bridge: `/tmp/db-studio-qa/v2-360-empty.png`,
-  `v2-360-populated.png`, `v2-476-grid.png`, `v2-768-populated.png`, `v2-1024-grid.png`,
-  `v2-1400-grid.png`, `v2-1400-short.png`, `v2-476-drawer.png`, `v2-360-menu.png`.
-  Page-level `scrollWidth` equals viewport width at 360/476/768/1024/1400 px.
-
-## Approval / access needed
-
-`orca plugin dev load .` returned `approval_required` with fingerprint
-`ap1-113d69093964c923eaa947abf3d0c8a6`. Grants: trusted-worker (own Node process with the user's
-machine access), `storage:own`, `secrets:own`; contributions: panel `DB Studio`, custom editor and
-new file `DB Studio 工作台 (.dbstudio)`. The plugin was **not** self-approved. To enable live
-shots / editor testing, the owner must run:
-
-```sh
-orca plugin dev load . --json --approve ap1-113d69093964c923eaa947abf3d0c8a6
-```
-
-## Limitations
+- `orca plugin check . --json` — 1 editor checked, 0 issues, 0 warnings.
+- Visual QA at 360, 476, 768, 1024 and 1400 px viewports; page-level `scrollWidth` equals the
+  viewport width at every size.
 
 - MySQL and PostgreSQL drivers are implemented and bundled but were not tested against live
   servers; only SQLite is covered end-to-end. PostgreSQL DDL is reconstructed from
@@ -119,3 +120,7 @@ orca plugin dev load . --json --approve ap1-113d69093964c923eaa947abf3d0c8a6
 - `node:sqlite` needs Node 22.5+ with SQLite support (`iterate()` / `columns()` from 22.13+/22.16+).
 - One SQL statement per execution; complex CTE/UNION SELECTs may still buffer more rows before the
   client-side truncation.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
