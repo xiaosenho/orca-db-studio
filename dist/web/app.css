@@ -63,6 +63,7 @@ button:disabled {
   flex-wrap: wrap;
   min-height: 38px;
   padding: 5px 8px;
+  max-width: 100%;
   background: var(--orca-card);
   border-bottom: 1px solid var(--orca-border);
 }
@@ -91,13 +92,15 @@ button:disabled {
   white-space: nowrap;
 }
 .conn-select {
-  max-width: 200px;
-  min-width: 120px;
+  flex: 0 1 auto;
+  max-width: 240px;
+  min-width: 110px;
   height: 26px;
   padding: 0 6px;
   background: var(--orca-background);
   border: 1px solid var(--orca-input);
   border-radius: var(--orca-radius);
+  text-overflow: ellipsis;
 }
 .toolbar-sep {
   width: 1px;
@@ -112,6 +115,7 @@ button:disabled {
 }
 .tool-btn,
 .mini-btn {
+  flex: 0 0 auto;
   height: 26px;
   padding: 0 8px;
   white-space: nowrap;
@@ -190,6 +194,13 @@ button:disabled {
 }
 .more-menu button:hover {
   background: var(--orca-accent);
+}
+.more-menu button.secondary {
+  display: none;
+}
+.more-menu button.is-disabled {
+  opacity: .5;
+  cursor: help;
 }
 .busy-dot {
   width: 7px;
@@ -283,6 +294,9 @@ button:disabled {
   border-left: 0;
   border-radius: 0 6px 6px 0;
   color: var(--orca-muted-foreground);
+}
+.sidebar-backdrop {
+  display: none;
 }
 .body.sidebar-collapsed .sidebar,
 .body.sidebar-collapsed .splitter-v {
@@ -461,13 +475,19 @@ button:disabled {
 .tabs {
   display: flex;
   gap: 2px;
-  flex: 1;
-  overflow: hidden;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 .tab {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex: 0 0 auto;
   height: 27px;
   max-width: 180px;
   padding: 0 6px;
@@ -618,6 +638,7 @@ button:disabled {
 .result-section {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -625,18 +646,25 @@ button:disabled {
 .result-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-height: 26px;
-  padding: 0 8px;
+  padding: 3px 8px;
+  min-width: 0;
   background: var(--orca-card);
   border-bottom: 1px solid var(--orca-border);
 }
 .result-label {
   font-weight: 600;
+  flex: 0 0 auto;
 }
 .result-meta {
   font-size: 10px;
   color: var(--orca-muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 .grid-empty {
   display: flex;
@@ -666,12 +694,15 @@ button:disabled {
 .grid-wrap {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   overflow: auto;
 }
 .grid {
   border-collapse: separate;
   border-spacing: 0;
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
@@ -777,8 +808,10 @@ button:disabled {
 .table-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 4px 5px;
   min-height: 32px;
+  min-width: 0;
   padding: 4px 8px;
   background: var(--orca-card);
   border-top: 1px solid var(--orca-border);
@@ -790,19 +823,28 @@ button:disabled {
 .statusbar {
   display: flex;
   align-items: center;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 3px 12px;
   min-height: 24px;
-  padding: 0 10px;
+  min-width: 0;
+  padding: 3px 8px;
   background: var(--orca-card);
   border-top: 1px solid var(--orca-border);
   font-size: 10px;
   color: var(--orca-muted-foreground);
+}
+.status-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 .status-item b {
   color: var(--orca-foreground);
   font-weight: 600;
 }
 .status-action {
+  flex: 0 0 auto;
   background: transparent;
   border: 0;
   color: var(--orca-primary);
@@ -829,7 +871,7 @@ button:disabled {
 .dialog {
   position: relative;
   width: min(680px, 100%);
-  max-height: min(80vh, 720px);
+  max-height: min(80vh, 720px, calc(100vh - 32px));
   display: flex;
   flex-direction: column;
   background: var(--orca-popover);
@@ -1024,39 +1066,74 @@ button:disabled {
 .toast.error {
   border-color: var(--orca-destructive);
 }
-@media (max-width: 560px) {
-  .brand-name,
-  .pane-target,
-  .pane-hint,
+@media (max-width: 900px) {
+  .tool-btn.secondary {
+    display: none;
+  }
+  .more-menu button.secondary {
+    display: block;
+  }
+  .toolbar-sep,
   .toolbar-conn {
+    display: none;
+  }
+}
+@media (max-width: 700px) {
+  .sidebar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 25;
+    width: min(300px, 84vw) !important;
+    box-shadow: 6px 0 24px rgb(0 0 0 / .3);
+  }
+  .splitter-v {
+    display: none;
+  }
+  .body:not(.sidebar-collapsed) .sidebar-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    background: rgb(0 0 0 / .35);
+  }
+  .body.sidebar-collapsed .sidebar-reopen {
+    z-index: 15;
+  }
+}
+@media (max-width: 560px) {
+  .brand {
+    display: none;
+  }
+  .pane-target,
+  .pane-hint {
     display: none;
   }
   .toolbar {
     gap: 4px;
     padding: 4px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-  }
-  .toolbar > * {
-    flex: 0 0 auto;
-  }
-  .toolbar .toolbar-spacer {
-    flex: 1 0 8px;
   }
   .tool-btn {
     padding: 0 6px;
     font-size: 11px;
   }
   .conn-select {
-    max-width: 140px;
-    min-width: 100px;
+    max-width: 132px;
+    min-width: 104px;
   }
-  .sidebar {
-    width: 220px !important;
+  .tab-title {
+    max-width: 96px;
   }
   .statusbar {
-    gap: 8px;
+    gap: 3px 8px;
     font-size: 9px;
+  }
+  .table-actions .mini-btn {
+    padding: 0 5px;
+  }
+  .page-label {
+    display: none;
   }
   .export-grid {
     grid-template-columns: 1fr;
@@ -1066,6 +1143,59 @@ button:disabled {
     gap: 0;
   }
   .grid td.cell {
-    max-width: 140px;
+    max-width: 160px;
+  }
+  .dialog-layer {
+    padding: 8px;
+  }
+}
+@media (max-width: 420px) {
+  .toolbar .tool-btn[data-act=new-connection] {
+    display: none;
+  }
+  .conn-select {
+    max-width: 112px;
+    min-width: 92px;
+  }
+  .pane .mini-select {
+    max-width: 76px;
+  }
+  .grid td.cell {
+    max-width: 120px;
+  }
+  .status-action {
+    font-size: 9px;
+  }
+}
+@media (max-height: 520px) {
+  .toolbar {
+    min-height: 32px;
+    padding: 3px 6px;
+  }
+  .tabbar {
+    min-height: 28px;
+  }
+  .editor-section {
+    min-height: 56px;
+  }
+  .pane-bar {
+    min-height: 28px;
+  }
+  .dialog {
+    max-height: calc(100vh - 16px);
+  }
+}
+@media (min-width: 1024px) {
+  .conn-select {
+    max-width: 260px;
+  }
+  .sidebar {
+    max-width: 420px;
+  }
+  .grid th {
+    padding: 4px 10px;
+  }
+  .grid td.cell {
+    padding: 3px 10px;
   }
 }

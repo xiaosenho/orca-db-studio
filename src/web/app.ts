@@ -215,7 +215,7 @@ async function boot(): Promise<void> {
   renderShell()
   bindEvents()
   state.editorMode = Boolean(orca.document)
-  if (!state.editorMode && window.innerWidth < 600) state.sidebarCollapsed = true
+  if (window.innerWidth < 700) state.sidebarCollapsed = true
   applyLayout()
   orca.on('theme', () => {
     q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
@@ -484,8 +484,17 @@ function openTable(schema: string, name: string): void {
   state.tabs.push(table)
   state.activeTabId = table.id
   persistNow()
+  collapseDrawerIfNarrow()
   renderAll()
   void loadTable(table, 0)
+}
+
+/** On narrow screens the connection tree is an overlay; close it after navigation. */
+function collapseDrawerIfNarrow(): void {
+  if (window.innerWidth < 700) {
+    state.sidebarCollapsed = true
+    applyLayout()
+  }
 }
 
 function closeTab(id: string): void {
@@ -517,6 +526,7 @@ function setConnection(id: string): void {
   void request('db.connections.active', { id: state.activeId })
   void loadSchema()
   persistNow()
+  collapseDrawerIfNarrow()
   renderAll()
 }
 
@@ -665,7 +675,8 @@ function renderShell(): void {
           </div>
         </aside>
         <div class="splitter-v" id="splitter-v" title="拖动调整宽度"></div>
-        <button class="sidebar-reopen" id="sidebar-reopen" data-act="toggle-sidebar" title="展开侧栏">›</button>
+        <div class="sidebar-backdrop" id="sidebar-backdrop" data-act="toggle-sidebar" title="关闭连接树"></div>
+        <button class="sidebar-reopen" id="sidebar-reopen" data-act="toggle-sidebar" title="展开连接树">›</button>
         <main class="main">
           <div class="tabbar" id="tabbar"></div>
           <div class="panes" id="panes"></div>
@@ -699,15 +710,20 @@ function renderToolbar(): void {
     <button class="tool-btn" data-act="new-connection" title="新建连接">新建连接</button>
     <button class="tool-btn" data-act="new-query" title="新建查询标签 (Ctrl+T)">新建查询</button>
     <button class="tool-btn" data-act="refresh" title="刷新架构和数据">刷新</button>
-    <button class="tool-btn" data-act="export" title="导出当前结果">导出</button>
-    <button class="tool-btn" data-act="history" title="查询历史">历史</button>
-    <button class="tool-btn" data-act="transfer" title="表到表数据传输">数据传输</button>
-    <button class="tool-btn" data-act="import" title="导入 CSV / JSON 文件">导入</button>
-    <button class="tool-btn is-disabled" title="驱动已内置：MySQL / PostgreSQL / SQLite，无需单独管理">驱动管理</button>
+    <button class="tool-btn secondary" data-act="export" title="导出当前结果">导出</button>
+    <button class="tool-btn secondary" data-act="history" title="查询历史">历史</button>
+    <button class="tool-btn secondary" data-act="transfer" title="表到表数据传输">数据传输</button>
+    <button class="tool-btn secondary" data-act="import" title="导入 CSV / JSON 文件">导入</button>
+    <button class="tool-btn secondary is-disabled" title="驱动已内置：MySQL / PostgreSQL / SQLite，无需单独管理">驱动管理</button>
     <div class="toolbar-spacer"></div>
     <div class="more-wrap">
-      <button class="tool-btn" data-act="more" title="更多">更多 ▾</button>
+      <button class="tool-btn" data-act="more" title="更多操作">更多 ▾</button>
       <div class="more-menu" id="more-menu" hidden>
+        <button class="secondary" data-act="export">导出结果</button>
+        <button class="secondary" data-act="history">查询历史</button>
+        <button class="secondary" data-act="transfer">数据传输</button>
+        <button class="secondary" data-act="import">导入文件</button>
+        <button class="secondary is-disabled" title="驱动已内置">驱动管理</button>
         <button data-act="open-ddl">查看表 DDL</button>
         <button data-act="set-limit">行上限：${state.rowLimit}</button>
         <button data-act="about">关于</button>
@@ -1126,6 +1142,15 @@ function renderAll(): void {
 
 function bindEvents(): void {
   const root = q('app')
+  let wasNarrow = window.innerWidth < 700
+  window.addEventListener('resize', () => {
+    const narrow = window.innerWidth < 700
+    if (narrow !== wasNarrow) {
+      wasNarrow = narrow
+      state.sidebarCollapsed = narrow
+      applyLayout()
+    }
+  })
   root.addEventListener('click', onClick)
   root.addEventListener('dblclick', onDblClick)
   root.addEventListener('change', onChange)
@@ -1149,6 +1174,10 @@ function onClick(event: MouseEvent): void {
   const element = actionOf(event.target)
   if (!element) return
   const act = element.dataset.act
+  if (element.closest('.more-menu')) {
+    const menu = document.getElementById('more-menu')
+    if (menu) menu.hidden = true
+  }
   const id = element.dataset.id ?? ''
   const tab = activeTab()
   const tableTab = tab?.kind === 'table' ? tab : null

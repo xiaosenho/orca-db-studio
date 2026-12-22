@@ -37,6 +37,17 @@ typed once in `src/protocol.ts`. Credentials live only in `orca.secrets`; metada
 - **Dialogs**: connection add/edit/test/delete, history restore, DDL, export, CSV/JSON import with
   preview, table→table transfer, write confirmation, full-value viewer.
 
+## Responsive layout
+
+- Below 900 px the secondary toolbar actions (导出 / 历史 / 数据传输 / 导入 / 驱动管理) move into
+  the 更多 overflow menu; at 360–476 px only the connection selector, 新建查询, 刷新 and 更多 stay
+  in the toolbar, with 新建连接 available from the connection-tree footer.
+- Below 700 px the connection tree becomes a collapsible overlay drawer with a backdrop instead of
+  shrinking the editor. Tabs scroll horizontally, result/status bars wrap or ellipsize, dialogs fit
+  the viewport, and the grid scrolls horizontally inside its own container (never the page).
+- At 1024 px and above the sidebar and result pane stay drag-resizable, the grid is dense and the
+  editor fills the available height. Short viewports reduce minimum pane heights.
+
 ## Worker protocol
 
 `db.connections.list|test|save|delete|active`, `db.limit.set`, `db.schema`, `db.query`, `db.table`,
@@ -78,8 +89,10 @@ separation, and the full panel/worker protocol against the committed bundle.
 - `orca plugin validate . --json` — `valid: true`, exit 0.
 - `orca plugin check . --json` — `ok: true`, 1 editor checked, 0 issues, 0 warnings.
 - `orca plugin shot` — blocked by approval (see below); visual QA was done with headless Chrome
-  against a stubbed `orca` bridge: `/tmp/db-studio-qa/empty.png`, `populated.png`, `grid.png`,
-  `narrow.png`.
+  (true viewport via CDP) against a stubbed `orca` bridge: `/tmp/db-studio-qa/v2-360-empty.png`,
+  `v2-360-populated.png`, `v2-476-grid.png`, `v2-768-populated.png`, `v2-1024-grid.png`,
+  `v2-1400-grid.png`, `v2-1400-short.png`, `v2-476-drawer.png`, `v2-360-menu.png`.
+  Page-level `scrollWidth` equals viewport width at 360/476/768/1024/1400 px.
 
 ## Approval / access needed
 

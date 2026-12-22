@@ -22847,7 +22847,7 @@ async function boot() {
   renderShell();
   bindEvents();
   state.editorMode = Boolean(orca.document);
-  if (!state.editorMode && window.innerWidth < 600) state.sidebarCollapsed = true;
+  if (window.innerWidth < 700) state.sidebarCollapsed = true;
   applyLayout();
   orca.on("theme", () => {
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
@@ -23128,8 +23128,15 @@ function openTable(schema, name2) {
   state.tabs.push(table);
   state.activeTabId = table.id;
   persistNow();
+  collapseDrawerIfNarrow();
   renderAll();
   void loadTable(table, 0);
+}
+function collapseDrawerIfNarrow() {
+  if (window.innerWidth < 700) {
+    state.sidebarCollapsed = true;
+    applyLayout();
+  }
 }
 function closeTab(id) {
   const handle = editors.get(id);
@@ -23160,6 +23167,7 @@ function setConnection(id) {
   void request("db.connections.active", { id: state.activeId });
   void loadSchema();
   persistNow();
+  collapseDrawerIfNarrow();
   renderAll();
 }
 function rowTempId(tab, rowIndex) {
@@ -23311,7 +23319,8 @@ function renderShell() {
           </div>
         </aside>
         <div class="splitter-v" id="splitter-v" title="\u62D6\u52A8\u8C03\u6574\u5BBD\u5EA6"></div>
-        <button class="sidebar-reopen" id="sidebar-reopen" data-act="toggle-sidebar" title="\u5C55\u5F00\u4FA7\u680F">\u203A</button>
+        <div class="sidebar-backdrop" id="sidebar-backdrop" data-act="toggle-sidebar" title="\u5173\u95ED\u8FDE\u63A5\u6811"></div>
+        <button class="sidebar-reopen" id="sidebar-reopen" data-act="toggle-sidebar" title="\u5C55\u5F00\u8FDE\u63A5\u6811">\u203A</button>
         <main class="main">
           <div class="tabbar" id="tabbar"></div>
           <div class="panes" id="panes"></div>
@@ -23343,15 +23352,20 @@ function renderToolbar() {
     <button class="tool-btn" data-act="new-connection" title="\u65B0\u5EFA\u8FDE\u63A5">\u65B0\u5EFA\u8FDE\u63A5</button>
     <button class="tool-btn" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2\u6807\u7B7E (Ctrl+T)">\u65B0\u5EFA\u67E5\u8BE2</button>
     <button class="tool-btn" data-act="refresh" title="\u5237\u65B0\u67B6\u6784\u548C\u6570\u636E">\u5237\u65B0</button>
-    <button class="tool-btn" data-act="export" title="\u5BFC\u51FA\u5F53\u524D\u7ED3\u679C">\u5BFC\u51FA</button>
-    <button class="tool-btn" data-act="history" title="\u67E5\u8BE2\u5386\u53F2">\u5386\u53F2</button>
-    <button class="tool-btn" data-act="transfer" title="\u8868\u5230\u8868\u6570\u636E\u4F20\u8F93">\u6570\u636E\u4F20\u8F93</button>
-    <button class="tool-btn" data-act="import" title="\u5BFC\u5165 CSV / JSON \u6587\u4EF6">\u5BFC\u5165</button>
-    <button class="tool-btn is-disabled" title="\u9A71\u52A8\u5DF2\u5185\u7F6E\uFF1AMySQL / PostgreSQL / SQLite\uFF0C\u65E0\u9700\u5355\u72EC\u7BA1\u7406">\u9A71\u52A8\u7BA1\u7406</button>
+    <button class="tool-btn secondary" data-act="export" title="\u5BFC\u51FA\u5F53\u524D\u7ED3\u679C">\u5BFC\u51FA</button>
+    <button class="tool-btn secondary" data-act="history" title="\u67E5\u8BE2\u5386\u53F2">\u5386\u53F2</button>
+    <button class="tool-btn secondary" data-act="transfer" title="\u8868\u5230\u8868\u6570\u636E\u4F20\u8F93">\u6570\u636E\u4F20\u8F93</button>
+    <button class="tool-btn secondary" data-act="import" title="\u5BFC\u5165 CSV / JSON \u6587\u4EF6">\u5BFC\u5165</button>
+    <button class="tool-btn secondary is-disabled" title="\u9A71\u52A8\u5DF2\u5185\u7F6E\uFF1AMySQL / PostgreSQL / SQLite\uFF0C\u65E0\u9700\u5355\u72EC\u7BA1\u7406">\u9A71\u52A8\u7BA1\u7406</button>
     <div class="toolbar-spacer"></div>
     <div class="more-wrap">
-      <button class="tool-btn" data-act="more" title="\u66F4\u591A">\u66F4\u591A \u25BE</button>
+      <button class="tool-btn" data-act="more" title="\u66F4\u591A\u64CD\u4F5C">\u66F4\u591A \u25BE</button>
       <div class="more-menu" id="more-menu" hidden>
+        <button class="secondary" data-act="export">\u5BFC\u51FA\u7ED3\u679C</button>
+        <button class="secondary" data-act="history">\u67E5\u8BE2\u5386\u53F2</button>
+        <button class="secondary" data-act="transfer">\u6570\u636E\u4F20\u8F93</button>
+        <button class="secondary" data-act="import">\u5BFC\u5165\u6587\u4EF6</button>
+        <button class="secondary is-disabled" title="\u9A71\u52A8\u5DF2\u5185\u7F6E">\u9A71\u52A8\u7BA1\u7406</button>
         <button data-act="open-ddl">\u67E5\u770B\u8868 DDL</button>
         <button data-act="set-limit">\u884C\u4E0A\u9650\uFF1A${state.rowLimit}</button>
         <button data-act="about">\u5173\u4E8E</button>
@@ -23758,6 +23772,15 @@ function renderAll() {
 }
 function bindEvents() {
   const root = q("app");
+  let wasNarrow = window.innerWidth < 700;
+  window.addEventListener("resize", () => {
+    const narrow = window.innerWidth < 700;
+    if (narrow !== wasNarrow) {
+      wasNarrow = narrow;
+      state.sidebarCollapsed = narrow;
+      applyLayout();
+    }
+  });
   root.addEventListener("click", onClick);
   root.addEventListener("dblclick", onDblClick);
   root.addEventListener("change", onChange);
@@ -23779,6 +23802,10 @@ function onClick(event) {
   const element = actionOf(event.target);
   if (!element) return;
   const act = element.dataset.act;
+  if (element.closest(".more-menu")) {
+    const menu = document.getElementById("more-menu");
+    if (menu) menu.hidden = true;
+  }
   const id = element.dataset.id ?? "";
   const tab = activeTab();
   const tableTab = tab?.kind === "table" ? tab : null;

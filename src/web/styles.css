@@ -36,7 +36,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 /* ---------------------------------------------------------------- toolbar */
 .toolbar {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  min-height: 38px; padding: 5px 8px;
+  min-height: 38px; padding: 5px 8px; max-width: 100%;
   background: var(--orca-card);
   border-bottom: 1px solid var(--orca-border);
 }
@@ -49,13 +49,14 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 }
 .brand-name { font-weight: 650; font-size: 12px; white-space: nowrap; }
 .conn-select {
-  max-width: 200px; min-width: 120px; height: 26px; padding: 0 6px;
+  flex: 0 1 auto; max-width: 240px; min-width: 110px; height: 26px; padding: 0 6px;
   background: var(--orca-background); border: 1px solid var(--orca-input);
-  border-radius: var(--orca-radius);
+  border-radius: var(--orca-radius); text-overflow: ellipsis;
 }
 .toolbar-sep { width: 1px; height: 18px; background: var(--orca-border); margin: 0 2px; }
 .toolbar-spacer, .pane-spacer, .status-spacer { flex: 1; }
 .tool-btn, .mini-btn {
+  flex: 0 0 auto;
   height: 26px; padding: 0 8px; white-space: nowrap;
   background: var(--orca-secondary); color: var(--orca-secondary-foreground);
   border: 1px solid var(--orca-border); border-radius: var(--orca-radius);
@@ -88,6 +89,8 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   background: transparent; border: 0; border-radius: 4px;
 }
 .more-menu button:hover { background: var(--orca-accent); }
+.more-menu button.secondary { display: none; }
+.more-menu button.is-disabled { opacity: .5; cursor: help; }
 .busy-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orca-primary); animation: pulse 1s infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
 .toolbar-conn { font-size: 11px; color: var(--orca-muted-foreground); white-space: nowrap; }
@@ -118,6 +121,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   background: var(--orca-card); border: 1px solid var(--orca-border); border-left: 0;
   border-radius: 0 6px 6px 0; color: var(--orca-muted-foreground);
 }
+.sidebar-backdrop { display: none; }
 .body.sidebar-collapsed .sidebar, .body.sidebar-collapsed .splitter-v { display: none; }
 .body.sidebar-collapsed .sidebar-reopen { display: block; }
 
@@ -169,9 +173,10 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   display: flex; align-items: flex-end; gap: 2px; min-height: 32px; padding: 0 6px;
   background: var(--orca-card); border-bottom: 1px solid var(--orca-border); overflow-x: auto;
 }
-.tabs { display: flex; gap: 2px; flex: 1; overflow: hidden; }
+.tabs { display: flex; gap: 2px; flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
 .tab {
-  display: flex; align-items: center; gap: 5px; height: 27px; max-width: 180px; padding: 0 6px;
+  display: flex; align-items: center; gap: 5px; flex: 0 0 auto; height: 27px; max-width: 180px; padding: 0 6px;
   background: transparent; border: 1px solid transparent; border-radius: 6px 6px 0 0;
   color: var(--orca-muted-foreground); cursor: pointer; white-space: nowrap;
 }
@@ -209,10 +214,10 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 }
 .splitter-h { height: 4px; cursor: row-resize; background: var(--orca-border); flex: 0 0 4px; }
 .splitter-h:hover { background: var(--orca-primary); }
-.result-section { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.result-bar { display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 0 8px; background: var(--orca-card); border-bottom: 1px solid var(--orca-border); }
-.result-label { font-weight: 600; }
-.result-meta { font-size: 10px; color: var(--orca-muted-foreground); }
+.result-section { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.result-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-height: 26px; padding: 3px 8px; min-width: 0; background: var(--orca-card); border-bottom: 1px solid var(--orca-border); }
+.result-label { font-weight: 600; flex: 0 0 auto; }
+.result-meta { font-size: 10px; color: var(--orca-muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .grid-empty { display: flex; align-items: center; justify-content: center; flex: 1; color: var(--orca-muted-foreground); font-style: italic; }
 .table-title { font-weight: 600; }
 .notice-bar { padding: 5px 8px; background: color-mix(in srgb, var(--orca-warning, #d97706) 14%, transparent); color: var(--orca-warning, #d97706); font-size: 11px; }
@@ -220,8 +225,8 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .notice-bar.bad { background: var(--orca-destructive); color: var(--orca-destructive-foreground); }
 
 /* grid */
-.grid-wrap { flex: 1; min-height: 0; overflow: auto; }
-.grid { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 11px; font-variant-numeric: tabular-nums; }
+.grid-wrap { flex: 1; min-height: 0; min-width: 0; max-width: 100%; overflow: auto; }
+.grid { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 11px; font-variant-numeric: tabular-nums; }
 .grid th {
   position: sticky; top: 0; z-index: 2; text-align: left; padding: 4px 8px;
   background: var(--orca-muted); color: var(--orca-foreground);
@@ -250,24 +255,25 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .grid-notice { padding: 5px 8px; color: var(--orca-muted-foreground); font-size: 10px; background: var(--orca-card); }
 
 /* table actions */
-.table-actions { display: flex; align-items: center; gap: 5px; min-height: 32px; padding: 4px 8px; background: var(--orca-card); border-top: 1px solid var(--orca-border); }
+.table-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 5px; min-height: 32px; min-width: 0; padding: 4px 8px; background: var(--orca-card); border-top: 1px solid var(--orca-border); }
 .page-label { font-size: 10px; color: var(--orca-muted-foreground); }
 
 /* status bar */
 .statusbar {
-  display: flex; align-items: center; gap: 14px; min-height: 24px; padding: 0 10px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; min-height: 24px; min-width: 0; padding: 3px 8px;
   background: var(--orca-card); border-top: 1px solid var(--orca-border);
   font-size: 10px; color: var(--orca-muted-foreground);
 }
+.status-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .status-item b { color: var(--orca-foreground); font-weight: 600; }
-.status-action { background: transparent; border: 0; color: var(--orca-primary); font-size: 10px; padding: 2px 4px; }
+.status-action { flex: 0 0 auto; background: transparent; border: 0; color: var(--orca-primary); font-size: 10px; padding: 2px 4px; }
 
 /* dialogs */
 .dialog-layer { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; padding: 16px; }
 .dialog-layer.open { display: flex; }
 .dialog-backdrop { position: absolute; inset: 0; background: rgb(0 0 0 / .45); }
 .dialog {
-  position: relative; width: min(680px, 100%); max-height: min(80vh, 720px); display: flex; flex-direction: column;
+  position: relative; width: min(680px, 100%); max-height: min(80vh, 720px, calc(100vh - 32px)); display: flex; flex-direction: column;
   background: var(--orca-popover); color: var(--orca-popover-foreground);
   border: 1px solid var(--orca-border); border-radius: calc(var(--orca-radius) + 2px);
   box-shadow: 0 18px 60px rgb(0 0 0 / .4);
@@ -317,16 +323,64 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .toast.error { border-color: var(--orca-destructive); }
 
 /* ---------------------------------------------------------------- narrow sidebar (476px) */
+/* Secondary actions collapse into the 更多 menu below 900px. */
+@media (max-width: 900px) {
+  .tool-btn.secondary { display: none; }
+  .more-menu button.secondary { display: block; }
+  .toolbar-sep, .toolbar-conn { display: none; }
+}
+
+/* Below 700px the connection tree becomes an overlay drawer instead of squeezing the workbench. */
+@media (max-width: 700px) {
+  .sidebar {
+    position: absolute; left: 0; top: 0; bottom: 0; z-index: 25;
+    width: min(300px, 84vw) !important;
+    box-shadow: 6px 0 24px rgb(0 0 0 / .3);
+  }
+  .splitter-v { display: none; }
+  .body:not(.sidebar-collapsed) .sidebar-backdrop {
+    display: block; position: absolute; inset: 0; z-index: 20; background: rgb(0 0 0 / .35);
+  }
+  .body.sidebar-collapsed .sidebar-reopen { z-index: 15; }
+}
+
 @media (max-width: 560px) {
-  .brand-name, .pane-target, .pane-hint, .toolbar-conn { display: none; }
-  .toolbar { gap: 4px; padding: 4px; flex-wrap: nowrap; overflow-x: auto; }
-  .toolbar > * { flex: 0 0 auto; }
-  .toolbar .toolbar-spacer { flex: 1 0 8px; }
+  .brand { display: none; }
+  .pane-target, .pane-hint { display: none; }
+  .toolbar { gap: 4px; padding: 4px; }
   .tool-btn { padding: 0 6px; font-size: 11px; }
-  .conn-select { max-width: 140px; min-width: 100px; }
-  .sidebar { width: 220px !important; }
-  .statusbar { gap: 8px; font-size: 9px; }
+  .conn-select { max-width: 132px; min-width: 104px; }
+  .tab-title { max-width: 96px; }
+  .statusbar { gap: 3px 8px; font-size: 9px; }
+  .table-actions .mini-btn { padding: 0 5px; }
+  .page-label { display: none; }
   .export-grid { grid-template-columns: 1fr; }
   .field-row { flex-direction: column; gap: 0; }
-  .grid td.cell { max-width: 140px; }
+  .grid td.cell { max-width: 160px; }
+  .dialog-layer { padding: 8px; }
+}
+
+@media (max-width: 420px) {
+  .toolbar .tool-btn[data-act="new-connection"] { display: none; }
+  .conn-select { max-width: 112px; min-width: 92px; }
+  .pane .mini-select { max-width: 76px; }
+  .grid td.cell { max-width: 120px; }
+  .status-action { font-size: 9px; }
+}
+
+/* Short viewports keep the editor, grid and actions reachable. */
+@media (max-height: 520px) {
+  .toolbar { min-height: 32px; padding: 3px 6px; }
+  .tabbar { min-height: 28px; }
+  .editor-section { min-height: 56px; }
+  .pane-bar { min-height: 28px; }
+  .dialog { max-height: calc(100vh - 16px); }
+}
+
+/* Wide workbench: restrained controls and a denser grid. */
+@media (min-width: 1024px) {
+  .conn-select { max-width: 260px; }
+  .sidebar { max-width: 420px; }
+  .grid th { padding: 4px 10px; }
+  .grid td.cell { padding: 3px 10px; }
 }
