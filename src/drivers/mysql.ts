@@ -1,9 +1,10 @@
 // MySQL driver using `mysql2/promise` (pure JS, bundled into dist/worker.mjs).
 import { createConnection, type Connection, type FieldPacket, type RowDataPacket } from 'mysql2/promise'
 import type { ColumnInfo, TableInfo } from '../protocol'
-import { QueryError, boundedSql, quoteTable } from '../query'
+import { QueryError, boundedSql, quoteIdent } from '../query'
+import { buildTableSelectSql } from '../sqlgen'
 import type { RawQueryResult } from '../query'
-import type { DatabaseDriver, DriverConfig, QueryDriverOptions } from './types'
+import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
 
@@ -14,6 +15,9 @@ type ColumnRow = {
   COLUMN_TYPE: string
   IS_NULLABLE: string
   COLUMN_KEY: string
+  COLUMN_COMMENT?: string
+  COLUMN_DEFAULT?: string | null
+  EXTRA?: string
 }
 
 export class MysqlDriver implements DatabaseDriver {
@@ -51,7 +55,8 @@ export class MysqlDriver implements DatabaseDriver {
 
   async listTables(schema: string): Promise<TableInfo[]> {
     const [result] = await this.requireConnection().query(
-      `SELECT t.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY ` +
+      `SELECT t.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY, ` +
+      `c.COLUMN_COMMENT, c.COLUMN_DEFAULT, c.EXTRA ` +
       `FROM information_schema.TABLES t ` +
       `JOIN information_schema.COLUMNS c ` +
       `  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME ` +
@@ -75,7 +80,10 @@ export class MysqlDriver implements DatabaseDriver {
         name: row.COLUMN_NAME,
         type: row.COLUMN_TYPE,
         nullable: row.IS_NULLABLE === 'YES',
-        key: row.COLUMN_KEY === 'PRI' ? 'PK' : row.COLUMN_KEY === 'UNI' ? 'UNI' : ''
+        key: row.COLUMN_KEY === 'PRI' ? 'PK' : row.COLUMN_KEY === 'UNI' ? 'UNI' : '',
+        ...(row.COLUMN_COMMENT ? { comment: row.COLUMN_COMMENT } : {}),
+        defaultValue: row.COLUMN_DEFAULT ?? null,
+        autoIncrement: /auto_increment/i.test(row.EXTRA ?? '')
       }
       table.columns.push(column)
     }
@@ -98,8 +106,42 @@ export class MysqlDriver implements DatabaseDriver {
     return { kind: 'rows', columns, rows, truncated }
   }
 
-  tableSelectSql(schema: string, table: string, limit: number, offset: number): string {
-    return `SELECT * FROM ${quoteTable(schema, table, 'mysql')} LIMIT ${limit} OFFSET ${offset}`
+  async execute(sql: string, params: unknown[] = []): Promise<number> {
+    const [result] = await this.requireConnection().execute(sql, params as (string | number | boolean | null)[])
+    return (result as { affectedRows?: number }).affectedRows ?? 0
+  }
+
+  async beginTransaction(): Promise<void> {
+    await this.requireConnection().query('START TRANSACTION')
+  }
+
+  async commit(): Promise<void> {
+    await this.requireConnection().query('COMMIT')
+  }
+
+  async rollback(): Promise<void> {
+    await this.requireConnection().query('ROLLBACK')
+  }
+
+  async ddl(schema: string, table: string): Promise<string> {
+    const [rows] = await this.requireConnection().query<RowDataPacket[]>(
+      `SHOW CREATE TABLE ${quoteIdent(schema, 'mysql')}.${quoteIdent(table, 'mysql')}`
+    )
+    const row = rows[0] as Record<string, string> | undefined
+    return row ? Object.values(row).slice(1).join('\n') : `-- DDL not available for ${table}`
+  }
+
+  tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {
+    return buildTableSelectSql('mysql', schema, table, {
+      limit,
+      offset,
+      ...(options ?? {}),
+      columns: options?.columns ?? []
+    })
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name, 'mysql')
   }
 
   async close(): Promise<void> {

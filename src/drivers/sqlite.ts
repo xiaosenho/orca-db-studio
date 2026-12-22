@@ -1,7 +1,8 @@
 // SQLite driver backed by Node's built-in node:sqlite (no native addons).
 import type { ColumnInfo, TableInfo } from '../protocol'
-import { QueryError, quoteIdent, quoteTable } from '../query'
-import type { DatabaseDriver, DriverConfig, QueryDriverOptions } from './types'
+import { QueryError, quoteIdent } from '../query'
+import { buildTableSelectSql } from '../sqlgen'
+import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 import type { RawQueryResult } from '../query'
 
 type SqliteDatabase = {
@@ -12,7 +13,8 @@ type SqliteDatabase = {
 type SqliteStatement = {
   columns(): { name: string }[]
   iterate(): IterableIterator<Record<string, unknown>>
-  run(): { changes: number | bigint; lastInsertRowid: number | bigint }
+  get(...params: unknown[]): unknown
+  run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint }
 }
 
 async function loadSqlite(): Promise<{ DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => SqliteDatabase }> {
@@ -62,17 +64,27 @@ export class SqliteDriver implements DatabaseDriver {
   }
 
   private inspectColumns(schema: string, table: string): ColumnInfo[] {
-    const stmt = this.requireDb().prepare(`PRAGMA ${quoteIdent(schema, 'sqlite')}.table_info(${quoteIdent(table, 'sqlite')})`)
-    return [...stmt.iterate()].map((row) => {
-      const pk = Number(row.pk ?? 0)
-      const notnull = Number(row.notnull ?? 0)
-      return {
-        name: String(row.name ?? ''),
-        type: String(row.type ?? '').toUpperCase() || 'ANY',
-        nullable: notnull === 0 && pk === 0,
-        key: pk > 0 ? 'PK' : ''
-      }
-    })
+    const stmt = this.requireDb().prepare(
+      `PRAGMA ${quoteIdent(schema, 'sqlite')}.table_xinfo(${quoteIdent(table, 'sqlite')})`
+    )
+    return [...stmt.iterate()]
+      .filter((row) => Number(row.hidden ?? 0) === 0)
+      .map((row) => {
+        const pk = Number(row.pk ?? 0)
+        const notnull = Number(row.notnull ?? 0)
+        const type = String(row.type ?? '').toUpperCase() || 'ANY'
+        const defaultValue = row.dflt_value === null || row.dflt_value === undefined
+          ? null
+          : String(row.dflt_value)
+        return {
+          name: String(row.name ?? ''),
+          type,
+          nullable: notnull === 0 && pk === 0,
+          key: pk > 0 ? 'PK' : '',
+          defaultValue,
+          autoIncrement: pk > 0 && type === 'INTEGER'
+        }
+      })
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {
@@ -100,8 +112,41 @@ export class SqliteDriver implements DatabaseDriver {
     return { kind: 'rows', columns, rows, truncated }
   }
 
-  tableSelectSql(schema: string, table: string, limit: number, offset: number): string {
-    return `SELECT * FROM ${quoteTable(schema, table, 'sqlite')} LIMIT ${limit} OFFSET ${offset}`
+  async execute(sql: string, params: unknown[] = []): Promise<number> {
+    const result = this.requireDb().prepare(sql).run(...params)
+    return Number(result.changes ?? 0)
+  }
+
+  async beginTransaction(): Promise<void> {
+    this.requireDb().exec('BEGIN')
+  }
+
+  async commit(): Promise<void> {
+    this.requireDb().exec('COMMIT')
+  }
+
+  async rollback(): Promise<void> {
+    this.requireDb().exec('ROLLBACK')
+  }
+
+  async ddl(schema: string, table: string): Promise<string> {
+    const row = this.requireDb().prepare(
+      `SELECT sql FROM ${quoteIdent(schema, 'sqlite')}.sqlite_master WHERE type IN ('table','view') AND name = ?`
+    ).get(table) as { sql?: string } | undefined
+    return row?.sql ? String(row.sql) : `-- DDL not available for ${table}`
+  }
+
+  tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {
+    return buildTableSelectSql('sqlite', schema, table, {
+      limit,
+      offset,
+      ...(options ?? {}),
+      columns: options?.columns ?? []
+    })
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name, 'sqlite')
   }
 
   async close(): Promise<void> {

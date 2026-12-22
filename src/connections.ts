@@ -46,6 +46,8 @@ export function validateConnectionInput(
     ? (input.color as string)
     : 'neutral'
   const readOnly = input.readOnly === true
+  const pinned = input.pinned === true
+  const production = input.production === true
 
   let host: string | undefined
   let port: number | undefined
@@ -78,6 +80,8 @@ export function validateConnectionInput(
     name,
     color,
     readOnly,
+    ...(pinned ? { pinned: true } : {}),
+    ...(production ? { production: true } : {}),
     ...(group ? { group } : {}),
     ...(host ? { host } : {}),
     ...(port !== undefined ? { port } : {}),

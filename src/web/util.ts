@@ -1,0 +1,205 @@
+// Small helpers for the workbench: escaping, exports, client-side result shaping and host bridge.
+import type { Cell, FilterSpec, QueryResult, SortSpec } from '../protocol'
+
+/** Compact filter syntax: `>10`, `<=5`, `=x`, `!=x`, `NULL`, `!NULL`, plain text = contains. */
+export function parseFilter(input: string, column: string): FilterSpec | null {
+  const text = input.trim()
+  if (!text) return null
+  if (/^null$/i.test(text)) return { column, op: 'isNull' }
+  if (/^!null$/i.test(text)) return { column, op: 'notNull' }
+  const match = text.match(/^(>=|<=|!=|>|<|=)\s*(.*)$/)
+  const ops: Record<string, FilterSpec['op']> = {
+    '>': 'gt', '>=': 'gte', '<': 'lt', '<=': 'lte', '=': 'eq', '!=': 'neq'
+  }
+  if (match) return { column, op: ops[match[1]], value: match[2] }
+  return { column, op: 'contains', value: text }
+}
+
+export function esc(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+export function attr(value: unknown): string {
+  return esc(value)
+}
+
+export function uid(prefix = 'id'): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 9)}-${Date.now().toString(36)}`
+}
+
+export function request<K extends keyof import('orca').PluginRequests>(
+  name: K,
+  ...args: import('orca').PluginRequestArgs<K>
+): Promise<import('orca').PluginRequestOutput<K>> {
+  return orca.plugin.request(name, ...args)
+}
+
+export function toast(message: string, tone: 'info' | 'success' | 'error' = 'info'): void {
+  const host = document.getElementById('toast')
+  if (!host) return
+  host.textContent = message
+  host.className = `toast show ${tone}`
+  window.setTimeout(() => { host.className = 'toast' }, 3200)
+}
+
+export function csvCell(value: Cell): string {
+  if (value === null) return ''
+  const text = String(value)
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+export function toCsv(columns: string[], rows: Cell[][]): string {
+  return [columns.map(csvCell).join(','), ...rows.map((row) => row.map(csvCell).join(','))].join('\r\n')
+}
+
+export function toJson(columns: string[], rows: Cell[][]): string {
+  return JSON.stringify(rows.map((row) => {
+    const record: Record<string, Cell> = {}
+    columns.forEach((column, index) => { record[column] = row[index] ?? null })
+    return record
+  }), null, 2)
+}
+
+export function toSqlInserts(table: string, columns: string[], rows: Cell[][]): string {
+  const quoted = columns.map((column) => `"${column.replace(/"/g, '""')}"`).join(', ')
+  const values = rows.map((row) =>
+    `  (${row.map((cell) => {
+      if (cell === null) return 'NULL'
+      if (typeof cell === 'number' || typeof cell === 'boolean') return String(cell)
+      return `'${String(cell).replace(/'/g, "''")}'`
+    }).join(', ')})`
+  )
+  return values.length
+    ? `INSERT INTO "${table}" (${quoted}) VALUES\n${values.join(',\n')};`
+    : `-- No rows to export from ${table}`
+}
+
+/** Saves through Orca's dialog when available, otherwise a browser download. */
+export async function saveFile(name: string, content: string, mime: string): Promise<void> {
+  if (orca.files?.saveAs) {
+    const answer = await orca.files.saveAs({ suggestedName: name, mimeType: mime, data: content })
+    if (answer.status === 'saved') toast(`已保存 ${name}`, 'success')
+    return
+  }
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  URL.revokeObjectURL(url)
+  toast(`已下载 ${name}`, 'success')
+}
+
+export async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast('已复制到剪贴板', 'success')
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = text
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    area.remove()
+    toast('已复制到剪贴板', 'success')
+  }
+}
+
+function matches(value: Cell, filter: FilterSpec): boolean {
+  const text = value === null ? '' : String(value)
+  const needle = filter.value ?? ''
+  switch (filter.op) {
+    case 'isNull': return value === null
+    case 'notNull': return value !== null
+    case 'eq': return text === needle
+    case 'neq': return text !== needle
+    case 'contains': return text.toLowerCase().includes(needle.toLowerCase())
+    case 'startsWith': return text.toLowerCase().startsWith(needle.toLowerCase())
+    case 'gt': return Number(text) > Number(needle)
+    case 'gte': return Number(text) >= Number(needle)
+    case 'lt': return Number(text) < Number(needle)
+    case 'lte': return Number(text) <= Number(needle)
+    default: return true
+  }
+}
+
+/** Client-side sort/filter for query-result tabs (table tabs do this in the worker). */
+export function shapeResult(result: QueryResult, sort: SortSpec[], filters: FilterSpec[]): QueryResult {
+  const index = new Map(result.columns.map((column, i) => [column, i]))
+  let rows = result.rows.filter((row) => filters.every((filter) => {
+    const at = index.get(filter.column)
+    return at === undefined || matches(row[at] ?? null, filter)
+  }))
+  if (sort.length) {
+    rows = [...rows].sort((a, b) => {
+      for (const spec of sort) {
+        const at = index.get(spec.column)
+        if (at === undefined) continue
+        const left = a[at]
+        const right = b[at]
+        let order = 0
+        if (left === null && right !== null) order = -1
+        else if (left !== null && right === null) order = 1
+        else if (left !== right) {
+          order = typeof left === 'number' && typeof right === 'number'
+            ? left - right
+            : String(left).localeCompare(String(right))
+        }
+        if (order) return spec.dir === 'desc' ? -order : order
+      }
+      return 0
+    })
+  }
+  return { ...result, rows, rowCount: rows.length }
+}
+
+export function parseCsv(text: string): { columns: string[]; rows: Cell[][] } {
+  const lines: string[][] = []
+  let row: string[] = []
+  let field = ''
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++ }
+        else quoted = false
+      } else field += ch
+      continue
+    }
+    if (ch === '"') { quoted = true; continue }
+    if (ch === ',') { row.push(field); field = ''; continue }
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++
+      row.push(field); lines.push(row); row = []; field = ''
+      continue
+    }
+    field += ch
+  }
+  if (field || row.length) { row.push(field); lines.push(row) }
+  const clean = lines.filter((line) => line.some((cell) => cell !== ''))
+  if (clean.length === 0) return { columns: [], rows: [] }
+  const columns = clean[0].map((cell, i) => cell.trim() || `column_${i + 1}`)
+  return { columns, rows: clean.slice(1).map((line) => columns.map((_, i) => line[i] ?? '')) }
+}
+
+export function parseJsonRows(text: string): { columns: string[]; rows: Cell[][] } {
+  const value: unknown = JSON.parse(text)
+  const records = Array.isArray(value) ? value : [value]
+  const objects = records.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+  const columns = [...new Set(objects.flatMap((item) => Object.keys(item)))]
+  const rows = objects.map((item) => columns.map((column) => {
+    const cell = item[column]
+    return cell === null || cell === undefined || typeof cell === 'string' || typeof cell === 'number' || typeof cell === 'boolean'
+      ? (cell ?? null)
+      : JSON.stringify(cell)
+  }))
+  return { columns, rows }
+}

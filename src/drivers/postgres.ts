@@ -1,9 +1,10 @@
 // PostgreSQL driver using `pg` (pure JS, bundled into dist/worker.mjs).
 import { Client } from 'pg'
 import type { ColumnInfo, TableInfo } from '../protocol'
-import { QueryError, boundedSql, quoteTable } from '../query'
+import { QueryError, boundedSql, quoteIdent } from '../query'
+import { buildTableSelectSql } from '../sqlgen'
 import type { RawQueryResult } from '../query'
-import type { DatabaseDriver, DriverConfig, QueryDriverOptions } from './types'
+import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 
 type PgColumnRow = {
   table_name: string
@@ -12,6 +13,7 @@ type PgColumnRow = {
   data_type: string
   udt_name: string
   is_nullable: string
+  column_default: string | null
 }
 
 export class PostgresDriver implements DatabaseDriver {
@@ -52,7 +54,7 @@ export class PostgresDriver implements DatabaseDriver {
     const client = this.requireClient()
     const [columnsResult, pkResult] = await Promise.all([
       client.query<PgColumnRow>(
-        `SELECT t.table_name, t.table_type, c.column_name, c.data_type, c.udt_name, c.is_nullable ` +
+        `SELECT t.table_name, t.table_type, c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default ` +
         `FROM information_schema.tables t ` +
         `JOIN information_schema.columns c ` +
         `  ON c.table_schema = t.table_schema AND c.table_name = t.table_name ` +
@@ -83,11 +85,14 @@ export class PostgresDriver implements DatabaseDriver {
         }
         tables.set(row.table_name, table)
       }
+      const key = keys.has(`${row.table_name}.${row.column_name}`) ? 'PK' : ''
       const column: ColumnInfo = {
         name: row.column_name,
         type: row.udt_name || row.data_type,
         nullable: row.is_nullable === 'YES',
-        key: keys.has(`${row.table_name}.${row.column_name}`) ? 'PK' : ''
+        key,
+        defaultValue: row.column_default ?? null,
+        autoIncrement: /nextval\(/i.test(row.column_default ?? '')
       }
       table.columns.push(column)
     }
@@ -112,8 +117,50 @@ export class PostgresDriver implements DatabaseDriver {
     }
   }
 
-  tableSelectSql(schema: string, table: string, limit: number, offset: number): string {
-    return `SELECT * FROM ${quoteTable(schema, table, 'postgres')} LIMIT ${limit} OFFSET ${offset}`
+  async execute(sql: string, params: unknown[] = []): Promise<number> {
+    const result = await this.requireClient().query(sql, params)
+    return result.rowCount ?? 0
+  }
+
+  async beginTransaction(): Promise<void> {
+    await this.requireClient().query('BEGIN')
+  }
+
+  async commit(): Promise<void> {
+    await this.requireClient().query('COMMIT')
+  }
+
+  async rollback(): Promise<void> {
+    await this.requireClient().query('ROLLBACK')
+  }
+
+  async ddl(schema: string, table: string): Promise<string> {
+    // Postgres has no built-in CREATE TABLE printer; reconstruct a readable definition
+    // from information_schema (types, nullability, defaults, primary key).
+    const columns = await this.listTables(schema)
+    const info = columns.find((item) => item.name === table)
+    if (!info) return `-- DDL not available for ${table}`
+    const lines = info.columns.map((column) => {
+      const parts = [`  ${this.quoteIdent(column.name)} ${column.type}`]
+      if (!column.nullable) parts.push('NOT NULL')
+      if (column.defaultValue) parts.push(`DEFAULT ${column.defaultValue}`)
+      if (column.key === 'PK') parts.push('PRIMARY KEY')
+      return parts.join(' ')
+    })
+    return `CREATE TABLE ${quoteIdent(schema, 'postgres')}.${quoteIdent(table, 'postgres')} (\n${lines.join(',\n')}\n);`
+  }
+
+  tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {
+    return buildTableSelectSql('postgres', schema, table, {
+      limit,
+      offset,
+      ...(options ?? {}),
+      columns: options?.columns ?? []
+    })
+  }
+
+  quoteIdent(name: string): string {
+    return quoteIdent(name, 'postgres')
   }
 
   async close(): Promise<void> {

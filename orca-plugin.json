@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "db-studio",
   "name": "DB Studio",
-  "version": "0.1.0",
-  "description": "Manage MySQL, PostgreSQL and SQLite connections, browse schemas and run SQL from an Orca sidebar panel.",
+  "version": "0.2.0",
+  "description": "A native DBX-style database workbench for MySQL, PostgreSQL and SQLite inside Orca — sidebar panel and full-window .dbstudio editor.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -16,8 +16,28 @@
         "id": "db-studio",
         "title": "DB Studio",
         "icon": "database",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "dist/web/workbench.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "db-studio-workbench",
+        "title": "DB Studio 工作台",
+        "extensions": [".dbstudio"],
+        "entry": "dist/web/workbench.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "db-studio-workbench",
+        "title": "DB Studio 工作台",
+        "extension": ".dbstudio",
+        "template": "src/web/workbench.template.json"
       }
     ]
   },

@@ -1,4 +1,4 @@
-// Shared contract for the DB Studio panel <-> worker bridge.
+// Shared contract for the DB Studio workbench <-> worker bridge.
 export type Engine = 'mysql' | 'postgres' | 'sqlite'
 
 /** Stored connection metadata. Passwords are NEVER part of this type. */
@@ -14,6 +14,10 @@ export type ConnectionMeta = {
   username?: string
   sqlitePath?: string
   readOnly: boolean
+  /** Pin at the top of the connection tree. */
+  pinned?: boolean
+  /** Extra guard: grid writes need an explicit acknowledgement. */
+  production?: boolean
 }
 
 export type ConnectionInput = Omit<ConnectionMeta, 'id'>
@@ -23,6 +27,9 @@ export type ColumnInfo = {
   type: string
   nullable: boolean
   key: string
+  comment?: string
+  defaultValue?: string | null
+  autoIncrement?: boolean
 }
 
 export type TableInfo = {
@@ -30,6 +37,7 @@ export type TableInfo = {
   name: string
   kind: 'table' | 'view'
   columns: ColumnInfo[]
+  rowCount?: number
 }
 
 export type Cell = string | number | boolean | null
@@ -44,6 +52,8 @@ export type QueryResult = {
   offset?: number
   truncated?: boolean
   notice?: string
+  /** Column types in the same order as `columns` (when the worker knows them). */
+  columnTypes?: string[]
 }
 
 export type QueryResponse = { ok: true; result: QueryResult } | { ok: false; error: string; durationMs: number }
@@ -69,6 +79,40 @@ export type ConnectionTestResponse = {
   engine: Engine
   error?: string
 }
+
+export type SortSpec = { column: string; dir: 'asc' | 'desc' }
+export type FilterOp = 'eq' | 'neq' | 'contains' | 'startsWith' | 'gt' | 'gte' | 'lt' | 'lte' | 'isNull' | 'notNull'
+export type FilterSpec = { column: string; op: FilterOp; value?: string }
+
+/** A pending grid edit. `key` is the original primary-key row used for WHERE. */
+export type RowEdit =
+  | { kind: 'insert'; tempId: string; values: Record<string, Cell> }
+  | { kind: 'update'; tempId: string; key: Record<string, Cell>; values: Record<string, Cell> }
+  | { kind: 'delete'; tempId: string; key: Record<string, Cell> }
+
+export type EditRequest = {
+  connectionId?: string | null
+  schema: string
+  table: string
+  edits: RowEdit[]
+  /** 'preview' generates SQL without executing; 'commit' runs one transaction. */
+  mode?: 'preview' | 'commit'
+  /** Required once for a connection marked `production`. */
+  allowProduction?: boolean
+}
+
+export type EditResponse =
+  | {
+      ok: true
+      mode: 'preview' | 'commit'
+      /** Human-readable, safely escaped SQL (same statements that are executed). */
+      sql: string[]
+      rowsAffected: number
+      durationMs: number
+    }
+  | { ok: false; error: string; sql?: string[] }
+
+export type DdlResponse = { ok: true; ddl: string } | { ok: false; error: string }
 
 declare module 'orca' {
   interface PluginRequests {
@@ -110,8 +154,18 @@ declare module 'orca' {
         table: string
         limit?: number
         offset?: number
+        sort?: SortSpec[]
+        filters?: FilterSpec[]
       }
       output: QueryResponse
+    }
+    'db.ddl': {
+      input: { connectionId?: string | null; schema: string; table: string }
+      output: DdlResponse
+    }
+    'db.edits': {
+      input: EditRequest
+      output: EditResponse
     }
     'db.history': {
       output: { entries: QueryHistoryEntry[] }

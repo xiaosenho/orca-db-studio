@@ -4,7 +4,9 @@
   "private": true,
   "description": "Native Orca DB Studio plugin: MySQL, PostgreSQL and SQLite in a sidebar panel",
   "scripts": {
-    "build": "esbuild src/worker.ts --bundle --format=esm --platform=node --target=node22 --external:node:* --external:pg-native --minify --banner:js=\"import{createRequire as __orcaRequire}from'node:module';const require=__orcaRequire(import.meta.url);\" --outfile=dist/worker.mjs --log-level=warning",
+    "build:worker": "esbuild src/worker.ts --bundle --format=esm --platform=node --target=node22 --external:node:* --external:pg-native --minify --banner:js=\"import{createRequire as __orcaRequire}from'node:module';const require=__orcaRequire(import.meta.url);\" --outfile=dist/worker.mjs --log-level=warning",
+    "build:web": "esbuild src/web/app.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/web/app.js --log-level=warning && cp src/web/workbench.html dist/web/workbench.html",
+    "build": "npm run build:worker && npm run build:web",
     "typecheck": "tsc -p ."
   },
   "dependencies": {
@@ -12,6 +14,13 @@
     "pg": "^8.16.3"
   },
   "devDependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/highlight": "^1.2.5",
     "@types/node": "^22.15.0",
     "@types/pg": "^8.15.0",
     "esbuild": "^0.25.0",

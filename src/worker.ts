@@ -4,8 +4,16 @@ import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
 import { withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
-import type { ConnectionMeta, QueryHistoryEntry, QueryResponse, SchemaResponse } from './protocol'
+import type {
+  ConnectionMeta,
+  DdlResponse,
+  EditResponse,
+  QueryHistoryEntry,
+  QueryResponse,
+  SchemaResponse
+} from './protocol'
 import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
+import { buildEditStatement, type SqlStatement } from './sqlgen'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 function safeError(error: unknown): string {
@@ -132,23 +140,92 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.table', async ({ connectionId, schema, table, limit, offset }): Promise<QueryResponse> => {
+  orca.panels.handle('db.table', async ({ connectionId, schema, table, limit, offset, sort, filters }): Promise<QueryResponse> => {
     const started = Date.now()
     try {
       const { config } = await resolveConfig(orca, store, connectionId)
       const rowLimit = Math.max(1, Math.min(1000, Math.floor(limit ?? 50)))
       const rowOffset = Math.max(0, Math.floor(offset ?? 0))
       const result = await withDriver(config, async (driver) => {
-        const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset)
+        const tables = await driver.listTables(schema)
+        const info = tables.find((item) => item.name === table)
+        const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, {
+          ...(sort ? { sort } : {}),
+          ...(filters ? { filters } : {}),
+          columns: info?.columns.map((column) => column.name) ?? []
+        })
         assertReadOnlyStatement(sql, Boolean(config.readOnly))
-        return driver.query(sql, { rowLimit })
+        return {
+          raw: await driver.query(sql, { rowLimit }),
+          types: info?.columns.map((column) => column.type)
+        }
       })
       return {
         ok: true,
-        result: normalizeResult(result, Date.now() - started, { limit: rowLimit, offset: rowOffset })
+        result: normalizeResult(result.raw, Date.now() - started, {
+          limit: rowLimit,
+          offset: rowOffset,
+          ...(result.types ? { columnTypes: result.types } : {})
+        })
       }
     } catch (error) {
       return { ok: false, error: safeError(error), durationMs: Date.now() - started }
+    }
+  })
+
+  orca.panels.handle('db.ddl', async ({ connectionId, schema, table }): Promise<DdlResponse> => {
+    try {
+      const { config } = await resolveConfig(orca, store, connectionId)
+      return await withDriver(config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.edits', async (input): Promise<EditResponse> => {
+    const started = Date.now()
+    let statements: SqlStatement[] = []
+    try {
+      const { config, meta } = await resolveConfig(orca, store, input.connectionId)
+      if (meta.readOnly) throw new QueryError('This connection is read-only; edits are disabled.')
+      if (meta.production && !input.allowProduction) {
+        throw new QueryError('This connection is marked production. Confirm the write to allow it.')
+      }
+      if (!Array.isArray(input.edits) || input.edits.length === 0) {
+        throw new QueryError('No pending edits to apply.')
+      }
+      if (input.edits.length > 1000) throw new QueryError('Too many edits in one commit (limit 1000).')
+      const mode = input.mode === 'preview' ? 'preview' : 'commit'
+      return await withDriver(config, async (driver) => {
+        const tables = await driver.listTables(input.schema)
+        const info = tables.find((item) => item.name === input.table && item.kind === 'table')
+        if (!info) throw new QueryError('Table not found or is a view; edits are disabled.')
+        statements = input.edits.map((edit) =>
+          buildEditStatement(config.engine, input.schema, input.table, edit, info.columns)
+        )
+        const sql = statements.map((statement) => statement.preview)
+        if (mode === 'preview') {
+          return { ok: true, mode, sql, rowsAffected: 0, durationMs: Date.now() - started }
+        }
+        let rowsAffected = 0
+        await driver.beginTransaction()
+        try {
+          for (const statement of statements) {
+            rowsAffected += await driver.execute(statement.text, statement.params)
+          }
+          await driver.commit()
+        } catch (error) {
+          try { await driver.rollback() } catch { /* transaction already ended */ }
+          throw error
+        }
+        return { ok: true, mode, sql, rowsAffected, durationMs: Date.now() - started }
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        error: safeError(error),
+        ...(statements.length ? { sql: statements.map((statement) => statement.preview) } : {})
+      }
     }
   })
 

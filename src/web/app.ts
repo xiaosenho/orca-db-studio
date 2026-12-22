@@ -1,0 +1,1697 @@
+// DB Studio workbench: one HTML/JS app for the sidebar panel and the .dbstudio editor tab.
+// All database access goes through orca.plugin.request to the trusted worker.
+import './styles.css'
+import { createEditor, type EditorHandle } from './editor'
+import {
+  attr, copyText, esc, parseFilter, request, saveFile, shapeResult, toast, uid,
+  toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
+} from './util'
+import type {
+  Cell, ColumnInfo, ConnectionMeta, Engine, FilterSpec, QueryHistoryEntry,
+  QueryResult, RowEdit, SortSpec, TableInfo
+} from '../protocol'
+
+type FormDraft = {
+  engine: Engine
+  name: string
+  group: string
+  color: string
+  host: string
+  port: string
+  database: string
+  username: string
+  password: string
+  sqlitePath: string
+  readOnly: boolean
+  pinned: boolean
+  production: boolean
+}
+
+type DraftRow = {
+  tempId: string
+  kind: 'insert' | 'update'
+  key: Record<string, Cell>
+  values: Record<string, Cell>
+}
+
+type BaseTab = {
+  id: string
+  title: string
+  connectionId: string | null
+  result: QueryResult | null
+  error: string | null
+  sort: SortSpec[]
+  filters: Record<string, string>
+  running: boolean
+  selected: { row: number; col: number } | null
+}
+type QueryTab = BaseTab & { kind: 'query'; sql: string }
+type TableTab = BaseTab & {
+  kind: 'table'
+  schema: string
+  table: string
+  columns: ColumnInfo[]
+  offset: number
+  pageSize: number
+  drafts: Map<string, DraftRow>
+  deleted: Set<string>
+  nextTemp: number
+}
+type Tab = QueryTab | TableTab
+
+type Dialog =
+  | { kind: 'connection'; id?: string; draft: FormDraft; notice?: string }
+  | { kind: 'history' }
+  | { kind: 'ddl'; schema: string; table: string; text: string; loading: boolean }
+  | { kind: 'export'; tabId: string; format: 'csv' | 'json' | 'sql' }
+  | { kind: 'import'; tabId: string; text: string; columns: string[]; rows: Cell[][]; message: string }
+  | { kind: 'transfer'; tabId: string; target: string; targetTable: string; message: string }
+  | { kind: 'confirm'; title: string; message: string; sql?: string[]; confirmText: string }
+  | { kind: 'value'; title: string; value: string }
+  | { kind: 'about' }
+
+type State = {
+  connections: ConnectionMeta[]
+  activeId: string | null
+  rowLimit: number
+  schemas: string[]
+  activeSchema: string
+  tables: TableInfo[]
+  tabs: Tab[]
+  activeTabId: string | null
+  history: QueryHistoryEntry[]
+  expanded: Set<string>
+  search: string
+  sidebarCollapsed: boolean
+  splitSidebar: number
+  splitPane: number
+  dialog: Dialog | null
+  busy: boolean
+  editorMode: boolean
+}
+
+type WorkbenchFile = {
+  version: 1
+  tabs: Array<{
+    id: string
+    kind: 'query' | 'table'
+    title: string
+    connectionId: string | null
+    sql?: string
+    schema?: string
+    table?: string
+    sort?: SortSpec[]
+    filters?: Record<string, string>
+  }>
+  activeTabId: string | null
+  rowLimit?: number
+}
+
+const DEFAULT_DRAFT: FormDraft = {
+  engine: 'sqlite', name: '', group: '', color: 'accent', host: 'localhost', port: '3306',
+  database: '', username: '', password: '', sqlitePath: '', readOnly: false, pinned: false, production: false
+}
+
+const state: State = {
+  connections: [], activeId: null, rowLimit: 200,
+  schemas: [], activeSchema: '', tables: [], tabs: [], activeTabId: null,
+  history: [], expanded: new Set(), search: '', sidebarCollapsed: false,
+  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false
+}
+
+const editors = new Map<string, EditorHandle>()
+let persist: ((value: WorkbenchFile) => void) | null = null
+let confirmAction: (() => void) | null = null
+
+function q<T extends HTMLElement = HTMLElement>(id: string): T {
+  const element = document.getElementById(id) as T | null
+  if (!element) throw new Error(`Missing element #${id}`)
+  return element
+}
+
+function activeTab(): Tab | null {
+  return state.tabs.find((tab) => tab.id === state.activeTabId) ?? null
+}
+
+function activeConnection(): ConnectionMeta | null {
+  return state.connections.find((connection) => connection.id === state.activeId) ?? null
+}
+
+function connectionFor(tab: Tab): ConnectionMeta | null {
+  return state.connections.find((connection) => connection.id === tab.connectionId) ?? null
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function tableKey(schema: string, name: string): string {
+  return `${schema}.${name}`
+}
+
+function sortIndicator(sort: SortSpec[], column: string): string {
+  const found = sort.find((item) => item.column === column)
+  return found ? (found.dir === 'asc' ? '▲' : '▼') : ''
+}
+
+function draftFrom(meta: ConnectionMeta): FormDraft {
+  return {
+    engine: meta.engine,
+    name: meta.name,
+    group: meta.group ?? '',
+    color: meta.color ?? 'accent',
+    host: meta.host ?? 'localhost',
+    port: String(meta.port ?? (meta.engine === 'postgres' ? 5432 : 3306)),
+    database: meta.database ?? '',
+    username: meta.username ?? '',
+    password: '',
+    sqlitePath: meta.sqlitePath ?? '',
+    readOnly: meta.readOnly,
+    pinned: meta.pinned === true,
+    production: meta.production === true
+  }
+}
+
+function buildConnectionInput(draft: FormDraft) {
+  const port = draft.port.trim() === '' ? undefined : Number(draft.port)
+  return {
+    engine: draft.engine,
+    name: draft.name,
+    color: draft.color,
+    readOnly: draft.readOnly,
+    pinned: draft.pinned,
+    production: draft.production,
+    ...(draft.group.trim() ? { group: draft.group } : {}),
+    ...(draft.engine === 'sqlite'
+      ? { sqlitePath: draft.sqlitePath }
+      : { host: draft.host, ...(port !== undefined ? { port } : {}), database: draft.database, username: draft.username })
+  }
+}
+
+function workbenchFile(): WorkbenchFile {
+  return {
+    version: 1,
+    tabs: state.tabs.map((tab) => ({
+      id: tab.id,
+      kind: tab.kind,
+      title: tab.title,
+      connectionId: tab.connectionId,
+      ...(tab.kind === 'query' ? { sql: tab.sql } : { schema: tab.schema, table: tab.table }),
+      sort: tab.sort,
+      filters: tab.filters
+    })),
+    activeTabId: state.activeTabId,
+    rowLimit: state.rowLimit
+  }
+}
+
+function persistNow(): void {
+  if (persist) persist(workbenchFile())
+}
+
+// ---------------------------------------------------------------- boot ----------------------------------------------------------------
+
+async function boot(): Promise<void> {
+  renderShell()
+  bindEvents()
+  state.editorMode = Boolean(orca.document)
+  if (!state.editorMode && window.innerWidth < 600) state.sidebarCollapsed = true
+  applyLayout()
+  orca.on('theme', () => {
+    q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+    renderAll()
+  })
+  orca.plugin.on('db.changed', ({ connections, activeId }) => {
+    state.connections = connections
+    state.activeId = activeId
+    void loadSchema()
+  })
+
+  await loadConnections()
+  await loadHistory()
+
+  if (orca.document) {
+    const session = await orca.document.session<WorkbenchFile>({
+      decode: (content) => (content.kind === 'text' ? safeParse(content.text) : emptyFile()),
+      encode: (value) => ({ kind: 'text', text: JSON.stringify(value, null, 2) }),
+      merge: (base, outside, mine) => mergeWorkbench(base, outside, mine),
+      debounceMs: 300
+    })
+    persist = (value) => session.change(value)
+    session.onReplace((value) => {
+      applyWorkbenchFile(value)
+      for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+      renderAll()
+    })
+    applyWorkbenchFile(session.value)
+    for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+  }
+
+  if (state.tabs.length === 0) newQuery()
+  renderAll()
+}
+
+function emptyFile(): WorkbenchFile {
+  return { version: 1, tabs: [], activeTabId: null }
+}
+
+function safeParse(text: string): WorkbenchFile {
+  try {
+    const value = JSON.parse(text) as WorkbenchFile
+    if (value && Array.isArray(value.tabs)) return value
+  } catch { /* a fresh .dbstudio file may be empty */ }
+  return emptyFile()
+}
+
+function mergeWorkbench(_base: WorkbenchFile, outside: WorkbenchFile, mine: WorkbenchFile): WorkbenchFile {
+  const byId = new Map<string, WorkbenchFile['tabs'][number]>()
+  for (const tab of outside.tabs) byId.set(tab.id, tab)
+  for (const tab of mine.tabs) byId.set(tab.id, tab)
+  return {
+    version: 1,
+    tabs: [...byId.values()],
+    activeTabId: mine.activeTabId ?? outside.activeTabId,
+    rowLimit: mine.rowLimit ?? outside.rowLimit
+  }
+}
+
+function applyWorkbenchFile(file: WorkbenchFile): void {
+  for (const handle of editors.values()) handle.destroy()
+  editors.clear()
+  state.tabs = file.tabs.map((saved) => {
+    const base: BaseTab = {
+      id: saved.id,
+      title: saved.title,
+      connectionId: saved.connectionId ?? state.activeId,
+      result: null,
+      error: null,
+      sort: saved.sort ?? [],
+      filters: saved.filters ?? {},
+      running: false,
+      selected: null
+    }
+    if (saved.kind === 'query') return { ...base, kind: 'query', sql: saved.sql ?? 'SELECT 1;' }
+    const schema = saved.schema ?? ''
+    const table = saved.table ?? ''
+    const info = state.tables.find((item) => item.schema === schema && item.name === table)
+    return {
+      ...base, kind: 'table', schema, table,
+      columns: info?.columns ?? [], offset: 0, pageSize: 50,
+      drafts: new Map(), deleted: new Set(), nextTemp: 1
+    }
+  })
+  state.activeTabId = file.activeTabId && state.tabs.some((tab) => tab.id === file.activeTabId)
+    ? file.activeTabId
+    : (state.tabs[0]?.id ?? null)
+  if (file.rowLimit) state.rowLimit = file.rowLimit
+}
+
+// ---------------------------------------------------------------- data loading ----------------------------------------------------------------
+
+async function loadConnections(schema?: string): Promise<void> {
+  state.busy = true
+  renderToolbar()
+  try {
+    const list = await request('db.connections.list')
+    state.connections = list.connections
+    state.rowLimit = list.rowLimit
+    const activeId = list.activeId && list.connections.some((item) => item.id === list.activeId)
+      ? list.activeId
+      : (list.connections[0]?.id ?? null)
+    if (activeId !== state.activeId) {
+      state.activeId = activeId
+      await request('db.connections.active', { id: activeId })
+    }
+    await loadSchema(schema)
+  } catch (error) {
+    toast(message(error), 'error')
+    state.busy = false
+    renderToolbar()
+  }
+}
+
+async function loadSchema(schema?: string): Promise<void> {
+  if (!state.activeId) {
+    state.schemas = []
+    state.activeSchema = ''
+    state.tables = []
+    state.busy = false
+    renderAll()
+    return
+  }
+  state.busy = true
+  renderToolbar()
+  try {
+    const answer = await request('db.schema', schema === undefined
+      ? { connectionId: state.activeId }
+      : { connectionId: state.activeId, schema })
+    if (!answer.ok) {
+      toast(answer.error, 'error')
+      state.busy = false
+      renderAll()
+      return
+    }
+    state.schemas = answer.schemas
+    state.activeSchema = answer.activeSchema
+    state.tables = answer.tables
+    if (state.connections.length) {
+      const active = state.connections.find((connection) => connection.id === state.activeId) ?? state.connections[0]
+      state.expanded.add(`g:${active.group || '默认分组'}`)
+      state.expanded.add(`c:${active.id}`)
+      if (answer.tables[0]) state.expanded.add(`t:${answer.tables[0].schema}:${answer.tables[0].name}`)
+    }
+    state.busy = false
+    for (const tab of state.tabs) {
+      if (tab.kind === 'table') {
+        const info = state.tables.find((table) => table.schema === tab.schema && table.name === tab.table)
+        if (info) tab.columns = info.columns
+        await loadTable(tab, tab.offset)
+      }
+    }
+    renderAll()
+  } catch (error) {
+    toast(message(error), 'error')
+    state.busy = false
+    renderAll()
+  }
+}
+
+async function loadHistory(): Promise<void> {
+  try {
+    const answer = await request('db.history')
+    state.history = answer.entries
+    if (state.dialog?.kind === 'history') renderDialog()
+  } catch { /* history is best-effort */ }
+}
+
+function filtersFor(tab: Tab): FilterSpec[] {
+  return Object.entries(tab.filters)
+    .map(([column, value]) => parseFilter(value, column))
+    .filter((filter): filter is FilterSpec => filter !== null)
+}
+
+async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
+  tab.offset = offset
+  tab.running = true
+  renderPane()
+  try {
+    const answer = await request('db.table', {
+      connectionId: tab.connectionId,
+      schema: tab.schema,
+      table: tab.table,
+      limit: tab.pageSize,
+      offset,
+      sort: tab.sort,
+      filters: filtersFor(tab)
+    })
+    if (answer.ok) {
+      tab.result = answer.result
+      tab.error = null
+      if (answer.result.columnTypes?.length) {
+        tab.columns = tab.columns.map((column, index) => ({
+          ...column,
+          ...(answer.result.columnTypes?.[index] ? { type: answer.result.columnTypes[index] } : {})
+        }))
+      }
+    } else {
+      tab.error = answer.error
+    }
+  } catch (error) {
+    tab.error = message(error)
+  }
+  tab.running = false
+  renderPane()
+  renderStatus()
+}
+
+async function runQuery(tab: QueryTab): Promise<void> {
+  if (!tab.connectionId) { toast('请先选择或新建连接', 'error'); return }
+  const handle = editors.get(tab.id)
+  let sql = tab.sql
+  if (handle) {
+    const { from, to } = handle.getSelection()
+    if (from !== to) sql = tab.sql.slice(from, to)
+  }
+  if (!sql.trim()) { toast('请输入 SQL 语句', 'error'); return }
+  tab.running = true
+  tab.error = null
+  renderPane()
+  try {
+    const answer = await request('db.query', {
+      connectionId: tab.connectionId, sql, limit: state.rowLimit
+    })
+    if (answer.ok) {
+      tab.result = answer.result
+      tab.error = null
+    } else {
+      tab.result = null
+      tab.error = answer.error
+    }
+    await loadHistory()
+  } catch (error) {
+    tab.error = message(error)
+  }
+  tab.running = false
+  renderPane()
+  renderStatus()
+}
+
+// ---------------------------------------------------------------- tabs ----------------------------------------------------------------
+
+function newQuery(sql = 'SELECT 1;'): QueryTab {
+  const tab: QueryTab = {
+    id: uid('q'), kind: 'query', title: '查询', connectionId: state.activeId,
+    sql, result: null, error: null, sort: [], filters: {}, running: false, selected: null
+  }
+  state.tabs.push(tab)
+  state.activeTabId = tab.id
+  persistNow()
+  renderAll()
+  focusEditor(tab.id)
+  return tab
+}
+
+function openTable(schema: string, name: string): void {
+  const info = state.tables.find((table) => table.schema === schema && table.name === name)
+  if (!info) return
+  const table: TableTab = {
+    id: uid('t'), kind: 'table', title: name, connectionId: state.activeId,
+    schema, table: name, columns: info.columns, result: null, error: null,
+    sort: [], filters: {}, offset: 0, pageSize: 50,
+    drafts: new Map(), deleted: new Set(), nextTemp: 1,
+    running: false, selected: null
+  }
+  state.tabs.push(table)
+  state.activeTabId = table.id
+  persistNow()
+  renderAll()
+  void loadTable(table, 0)
+}
+
+function closeTab(id: string): void {
+  const handle = editors.get(id)
+  if (handle) { handle.destroy(); editors.delete(id) }
+  state.tabs = state.tabs.filter((tab) => tab.id !== id)
+  if (state.activeTabId === id) state.activeTabId = state.tabs[state.tabs.length - 1]?.id ?? null
+  persistNow()
+  renderAll()
+}
+
+function selectTab(id: string): void {
+  state.activeTabId = id
+  persistNow()
+  renderPane()
+  renderStatus()
+  renderTabs()
+  focusEditor(id)
+}
+
+function focusEditor(id: string): void {
+  const handle = editors.get(id)
+  if (handle) window.setTimeout(() => handle.focus(), 0)
+}
+
+function setConnection(id: string): void {
+  state.activeId = id || null
+  for (const tab of state.tabs) tab.connectionId = state.activeId
+  void request('db.connections.active', { id: state.activeId })
+  void loadSchema()
+  persistNow()
+  renderAll()
+}
+
+// ---------------------------------------------------------------- grid editing ----------------------------------------------------------------
+
+function rowTempId(tab: TableTab, rowIndex: number): string {
+  return `r${tab.offset + rowIndex}`
+}
+
+function columnMap(tab: TableTab, cells: Cell[]): Record<string, Cell> {
+  const record: Record<string, Cell> = {}
+  tab.columns.forEach((column, index) => { record[column.name] = cells[index] ?? null })
+  return record
+}
+
+function pkColumns(tab: TableTab): string[] {
+  return tab.columns.filter((column) => column.key === 'PK').map((column) => column.name)
+}
+
+function editable(tab: Tab): boolean {
+  if (tab.kind !== 'table') return false
+  const connection = connectionFor(tab)
+  return !connection?.readOnly && tab.columns.some((column) => column.key === 'PK')
+}
+
+function editCell(tab: TableTab, rowIndex: number, column: number, value: string): void {
+  const name = tab.columns[column]?.name
+  if (!name) return
+  const tempId = rowTempId(tab, rowIndex)
+  const resultRows = tab.result?.rows ?? []
+  const original = resultRows[rowIndex] ?? []
+  const values = columnMap(tab, original)
+  values[name] = value === '' ? null : value
+  const key: Record<string, Cell> = {}
+  for (const pk of pkColumns(tab)) key[pk] = values[pk] ?? null
+  const existing = tab.drafts.get(tempId)
+  if (existing) {
+    existing.values[name] = values[name]
+  } else {
+    tab.drafts.set(tempId, { tempId, kind: 'update', key, values })
+  }
+  renderStatus()
+}
+
+function addRow(tab: TableTab): void {
+  const tempId = `new${tab.nextTemp++}`
+  const values: Record<string, Cell> = {}
+  for (const column of tab.columns) values[column.name] = null
+  tab.drafts.set(tempId, { tempId, kind: 'insert', key: {}, values })
+  renderPane()
+  renderStatus()
+}
+
+function deleteRow(tab: TableTab, rowIndex: number): void {
+  const tempId = rowTempId(tab, rowIndex)
+  if (tab.drafts.get(tempId)?.kind === 'insert') {
+    tab.drafts.delete(tempId)
+  } else {
+    const values = columnMap(tab, tab.result?.rows[rowIndex] ?? [])
+    const key: Record<string, Cell> = {}
+    for (const pk of pkColumns(tab)) key[pk] = values[pk] ?? null
+    tab.deleted.add(tempId)
+    tab.drafts.set(tempId, { tempId, kind: 'update', key, values })
+  }
+  renderPane()
+  renderStatus()
+}
+
+function pendingEdits(tab: TableTab): RowEdit[] {
+  const edits: RowEdit[] = []
+  for (const draft of tab.drafts.values()) {
+    if (tab.deleted.has(draft.tempId)) {
+      edits.push({ kind: 'delete', tempId: draft.tempId, key: draft.key })
+    } else if (draft.kind === 'insert') {
+      edits.push({ kind: 'insert', tempId: draft.tempId, values: draft.values })
+    } else {
+      edits.push({ kind: 'update', tempId: draft.tempId, key: draft.key, values: draft.values })
+    }
+  }
+  return edits
+}
+
+async function commitEdits(tab: TableTab): Promise<void> {
+  const edits = pendingEdits(tab)
+  if (!edits.length) { toast('没有待提交的更改', 'info'); return }
+  const connection = connectionFor(tab)
+  try {
+    const preview = await request('db.edits', {
+      connectionId: tab.connectionId, schema: tab.schema, table: tab.table, edits, mode: 'preview'
+    })
+    if (!preview.ok) { toast(preview.error, 'error'); return }
+    state.dialog = {
+      kind: 'confirm',
+      title: '确认写入',
+      message: `即将对 ${tab.schema}.${tab.table} 执行 ${edits.length} 条更改${connection?.production ? '（生产连接）' : ''}。`,
+      sql: preview.sql,
+      confirmText: '提交'
+    }
+    confirmAction = () => void doCommit(tab, edits, Boolean(connection?.production))
+    renderDialog()
+  } catch (error) {
+    toast(message(error), 'error')
+  }
+}
+
+async function doCommit(tab: TableTab, edits: RowEdit[], production: boolean): Promise<void> {
+  try {
+    const answer = await request('db.edits', {
+      connectionId: tab.connectionId, schema: tab.schema, table: tab.table,
+      edits, mode: 'commit', ...(production ? { allowProduction: true } : {})
+    })
+    if (!answer.ok) { toast(answer.error, 'error'); return }
+    tab.drafts.clear()
+    tab.deleted.clear()
+    state.dialog = null
+    confirmAction = null
+    toast(`已提交 ${answer.rowsAffected} 行`, 'success')
+    await loadTable(tab, 0)
+  } catch (error) {
+    toast(message(error), 'error')
+  }
+}
+
+function rollbackEdits(tab: TableTab): void {
+  tab.drafts.clear()
+  tab.deleted.clear()
+  toast('已回滚本地更改', 'success')
+  void loadTable(tab, tab.offset)
+}
+
+// ---------------------------------------------------------------- shell rendering ----------------------------------------------------------------
+
+function renderShell(): void {
+  q('app').innerHTML = `
+    <div class="wb">
+      <header class="toolbar" id="toolbar"></header>
+      <div class="body" id="body">
+        <aside class="sidebar" id="sidebar">
+          <div class="sidebar-head">
+            <input id="tree-search" class="search" type="search" placeholder="搜索连接 / 表 / 列" autocomplete="off">
+            <button class="icon-btn" data-act="toggle-sidebar" title="折叠侧栏">‹</button>
+          </div>
+          <div class="tree" id="tree"></div>
+          <div class="sidebar-foot">
+            <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
+          </div>
+        </aside>
+        <div class="splitter-v" id="splitter-v" title="拖动调整宽度"></div>
+        <button class="sidebar-reopen" id="sidebar-reopen" data-act="toggle-sidebar" title="展开侧栏">›</button>
+        <main class="main">
+          <div class="tabbar" id="tabbar"></div>
+          <div class="panes" id="panes"></div>
+          <div class="statusbar" id="statusbar"></div>
+        </main>
+      </div>
+      <div class="dialog-layer" id="dialog-layer"></div>
+      <div class="toast" id="toast"></div>
+    </div>`
+  applyLayout()
+}
+
+function applyLayout(): void {
+  q('sidebar').style.width = `${state.splitSidebar}px`
+  q('body').classList.toggle('sidebar-collapsed', state.sidebarCollapsed)
+}
+
+function renderToolbar(): void {
+  const active = activeConnection()
+  const options = [
+    '<option value="">— 选择连接 —</option>',
+    ...state.connections.map((connection) => `
+      <option value="${attr(connection.id)}" ${connection.id === state.activeId ? 'selected' : ''}>
+        ${esc(connection.name)}${connection.readOnly ? ' (只读)' : ''}${connection.production ? ' (生产)' : ''}
+      </option>`)
+  ].join('')
+  q('toolbar').innerHTML = `
+    <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
+    <select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>
+    <span class="toolbar-sep"></span>
+    <button class="tool-btn" data-act="new-connection" title="新建连接">新建连接</button>
+    <button class="tool-btn" data-act="new-query" title="新建查询标签 (Ctrl+T)">新建查询</button>
+    <button class="tool-btn" data-act="refresh" title="刷新架构和数据">刷新</button>
+    <button class="tool-btn" data-act="export" title="导出当前结果">导出</button>
+    <button class="tool-btn" data-act="history" title="查询历史">历史</button>
+    <button class="tool-btn" data-act="transfer" title="表到表数据传输">数据传输</button>
+    <button class="tool-btn" data-act="import" title="导入 CSV / JSON 文件">导入</button>
+    <button class="tool-btn is-disabled" title="驱动已内置：MySQL / PostgreSQL / SQLite，无需单独管理">驱动管理</button>
+    <div class="toolbar-spacer"></div>
+    <div class="more-wrap">
+      <button class="tool-btn" data-act="more" title="更多">更多 ▾</button>
+      <div class="more-menu" id="more-menu" hidden>
+        <button data-act="open-ddl">查看表 DDL</button>
+        <button data-act="set-limit">行上限：${state.rowLimit}</button>
+        <button data-act="about">关于</button>
+      </div>
+    </div>
+    ${state.busy ? '<span class="busy-dot" title="正在加载"></span>' : ''}
+    ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
+}
+
+function renderSidebar(): void {
+  const term = state.search.trim().toLowerCase()
+  const groups = new Map<string, ConnectionMeta[]>()
+  const ordered = [...state.connections].sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return a.name.localeCompare(b.name)
+  })
+  for (const connection of ordered) {
+    const group = connection.group || '默认分组'
+    if (!groups.has(group)) groups.set(group, [])
+    groups.get(group)!.push(connection)
+  }
+  const html: string[] = []
+  for (const [group, connections] of groups) {
+    const groupKey = `g:${group}`
+    const open = state.expanded.has(groupKey)
+    html.push(`
+      <div class="tree-group">
+        <div class="tree-row group-row" data-act="toggle-group" data-key="${attr(groupKey)}">
+          <span class="twisty">${open ? '▾' : '▸'}</span>
+          <span class="group-name">${esc(group)}</span>
+          <span class="count">${connections.length}</span>
+        </div>
+        ${open ? connections.map((connection) => renderConnection(connection, term)).join('') : ''}
+      </div>`)
+  }
+  q('tree').innerHTML = html.length ? html.join('') : `
+    <div class="tree-empty">
+      <div class="tree-empty-icon">▤</div>
+      <div>尚无连接</div>
+      <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
+    </div>`
+}
+
+function renderConnection(connection: ConnectionMeta, term: string): string {
+  const key = `c:${connection.id}`
+  const open = state.expanded.has(key)
+  const active = connection.id === state.activeId
+  const tables = state.tables.filter((table) => {
+    if (!term) return true
+    return table.name.toLowerCase().includes(term) ||
+      table.columns.some((column) => column.name.toLowerCase().includes(term))
+  })
+  const matched = !term || connection.name.toLowerCase().includes(term) || tables.length > 0
+  if (!matched) return ''
+  const treeRows = tables.map((table) => {
+    const tableKeyId = `t:${table.schema}:${table.name}`
+    const tableOpen = state.expanded.has(tableKeyId)
+    const columns = table.columns.filter((column) => !term || column.name.toLowerCase().includes(term))
+    return `
+      <div class="tree-row table-row" data-act="toggle-table" data-key="${attr(tableKeyId)}"
+           data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
+           title="双击打开数据标签">
+        <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
+        <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
+        <span class="node-label">${esc(table.name)}</span>
+        ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
+      </div>
+      ${tableOpen ? columns.map((column) => `
+        <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? 'NULL' : 'NOT NULL'}">
+          <span class="twisty blank"></span>
+          <span class="col-key ${column.key ? 'pk' : ''}">${column.key ? '◆' : '·'}</span>
+          <span class="node-label">${esc(column.name)}</span>
+          <span class="col-type">${esc(column.type)}</span>
+        </div>`).join('') : ''}`
+  }).join('')
+  return `
+    <div class="tree-connection">
+      <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}">
+        <span class="twisty">${open ? '▾' : '▸'}</span>
+        <span class="color-dot c-${attr(connection.color || 'accent')}"></span>
+        <span class="node-label">${esc(connection.name)}</span>
+        ${connection.pinned ? '<span class="badge pin">置顶</span>' : ''}
+        ${connection.readOnly ? '<span class="badge ro">只读</span>' : ''}
+        ${connection.production ? '<span class="badge prod">生产</span>' : ''}
+        <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="切换置顶">${connection.pinned ? '★' : '☆'}</button>
+        <button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>
+      </div>
+      ${open ? `
+        <div class="tree-row schema-row" data-act="select-schema" data-schema="${attr(state.activeSchema)}">
+          <span class="twisty blank"></span><span class="node-icon">◈</span>
+          <span class="node-label">${esc(state.activeSchema || 'schema')}</span>
+        </div>
+        ${treeRows || '<div class="tree-row muted-row">— 无匹配表 —</div>'}` : ''}
+    </div>`
+}
+
+function renderTabs(): void {
+  q('tabbar').innerHTML = `
+    <div class="tabs">${state.tabs.map((tab) => `
+      <div class="tab ${tab.id === state.activeTabId ? 'active' : ''}" data-act="select-tab" data-id="${attr(tab.id)}">
+        <span class="tab-icon">${tab.kind === 'query' ? '⌘' : '▤'}</span>
+        <span class="tab-title">${esc(tab.title)}</span>
+        ${tab.kind === 'table' && (tab.drafts.size > 0) ? '<span class="dirty-dot" title="有未提交更改"></span>' : ''}
+        <button class="tab-close" data-act="close-tab" data-id="${attr(tab.id)}" title="关闭">×</button>
+      </div>`).join('')}</div>
+    <button class="tab-plus" data-act="new-query" title="新建查询">＋</button>`
+}
+
+function renderPane(): void {
+  const pane = q('panes')
+  const tab = activeTab()
+  if (!tab) {
+    pane.innerHTML = `
+      <div class="welcome">
+        <div class="welcome-title">DB Studio 工作台</div>
+        <div class="welcome-sub">新建查询编写 SQL，或从左侧连接树双击一张表开始浏览数据。</div>
+        <div class="welcome-actions">
+          <button class="primary-btn" data-act="new-query">＋ 新建查询</button>
+          <button class="tool-btn" data-act="new-connection">新建连接</button>
+        </div>
+      </div>`
+    renderStatus()
+    return
+  }
+
+  if (tab.kind === 'query') {
+    const connection = connectionFor(tab)
+    pane.innerHTML = `
+      <div class="pane query-pane" data-tab="${attr(tab.id)}">
+        <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
+          <div class="pane-bar">
+            <button class="primary-btn" data-act="execute" ${tab.running ? 'disabled' : ''}>▶ 执行</button>
+            <span class="pane-hint">选中部分执行 · Ctrl/Cmd+Enter</span>
+            <span class="pane-spacer"></span>
+            <span class="pane-target">${connection ? esc(connection.name) : '未连接'}</span>
+            <select class="mini-select" data-act="set-row-limit" title="行上限">
+              ${[50, 200, 500, 1000].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? 'selected' : ''}>${limit} 行</option>`).join('')}
+            </select>
+          </div>
+          <div class="cm-host" id="cm-host"></div>
+          ${tab.error ? `<div class="inline-error">${esc(tab.error)}</div>` : ''}
+        </div>
+        <div class="splitter-h" id="splitter-h" title="拖动调整结果区高度"></div>
+        <div class="result-section">
+          <div class="result-bar">
+            <span class="result-label">结果</span>
+            ${tab.result ? `<span class="result-meta">${tab.result.rowCount} 行 · ${tab.result.columns.length} 列 · ${tab.result.durationMs} ms${tab.result.truncated ? ' · 已截断' : ''}</span>` : ''}
+            <span class="pane-spacer"></span>
+            <button class="mini-btn" data-act="export">导出</button>
+          </div>
+          ${tab.result ? gridHtml(tab, false) : '<div class="grid-empty">运行查询以查看结果</div>'}
+        </div>
+      </div>`
+    mountEditor(tab)
+    renderStatus()
+    return
+  }
+
+  const connection = connectionFor(tab)
+  const canEdit = editable(tab)
+  const pk = pkColumns(tab)
+  pane.innerHTML = `
+    <div class="pane table-pane" data-tab="${attr(tab.id)}">
+      <div class="pane-bar">
+        <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
+        ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
+        ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
+        <span class="pane-spacer"></span>
+        <button class="mini-btn" data-act="refresh-table">刷新</button>
+        <button class="mini-btn" data-act="open-ddl">DDL</button>
+        <button class="mini-btn" data-act="export">导出</button>
+      </div>
+      ${!canEdit ? `<div class="notice-bar">${connection?.readOnly ? '只读连接：已禁用编辑。' : pk.length ? '' : '该表没有主键，已禁用编辑以避免误写。'}</div>` : ''}
+      <div class="result-section table-result">
+        ${tab.result ? gridHtml(tab, canEdit) : '<div class="grid-empty">加载中…</div>'}
+      </div>
+      <div class="table-actions">
+        <button class="mini-btn" data-act="add-row" ${canEdit ? '' : 'disabled'}>＋ 新增行</button>
+        <button class="mini-btn" data-act="delete-row" ${canEdit ? '' : 'disabled'}>删除行</button>
+        <button class="mini-btn" data-act="commit-edits" ${canEdit ? '' : 'disabled'}>提交</button>
+        <button class="mini-btn" data-act="rollback-edits" ${canEdit ? '' : 'disabled'}>回滚</button>
+        <span class="pane-spacer"></span>
+        <button class="mini-btn" data-act="prev-page" ${tab.offset === 0 ? 'disabled' : ''}>‹ 上一页</button>
+        <span class="page-label">第 ${Math.floor(tab.offset / tab.pageSize) + 1} 页</span>
+        <button class="mini-btn" data-act="next-page" ${tab.result?.truncated ? '' : 'disabled'}>下一页 ›</button>
+      </div>
+    </div>`
+  renderStatus()
+}
+
+function mountEditor(tab: QueryTab): void {
+  const host = q('cm-host')
+  let handle = editors.get(tab.id)
+  if (!handle) {
+    handle = createEditor(host, tab.sql, connectionFor(tab)?.engine ?? 'sqlite',
+      (sql) => {
+        tab.sql = sql
+        persistNow()
+      },
+      () => void runQuery(tab))
+    editors.set(tab.id, handle)
+  } else {
+    host.appendChild(handle.view.dom)
+  }
+  const engine = connectionFor(tab)?.engine ?? 'sqlite'
+  if (handle.getSql() !== tab.sql) handle.setSql(tab.sql)
+  void engine
+}
+
+function gridHtml(tab: Tab, canEdit: boolean): string {
+  const result = tab.result
+  if (!result) return '<div class="grid-empty">无数据</div>'
+  const types = result.columnTypes ?? []
+  const header = result.columns.map((name, index) => `
+    <th data-act="sort-column" data-col="${attr(name)}" title="${attr(name)} · ${attr(types[index] ?? '')}">
+      <span class="col-name">${esc(name)}</span>
+      <span class="col-type">${esc(types[index] ?? '')}</span>
+      <span class="sort-ind">${sortIndicator(tab.sort, name)}</span>
+    </th>`).join('')
+  const filterRow = `<tr class="filter-row">
+    ${result.columns.map((name) => `<td><input data-act="filter-input" data-col="${attr(name)}"
+      value="${attr(tab.filters[name] ?? '')}" placeholder="筛选…" title="支持 >10 / =x / NULL / 文本包含"></td>`).join('')}
+  </tr>`
+  const rows = result.rows.map((cells, rowIndex) => {
+    const tempId = tab.kind === 'table' ? rowTempId(tab, rowIndex) : String(rowIndex)
+    const dirty = tab.kind === 'table' && tab.drafts.has(tempId)
+    const deleted = tab.kind === 'table' && tab.deleted.has(tempId)
+    const cellHtml = cells.map((cell, colIndex) => {
+      const text = cell === null ? 'NULL' : String(cell)
+      const selected = tab.selected?.row === rowIndex && tab.selected?.col === colIndex
+      const long = text.length > 60
+      return `<td class="cell ${cell === null ? 'is-null' : ''} ${selected ? 'selected' : ''}"
+        data-act="cell-click" data-row="${rowIndex}" data-col="${colIndex}" data-tab="${attr(tab.id)}"
+        data-value="${attr(text)}" title="${attr(text)}">
+        <span class="cell-text">${long ? esc(text.slice(0, 60)) + '…' : esc(text)}</span>
+        ${long ? `<span class="cell-expand" data-act="cell-expand" data-value="${attr(text)}" title="查看完整值">⤢</span>` : ''}
+      </td>`
+    }).join('')
+    return `<tr class="${dirty ? 'dirty' : ''} ${deleted ? 'deleted' : ''}" data-row="${rowIndex}">${cellHtml}</tr>`
+  })
+  const draftRows = tab.kind === 'table'
+    ? [...tab.drafts.values()].filter((draft) => draft.kind === 'insert').map((draft) => `
+        <tr class="draft-row" data-row="-1">
+          ${result.columns.map((name, index) => {
+            const value = draft.values[name]
+            return `<td class="cell ${value === null ? 'is-null' : ''}" data-act="draft-cell"
+              data-draft="${attr(draft.tempId)}" data-col="${attr(name)}" data-value="${attr(value ?? '')}">
+              <span class="cell-text">${value === null ? 'NULL' : esc(String(value))}</span></td>`
+          }).join('')}
+        </tr>`).join('')
+    : ''
+  return `
+    <div class="grid-wrap">
+      <table class="grid">
+        <thead><tr>${header}</tr>${filterRow}</thead>
+        <tbody>${rows.join('')}${draftRows}</tbody>
+      </table>
+      ${result.truncated ? '<div class="grid-notice">结果已截断以保持响应体积，请缩小筛选范围或增加分页。</div>' : ''}
+      ${result.notice ? `<div class="grid-notice">${esc(result.notice)}</div>` : ''}
+    </div>`
+}
+
+function renderStatus(): void {
+  const tab = activeTab()
+  const connection = tab ? connectionFor(tab) : activeConnection()
+  const result = tab?.result
+  const parts = [
+    `<span class="status-item">连接：<b>${esc(connection?.name ?? '未连接')}</b></span>`,
+    tab ? `<span class="status-item">${tab.kind === 'query' ? 'SQL 查询' : '表数据'}</span>` : '',
+    result ? `<span class="status-item">${result.rowCount} 行 × ${result.columns.length} 列</span>` : '',
+    result ? `<span class="status-item">${result.durationMs} ms</span>` : '',
+    tab?.kind === 'table' ? `<span class="status-item">页大小 ${tab.pageSize}</span>` : '',
+    tab?.kind === 'table' ? `<span class="status-item">待提交 ${tab.drafts.size}</span>` : '',
+    `<span class="status-spacer"></span>`,
+    `<button class="status-action" data-act="export">导出 CSV/JSON/SQL</button>`
+  ]
+  q('statusbar').innerHTML = parts.join('')
+}
+
+function renderDialog(): void {
+  const host = q('dialog-layer')
+  const dialog = state.dialog
+  if (!dialog) { host.innerHTML = ''; host.classList.remove('open'); return }
+  host.classList.add('open')
+  let body = ''
+  switch (dialog.kind) {
+    case 'connection':
+      body = connectionDialog(dialog)
+      break
+    case 'history':
+      body = `<div class="dialog-head"><h3>查询历史（最近 50 条）</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body history-list">${state.history.length ? state.history.map((entry) => `
+          <button class="history-item" data-act="history-restore" data-id="${attr(entry.id)}">
+            <span class="history-sql">${esc(entry.sql.replace(/\s+/g, ' ').slice(0, 120))}</span>
+            <span class="history-meta ${entry.ok ? 'ok' : 'bad'}">${esc(entry.connectionName)} · ${entry.ok ? `${entry.durationMs} ms` : '失败'}</span>
+          </button>`).join('') : '<div class="empty">还没有执行过查询</div>'}</div>`
+      break
+    case 'ddl':
+      body = `<div class="dialog-head"><h3>DDL · ${esc(dialog.schema)}.${esc(dialog.table)}</h3>
+        <span class="pane-spacer"></span>
+        <button class="mini-btn" data-act="copy-ddl">复制</button>
+        <button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body"><pre class="code-block">${dialog.loading ? '加载中…' : esc(dialog.text)}</pre></div>`
+      break
+    case 'export':
+      body = `<div class="dialog-head"><h3>导出结果</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body">
+          <p class="dialog-note">导出当前标签的结果集（最多已加载的行）。</p>
+          <div class="export-grid">
+            <button class="export-card" data-act="export-do" data-format="csv"><b>CSV</b><span>逗号分隔，可用 Excel 打开</span></button>
+            <button class="export-card" data-act="export-do" data-format="json"><b>JSON</b><span>逐行对象数组</span></button>
+            <button class="export-card" data-act="export-do" data-format="sql"><b>SQL</b><span>INSERT 语句</span></button>
+          </div>
+        </div>`
+      break
+    case 'import':
+      body = `<div class="dialog-head"><h3>导入文件到当前表</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body">
+          <input type="file" id="import-file" accept=".csv,.json,text/csv,application/json">
+          <p class="dialog-note">支持 CSV（首行为列名）和 JSON（对象数组）。解析后预览，再写入当前表。</p>
+          ${dialog.message ? `<div class="notice-bar">${esc(dialog.message)}</div>` : ''}
+          ${dialog.columns.length ? `<div class="preview-stat">已解析 ${dialog.rows.length} 行 · ${dialog.columns.length} 列：${esc(dialog.columns.join(', '))}</div>` : ''}
+          <div class="dialog-actions">
+            <button class="mini-btn" data-act="import-apply" ${dialog.rows.length ? '' : 'disabled'}>导入 ${dialog.rows.length} 行</button>
+          </div>
+        </div>`
+      break
+    case 'transfer':
+      body = `<div class="dialog-head"><h3>数据传输（表 → 表）</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body">
+          <p class="dialog-note">将当前表的已加载行写入目标表。按列名相同匹配，目标表需存在且可写。</p>
+          <label class="field-label">目标连接</label>
+          <select id="transfer-conn" data-act="transfer-conn">${state.connections.map((connection) => `
+            <option value="${attr(connection.id)}" ${connection.id === dialog.target ? 'selected' : ''}>${esc(connection.name)}</option>`).join('')}</select>
+          <label class="field-label">目标表</label>
+          <select id="transfer-table" data-act="transfer-table">
+            ${state.tables.map((table) => `<option value="${attr(tableKey(table.schema, table.name))}" ${tableKey(table.schema, table.name) === dialog.targetTable ? 'selected' : ''}>${esc(tableKey(table.schema, table.name))}</option>`).join('')}
+          </select>
+          ${dialog.message ? `<div class="notice-bar">${esc(dialog.message)}</div>` : ''}
+          <div class="dialog-actions"><button class="primary-btn" data-act="transfer-run">开始传输</button></div>
+        </div>`
+      break
+    case 'confirm':
+      body = `<div class="dialog-head"><h3>${esc(dialog.title)}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body">
+          <p>${esc(dialog.message)}</p>
+          ${dialog.sql?.length ? `<pre class="code-block">${esc(dialog.sql.join('\n'))}</pre>` : ''}
+          <div class="dialog-actions">
+            <button class="mini-btn" data-act="close-dialog">取消</button>
+            <button class="primary-btn" data-act="confirm-yes">${esc(dialog.confirmText)}</button>
+          </div>
+        </div>`
+      break
+    case 'value':
+      body = `<div class="dialog-head"><h3>${esc(dialog.title)}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body"><pre class="code-block">${esc(dialog.value)}</pre>
+          <div class="dialog-actions"><button class="mini-btn" data-act="copy-value">复制完整值</button></div></div>`
+      break
+    case 'about':
+      body = `<div class="dialog-head"><h3>关于 DB Studio</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+        <div class="dialog-body"><p>原生 Orca 数据库工作台。支持 SQLite / PostgreSQL / MySQL。</p>
+          <p>所有数据库访问都经 trusted-worker 完成；密码只保存在 orca.secrets。</p>
+          <p class="dialog-note">快捷键：Ctrl/Cmd+Enter 执行，Ctrl/Cmd+T 新建查询，Esc 关闭对话框。</p></div>`
+      break
+  }
+  host.innerHTML = `<div class="dialog-backdrop" data-act="close-dialog"></div><div class="dialog">${body}</div>`
+}
+
+function connectionDialog(dialog: Extract<Dialog, { kind: 'connection' }>): string {
+  const d = dialog.draft
+  const field = (name: keyof FormDraft, label: string, type = 'text', placeholder = '') => `
+    <label class="field"><span>${label}</span><input type="${type}" data-field="${name}"
+      value="${attr(d[name])}" placeholder="${attr(placeholder)}"></label>`
+  return `<div class="dialog-head"><h3>${dialog.id ? '编辑连接' : '新建连接'}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+    <div class="dialog-body">
+      <label class="field"><span>数据库类型</span><select data-field="engine">
+        ${(['sqlite', 'postgres', 'mysql'] as Engine[]).map((engine) => `<option value="${engine}" ${engine === d.engine ? 'selected' : ''}>${engine === 'sqlite' ? 'SQLite' : engine === 'postgres' ? 'PostgreSQL' : 'MySQL'}</option>`).join('')}
+      </select></label>
+      ${field('name', '名称', 'text', '本地开发库')}
+      <div class="field-row">
+        ${field('group', '分组', 'text', '可选')}
+        <label class="field"><span>颜色</span><select data-field="color">
+          ${['accent', 'success', 'warning', 'danger', 'neutral'].map((color) => `<option value="${color}" ${color === d.color ? 'selected' : ''}>${color}</option>`).join('')}
+        </select></label>
+      </div>
+      ${d.engine === 'sqlite'
+        ? field('sqlitePath', 'SQLite 文件路径', 'text', '/path/to/app.db 或 :memory:')
+        : `${field('host', '主机', 'text', 'localhost')}
+           <div class="field-row">${field('port', '端口', 'text', d.engine === 'postgres' ? '5432' : '3306')}${field('database', '数据库', 'text', 'app_db')}</div>
+           <div class="field-row">${field('username', '用户名', 'text', 'postgres')}${field('password', '密码', 'password', '仅保存在 secrets')}</div>`}
+      <div class="checks">
+        <label><input type="checkbox" data-field="readOnly" ${d.readOnly ? 'checked' : ''}> 只读连接</label>
+        <label><input type="checkbox" data-field="pinned" ${d.pinned ? 'checked' : ''}> 置顶</label>
+        <label><input type="checkbox" data-field="production" ${d.production ? 'checked' : ''}> 生产保护（写入需确认）</label>
+      </div>
+      ${dialog.notice ? `<div class="notice-bar ${dialog.notice.startsWith('已连接') ? 'ok' : 'bad'}">${esc(dialog.notice)}</div>` : ''}
+      <div class="dialog-actions">
+        <button class="mini-btn" data-act="test-connection">测试连接</button>
+        <button class="mini-btn" data-act="close-dialog">取消</button>
+        <button class="primary-btn" data-act="save-connection">保存</button>
+        ${dialog.id ? `<button class="mini-btn danger" data-act="delete-connection" data-id="${attr(dialog.id)}">删除</button>` : ''}
+      </div>
+    </div>`
+}
+
+function renderAll(): void {
+  renderToolbar()
+  renderSidebar()
+  renderTabs()
+  renderPane()
+  renderStatus()
+  renderDialog()
+}
+
+// ---------------------------------------------------------------- events ----------------------------------------------------------------
+
+function bindEvents(): void {
+  const root = q('app')
+  root.addEventListener('click', onClick)
+  root.addEventListener('dblclick', onDblClick)
+  root.addEventListener('change', onChange)
+  root.addEventListener('input', onInput)
+  root.addEventListener('keydown', onKeyDown)
+  root.addEventListener('mousedown', onMouseDown)
+  root.addEventListener('blur', onBlur, true)
+  const search = document.getElementById('tree-search')
+  search?.addEventListener('input', (event) => {
+    state.search = (event.target as HTMLInputElement).value
+    renderSidebar()
+  })
+}
+
+function actionOf(target: EventTarget | null): HTMLElement | null {
+  if (!(target instanceof Element)) return null
+  return target.closest('[data-act]') as HTMLElement | null
+}
+
+function onClick(event: MouseEvent): void {
+  const element = actionOf(event.target)
+  if (!element) return
+  const act = element.dataset.act
+  const id = element.dataset.id ?? ''
+  const tab = activeTab()
+  const tableTab = tab?.kind === 'table' ? tab : null
+  switch (act) {
+    case 'toggle-sidebar':
+      state.sidebarCollapsed = !state.sidebarCollapsed
+      applyLayout()
+      break
+    case 'new-connection':
+      state.dialog = { kind: 'connection', draft: { ...DEFAULT_DRAFT } }
+      renderDialog()
+      break
+    case 'edit-connection': {
+      const meta = state.connections.find((connection) => connection.id === id)
+      if (meta) { state.dialog = { kind: 'connection', id, draft: draftFrom(meta) }; renderDialog() }
+      break
+    }
+    case 'new-query': newQuery(); break
+    case 'close-tab': closeTab(id); break
+    case 'select-tab': selectTab(id); break
+    case 'refresh': void loadConnections(state.activeSchema); break
+    case 'refresh-table': if (tableTab) void loadTable(tableTab, 0); break
+    case 'toggle-group':
+    case 'toggle-connection':
+    case 'toggle-table': {
+      const key = element.dataset.key ?? ''
+      if (state.expanded.has(key)) state.expanded.delete(key)
+      else state.expanded.add(key)
+      renderSidebar()
+      break
+    }
+    case 'select-schema': {
+      const schema = element.dataset.schema
+      if (schema) void loadSchema(schema)
+      break
+    }
+    case 'toggle-pin': {
+      void request('db.connections.list').then(async (list) => {
+        const meta = list.connections.find((connection) => connection.id === id)
+        if (!meta) return
+        await request('db.connections.save', {
+          id, connection: { ...meta, pinned: !meta.pinned }
+        })
+        await loadConnections()
+      })
+      break
+    }
+    case 'execute': if (tab?.kind === 'query') void runQuery(tab); break
+    case 'export':
+      if (tab) { state.dialog = { kind: 'export', tabId: tab.id, format: 'csv' }; renderDialog() }
+      else toast('请先打开一个标签', 'error')
+      break
+    case 'history': void loadHistory().then(() => {
+      state.dialog = { kind: 'history' }; renderDialog()
+    }); break
+    case 'import':
+      if (tableTab) { state.dialog = { kind: 'import', tabId: tableTab.id, text: '', columns: [], rows: [], message: '' }; renderDialog() }
+      else toast('请先打开一个表数据标签', 'error')
+      break
+    case 'transfer':
+      if (tableTab) {
+        state.dialog = { kind: 'transfer', tabId: tableTab.id, target: state.activeId ?? '', targetTable: '', message: '' }
+        renderDialog()
+      } else toast('请先打开一个表数据标签', 'error')
+      break
+    case 'more': {
+      const menu = document.getElementById('more-menu')
+      if (menu) menu.hidden = !menu.hidden
+      break
+    }
+    case 'open-ddl':
+      if (tableTab) {
+        state.dialog = { kind: 'ddl', schema: tableTab.schema, table: tableTab.table, text: '', loading: true }
+        renderDialog()
+        void request('db.ddl', { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId })
+          .then((answer) => {
+            if (state.dialog?.kind !== 'ddl') return
+            state.dialog = answer.ok
+              ? { ...state.dialog, text: answer.ddl, loading: false }
+              : { ...state.dialog, text: answer.error, loading: false }
+            renderDialog()
+          })
+      } else toast('请先在连接树中打开一张表', 'error')
+      break
+    case 'set-limit': {
+      const current = state.rowLimit
+      const next = current === 200 ? 500 : current === 500 ? 1000 : 200
+      void request('db.limit.set', { limit: next }).then((answer) => {
+        state.rowLimit = answer.rowLimit
+        renderToolbar()
+      })
+      break
+    }
+    case 'about': state.dialog = { kind: 'about' }; renderDialog(); break
+    case 'sort-column': {
+      const column = element.dataset.col ?? ''
+      const current = tab?.sort.find((item) => item.column === column)
+      const next: SortSpec[] = !current
+        ? [{ column, dir: 'asc' }]
+        : current.dir === 'asc' ? [{ column, dir: 'desc' }] : []
+      if (tab) {
+        tab.sort = next
+        persistNow()
+        if (tab.kind === 'table') void loadTable(tab, 0)
+        else { tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab)); renderPane() }
+      }
+      break
+    }
+    case 'cell-click': {
+      const row = Number(element.dataset.row)
+      const col = Number(element.dataset.col)
+      if (tab) { tab.selected = { row, col }; renderPane() }
+      break
+    }
+    case 'cell-expand':
+    case 'cell-view': {
+      const value = element.dataset.value ?? element.parentElement?.dataset.value ?? ''
+      state.dialog = { kind: 'value', title: '完整单元格值', value }
+      renderDialog()
+      break
+    }
+    case 'add-row': if (tableTab) addRow(tableTab); break
+    case 'delete-row':
+      if (tableTab && tab?.selected) { deleteRow(tableTab, tab.selected.row); tab.selected = null }
+      else toast('请先选择一个单元格', 'info')
+      break
+    case 'commit-edits': if (tableTab) void commitEdits(tableTab); break
+    case 'rollback-edits': if (tableTab) rollbackEdits(tableTab); break
+    case 'prev-page':
+      if (tableTab) void loadTable(tableTab, Math.max(0, tableTab.offset - tableTab.pageSize))
+      break
+    case 'next-page':
+      if (tableTab) void loadTable(tableTab, tableTab.offset + tableTab.pageSize)
+      break
+    case 'close-dialog':
+      state.dialog = null
+      confirmAction = null
+      renderDialog()
+      break
+    case 'confirm-yes': {
+      const action = confirmAction
+      confirmAction = null
+      if (action) action()
+      break
+    }
+    case 'history-restore': {
+      const entry = state.history.find((item) => item.id === id)
+      if (entry) {
+        let query = state.tabs.find((item): item is QueryTab => item.kind === 'query' && item.id === state.activeTabId)
+        if (!query) {
+          query = state.tabs.find((item): item is QueryTab => item.kind === 'query')
+        }
+        if (!query) { query = newQuery(entry.sql) }
+        query.sql = entry.sql
+        query.connectionId = entry.connectionId
+        const handle = editors.get(query.id)
+        if (handle) handle.setSql(entry.sql)
+        state.activeTabId = query.id
+        state.dialog = null
+        persistNow()
+        renderAll()
+      }
+      break
+    }
+    case 'copy-ddl':
+      if (state.dialog?.kind === 'ddl') void copyText(state.dialog.text)
+      break
+    case 'copy-value':
+      if (state.dialog?.kind === 'value') void copyText(state.dialog.value)
+      break
+    case 'export-do': {
+      const format = element.dataset.format as 'csv' | 'json' | 'sql'
+      if (state.dialog?.kind !== 'export') break
+      const target = state.tabs.find((item) => item.id === (state.dialog as { tabId: string }).tabId) ?? tab
+      if (!target?.result) { toast('当前标签没有结果', 'error'); break }
+      const name = `${target.title.replace(/[^\w\u4e00-\u9fa5-]/g, '_')}.${format}`
+      const content = format === 'csv'
+        ? toCsv(target.result.columns, target.result.rows)
+        : format === 'json'
+          ? toJson(target.result.columns, target.result.rows)
+          : toSqlInserts(target.title, target.result.columns, target.result.rows)
+      void saveFile(name, content, format === 'csv' ? 'text/csv' : format === 'json' ? 'application/json' : 'text/sql')
+      break
+    }
+    case 'import-apply':
+      if (state.dialog?.kind === 'import' && tableTab) void applyImport(tableTab, state.dialog)
+      break
+    case 'transfer-run':
+      if (state.dialog?.kind === 'transfer' && tableTab) void runTransfer(tableTab, state.dialog)
+      break
+    case 'test-connection':
+      if (state.dialog?.kind === 'connection') void testConnection(state.dialog)
+      break
+    case 'save-connection':
+      if (state.dialog?.kind === 'connection') void saveConnection(state.dialog)
+      break
+    case 'delete-connection':
+      if (state.dialog?.kind === 'connection' && state.dialog.id) void deleteConnection(state.dialog.id)
+      break
+  }
+}
+
+function emptyResult(): QueryResult {
+  return { kind: 'rows', columns: [], rows: [], rowCount: 0, durationMs: 0 }
+}
+
+function onDblClick(event: MouseEvent): void {
+  const element = actionOf(event.target)
+  if (!element) return
+  if (element.dataset.act === 'toggle-table') {
+    const schema = element.dataset.schema ?? ''
+    const name = element.dataset.name ?? ''
+    if (schema && name) openTable(schema, name)
+    return
+  }
+  if (element.dataset.act === 'cell-click') {
+    const value = element.dataset.value ?? ''
+    if (value.length > 60) {
+      state.dialog = { kind: 'value', title: '完整单元格值', value }
+      renderDialog()
+      return
+    }
+    const tab = activeTab()
+    const row = Number(element.dataset.row)
+    const col = Number(element.dataset.col)
+    if (tab?.kind === 'table' && editable(tab) && row >= 0) {
+      startCellEdit(element, value === 'NULL' ? '' : value, { row, col })
+    }
+  }
+  if (element.dataset.act === 'draft-cell') {
+    const tab = activeTab()
+    if (tab?.kind !== 'table' || !editable(tab)) return
+    const draft = tab.drafts.get(element.dataset.draft ?? '')
+    const column = element.dataset.col ?? ''
+    if (!draft) return
+    startCellEdit(element, String(draft.values[column] ?? ''), { draft: draft.tempId, column })
+  }
+}
+
+function startCellEdit(
+  td: HTMLElement,
+  value: string,
+  target: { row: number; col: number } | { draft: string; column: string }
+): void {
+  td.innerHTML = `<input class="cell-input" value="${attr(value)}">`
+  const input = td.querySelector('input') as HTMLInputElement
+  if ('row' in target) {
+    input.dataset.row = String(target.row)
+    input.dataset.col = String(target.col)
+  } else {
+    input.dataset.draft = target.draft
+    input.dataset.column = target.column
+  }
+  input.focus()
+  input.select()
+}
+
+function finishCellEdit(input: HTMLInputElement, cancel: boolean): void {
+  if (!input.isConnected) return
+  const tab = activeTab()
+  if (tab?.kind !== 'table') { renderPane(); return }
+  if (cancel) { renderPane(); return }
+  const value = input.value
+  if (input.dataset.draft !== undefined) {
+    const draft = tab.drafts.get(input.dataset.draft)
+    const column = input.dataset.column ?? ''
+    if (draft) draft.values[column] = value === '' ? null : value
+  } else {
+    editCell(tab, Number(input.dataset.row), Number(input.dataset.col), value)
+  }
+  renderPane()
+}
+
+function onBlur(event: Event): void {
+  const input = event.target
+  if (input instanceof HTMLInputElement && input.classList.contains('cell-input')) {
+    finishCellEdit(input, false)
+  }
+}
+
+function onChange(event: Event): void {
+  const element = event.target
+  if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return
+  const act = element.dataset.act
+  if (act === 'set-connection') {
+    setConnection(element.value)
+    return
+  }
+  if (act === 'set-row-limit') {
+    void request('db.limit.set', { limit: Number(element.value) }).then((answer) => {
+      state.rowLimit = answer.rowLimit
+      renderToolbar()
+    })
+    return
+  }
+  if (act === 'filter-input') {
+    const tab = activeTab()
+    const column = element.dataset.col ?? ''
+    if (!tab) return
+    if (element.value.trim()) tab.filters[column] = element.value
+    else delete tab.filters[column]
+    persistNow()
+    if (tab.kind === 'table') void loadTable(tab, 0)
+    else { tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab)); renderPane() }
+    return
+  }
+  if (element instanceof HTMLInputElement && element.type === 'file' && element.id === 'import-file') {
+    const file = element.files?.[0]
+    if (!file) return
+    void file.text().then((text) => {
+      if (state.dialog?.kind !== 'import') return
+      try {
+        const parsed = file.name.toLowerCase().endsWith('.json') ? parseJsonRows(text) : parseCsv(text)
+        state.dialog = { ...state.dialog, text, columns: parsed.columns, rows: parsed.rows, message: '' }
+      } catch (error) {
+        state.dialog = { ...state.dialog, message: `解析失败：${message(error)}` }
+      }
+      renderDialog()
+    })
+    return
+  }
+  if (element instanceof HTMLSelectElement && element.dataset.act === 'transfer-conn') {
+    if (state.dialog?.kind === 'transfer') {
+      state.dialog = { ...state.dialog, target: element.value }
+      renderDialog()
+    }
+  }
+  if (element instanceof HTMLSelectElement && element.dataset.act === 'transfer-table') {
+    if (state.dialog?.kind === 'transfer') {
+      state.dialog = { ...state.dialog, targetTable: element.value }
+      renderDialog()
+    }
+  }
+  if (element.dataset.field && state.dialog?.kind === 'connection') {
+    const field = element.dataset.field as keyof FormDraft
+    const value = element instanceof HTMLInputElement && element.type === 'checkbox'
+      ? element.checked
+      : element.value
+    ;(state.dialog.draft as unknown as Record<string, unknown>)[field] = value
+    if (field === 'engine') {
+      state.dialog.draft.port = value === 'postgres' ? '5432' : '3306'
+      renderDialog()
+    }
+  }
+}
+
+function onInput(event: Event): void {
+  const element = event.target
+  if (!(element instanceof HTMLInputElement)) return
+  if (element.dataset.act === 'filter-input') {
+    const tab = activeTab()
+    const column = element.dataset.col ?? ''
+    if (!tab) return
+    if (element.value.trim()) tab.filters[column] = element.value
+    else delete tab.filters[column]
+    if (tab.kind === 'query') {
+      tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab))
+      renderPane()
+    }
+  }
+}
+
+function onKeyDown(event: KeyboardEvent): void {
+  if (event.target instanceof HTMLInputElement && event.target.classList.contains('cell-input')) {
+    if (event.key === 'Enter') { event.preventDefault(); finishCellEdit(event.target, false) }
+    else if (event.key === 'Escape') { event.preventDefault(); finishCellEdit(event.target, true) }
+    return
+  }
+  if (event.key === 'Escape' && state.dialog) {
+    state.dialog = null
+    confirmAction = null
+    renderDialog()
+    return
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 't') {
+    event.preventDefault()
+    newQuery()
+    return
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') {
+    const tab = activeTab()
+    if (tab?.selected && tab.result && !(event.target instanceof HTMLInputElement) &&
+        !(event.target instanceof Element && event.target.closest('.cm-editor'))) {
+      const cell = tab.result.rows[tab.selected.row]?.[tab.selected.col]
+      if (cell !== null && cell !== undefined) {
+        event.preventDefault()
+        void copyText(String(cell))
+      }
+    }
+    return
+  }
+  const tab = activeTab()
+  if (!tab || !tab.selected || event.target instanceof HTMLInputElement) return
+  if (event.target instanceof Element && event.target.closest('.cm-editor')) return
+  const moves: Record<string, [number, number]> = {
+    ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]
+  }
+  const move = moves[event.key]
+  if (!move) return
+  event.preventDefault()
+  const columns = tab.result?.columns.length ?? 0
+  const rows = tab.result?.rows.length ?? 0
+  const row = Math.max(0, Math.min(rows - 1, tab.selected.row + move[0]))
+  const col = Math.max(0, Math.min(columns - 1, tab.selected.col + move[1]))
+  tab.selected = { row, col }
+  renderPane()
+  const cell = document.querySelector(`td.cell[data-row="${row}"][data-col="${col}"]`)
+  cell?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
+function onMouseDown(event: MouseEvent): void {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  if (target.id === 'splitter-v') {
+    event.preventDefault()
+    const startX = event.clientX
+    const startWidth = state.splitSidebar
+    const move = (e: MouseEvent) => {
+      state.splitSidebar = Math.max(180, Math.min(520, startWidth + e.clientX - startX))
+      applyLayout()
+    }
+    const up = () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+  }
+  if (target.id === 'splitter-h') {
+    event.preventDefault()
+    const section = target.parentElement as HTMLElement
+    const rect = section.getBoundingClientRect()
+    const startY = event.clientY
+    const start = state.splitPane
+    const move = (e: MouseEvent) => {
+      state.splitPane = Math.max(0.15, Math.min(0.85, start + (e.clientY - startY) / rect.height))
+      const editor = section.querySelector('.editor-section') as HTMLElement | null
+      if (editor) editor.style.height = `${Math.round(state.splitPane * 100)}%`
+      editors.forEach((handle) => handle.view.requestMeasure())
+    }
+    const up = () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+  }
+}
+
+// ---------------------------------------------------------------- dialogs: connection / import / transfer ----------------------------------------------------------------
+
+async function testConnection(dialog: Extract<Dialog, { kind: 'connection' }>): Promise<void> {
+  const draft = dialog.draft
+  state.busy = true
+  renderDialog()
+  try {
+    const answer = await request('db.connections.test', {
+      connection: buildConnectionInput(draft),
+      ...(draft.password ? { password: draft.password } : {})
+    })
+    dialog.notice = answer.ok
+      ? `已连接成功（${answer.durationMs} ms）`
+      : `连接失败：${answer.error ?? '未知错误'}`
+  } catch (error) {
+    dialog.notice = `连接失败：${message(error)}`
+  }
+  state.busy = false
+  renderDialog()
+}
+
+async function saveConnection(dialog: Extract<Dialog, { kind: 'connection' }>): Promise<void> {
+  const draft = dialog.draft
+  try {
+    const answer = await request('db.connections.save', {
+      ...(dialog.id ? { id: dialog.id } : {}),
+      connection: buildConnectionInput(draft),
+      ...(draft.password ? { password: draft.password } : {})
+    })
+    if (!answer.ok) { dialog.notice = `保存失败：${answer.error}`; renderDialog(); return }
+    state.dialog = null
+    await loadConnections()
+    toast('连接已保存', 'success')
+  } catch (error) {
+    dialog.notice = `保存失败：${message(error)}`
+    renderDialog()
+  }
+}
+
+async function deleteConnection(id: string): Promise<void> {
+  try {
+    await request('db.connections.delete', { id })
+    state.dialog = null
+    await loadConnections()
+    toast('连接已删除', 'success')
+  } catch (error) {
+    toast(message(error), 'error')
+  }
+}
+
+async function applyImport(tab: TableTab, dialog: Extract<Dialog, { kind: 'import' }>): Promise<void> {
+  const columns = tab.columns.map((column) => column.name)
+  const edits: RowEdit[] = dialog.rows.map((row, index): RowEdit => {
+    const values: Record<string, Cell> = {}
+    dialog.columns.forEach((name, i) => {
+      if (columns.includes(name)) values[name] = row[i] ?? null
+    })
+    return { kind: 'insert', tempId: `import-${index}`, values }
+  }).filter((edit) => 'values' in edit && Object.keys(edit.values).length > 0)
+  if (!edits.length) { toast('没有可导入的列（列名需与目标表匹配）', 'error'); return }
+  try {
+    const answer = await request('db.edits', {
+      connectionId: tab.connectionId, schema: tab.schema, table: tab.table, edits, mode: 'commit'
+    })
+    if (!answer.ok) { toast(answer.error, 'error'); return }
+    state.dialog = null
+    toast(`已导入 ${answer.rowsAffected} 行`, 'success')
+    await loadTable(tab, 0)
+  } catch (error) {
+    toast(message(error), 'error')
+  }
+}
+
+async function runTransfer(tab: TableTab, dialog: Extract<Dialog, { kind: 'transfer' }>): Promise<void> {
+  if (!dialog.targetTable) { dialog.message = '请选择目标表'; renderDialog(); return }
+  const [targetSchema, targetName] = dialog.targetTable.split('.')
+  const sourceRows = tab.result?.rows ?? []
+  if (!sourceRows.length) { dialog.message = '当前表没有可传输的行'; renderDialog(); return }
+  const edits: RowEdit[] = sourceRows.map((row, index) => {
+    const values: Record<string, Cell> = {}
+    tab.columns.forEach((column, i) => { values[column.name] = row[i] ?? null })
+    return { kind: 'insert', tempId: `transfer-${index}`, values }
+  })
+  try {
+    const answer = await request('db.edits', {
+      connectionId: dialog.target, schema: targetSchema, table: targetName, edits, mode: 'commit'
+    })
+    if (!answer.ok) { dialog.message = answer.error; renderDialog(); return }
+    state.dialog = null
+    toast(`已传输 ${answer.rowsAffected} 行`, 'success')
+  } catch (error) {
+    dialog.message = message(error)
+    renderDialog()
+  }
+}
+
+void boot()

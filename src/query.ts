@@ -157,6 +157,7 @@ export function toCell(value: unknown): Cell {
 export function normalizeResult(raw: RawQueryResult, durationMs: number, options?: {
   limit?: number
   offset?: number
+  columnTypes?: string[]
 }): QueryResult {
   const seen = new Map<string, number>()
   const columns = raw.columns.slice(0, MAX_COLUMNS).map((col) => {
@@ -192,6 +193,7 @@ export function normalizeResult(raw: RawQueryResult, durationMs: number, options
     durationMs,
     ...(options?.limit !== undefined ? { limit: options.limit } : {}),
     ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    ...(options?.columnTypes ? { columnTypes: options.columnTypes.slice(0, columns.length) } : {}),
     ...(truncated ? { truncated: true } : {}),
     ...(notice ? { notice } : {})
   }
