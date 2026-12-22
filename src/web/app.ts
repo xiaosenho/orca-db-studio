@@ -88,6 +88,7 @@ type State = {
   dialog: Dialog | null
   busy: boolean
   editorMode: boolean
+  selectedTable: { schema: string; table: string; connectionId: string | null } | null
 }
 
 type WorkbenchFile = {
@@ -116,7 +117,7 @@ const state: State = {
   connections: [], activeId: null, rowLimit: 200,
   schemas: [], activeSchema: '', tables: [], tabs: [], activeTabId: null,
   history: [], expanded: new Set(), search: '', sidebarCollapsed: false,
-  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false
+  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null
 }
 
 const editors = new Map<string, EditorHandle>()
@@ -797,6 +798,7 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
         <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
+        <button class="row-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
         <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? 'NULL' : 'NOT NULL'}">
@@ -1216,6 +1218,13 @@ function onClick(event: MouseEvent): void {
     case 'toggle-group':
     case 'toggle-connection':
     case 'toggle-table': {
+      if (element.dataset.act === 'toggle-table' && element.dataset.schema && element.dataset.name) {
+        state.selectedTable = {
+          schema: element.dataset.schema,
+          table: element.dataset.name,
+          connectionId: state.activeId
+        }
+      }
       const key = element.dataset.key ?? ''
       if (state.expanded.has(key)) state.expanded.delete(key)
       else state.expanded.add(key)
@@ -1261,11 +1270,16 @@ function onClick(event: MouseEvent): void {
       if (menu) menu.hidden = !menu.hidden
       break
     }
-    case 'open-ddl':
-      if (tableTab) {
-        state.dialog = { kind: 'ddl', schema: tableTab.schema, table: tableTab.table, text: '', loading: true }
+    case 'open-ddl': {
+      const target = element.dataset.table && element.dataset.schema
+        ? { schema: element.dataset.schema, table: element.dataset.table, connectionId: element.dataset.connection || state.activeId }
+        : tableTab
+          ? { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId }
+          : state.selectedTable
+      if (target) {
+        state.dialog = { kind: 'ddl', schema: target.schema, table: target.table, text: '', loading: true }
         renderDialog()
-        void request('db.ddl', { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId })
+        void request('db.ddl', { schema: target.schema, table: target.table, connectionId: target.connectionId })
           .then((answer) => {
             if (state.dialog?.kind !== 'ddl') return
             state.dialog = answer.ok
@@ -1273,8 +1287,14 @@ function onClick(event: MouseEvent): void {
               : { ...state.dialog, text: answer.error, loading: false }
             renderDialog()
           })
-      } else toast('请先在连接树中打开一张表', 'error')
+          .catch((error) => {
+            if (state.dialog?.kind !== 'ddl') return
+            state.dialog = { ...state.dialog, text: message(error), loading: false }
+            renderDialog()
+          })
+      } else toast('请先双击连接树中的一张表打开数据标签，再查看 DDL', 'error')
       break
+    }
     case 'set-limit': {
       const current = state.rowLimit
       const next = current === 200 ? 500 : current === 500 ? 1000 : 200

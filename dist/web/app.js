@@ -22765,7 +22765,8 @@ var state = {
   splitPane: 0.42,
   dialog: null,
   busy: false,
-  editorMode: false
+  editorMode: false,
+  selectedTable: null
 };
 var editors = /* @__PURE__ */ new Map();
 var persist = null;
@@ -23435,6 +23436,7 @@ function renderConnection(connection, term) {
         <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25A6" : "\u25A4"}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === "view" ? '<span class="badge">view</span>' : ""}
+        <button class="row-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? "")}" title="\u67E5\u770B\u8868 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
         <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? "NULL" : "NOT NULL"}">
@@ -23856,6 +23858,13 @@ function onClick(event) {
     case "toggle-group":
     case "toggle-connection":
     case "toggle-table": {
+      if (element.dataset.act === "toggle-table" && element.dataset.schema && element.dataset.name) {
+        state.selectedTable = {
+          schema: element.dataset.schema,
+          table: element.dataset.name,
+          connectionId: state.activeId
+        };
+      }
       const key = element.dataset.key ?? "";
       if (state.expanded.has(key)) state.expanded.delete(key);
       else state.expanded.add(key);
@@ -23911,17 +23920,23 @@ function onClick(event) {
       if (menu) menu.hidden = !menu.hidden;
       break;
     }
-    case "open-ddl":
-      if (tableTab) {
-        state.dialog = { kind: "ddl", schema: tableTab.schema, table: tableTab.table, text: "", loading: true };
+    case "open-ddl": {
+      const target = element.dataset.table && element.dataset.schema ? { schema: element.dataset.schema, table: element.dataset.table, connectionId: element.dataset.connection || state.activeId } : tableTab ? { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId } : state.selectedTable;
+      if (target) {
+        state.dialog = { kind: "ddl", schema: target.schema, table: target.table, text: "", loading: true };
         renderDialog();
-        void request("db.ddl", { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId }).then((answer) => {
+        void request("db.ddl", { schema: target.schema, table: target.table, connectionId: target.connectionId }).then((answer) => {
           if (state.dialog?.kind !== "ddl") return;
           state.dialog = answer.ok ? { ...state.dialog, text: answer.ddl, loading: false } : { ...state.dialog, text: answer.error, loading: false };
           renderDialog();
+        }).catch((error) => {
+          if (state.dialog?.kind !== "ddl") return;
+          state.dialog = { ...state.dialog, text: message(error), loading: false };
+          renderDialog();
         });
-      } else toast("\u8BF7\u5148\u5728\u8FDE\u63A5\u6811\u4E2D\u6253\u5F00\u4E00\u5F20\u8868", "error");
+      } else toast("\u8BF7\u5148\u53CC\u51FB\u8FDE\u63A5\u6811\u4E2D\u7684\u4E00\u5F20\u8868\u6253\u5F00\u6570\u636E\u6807\u7B7E\uFF0C\u518D\u67E5\u770B DDL", "error");
       break;
+    }
     case "set-limit": {
       const current = state.rowLimit;
       const next = current === 200 ? 500 : current === 500 ? 1e3 : 200;
