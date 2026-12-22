@@ -51,6 +51,7 @@ const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
 const TABLE_CACHE_TTL = 60_000
 const PINNED_DATABASES_KEY = 'db-studio.pinnedDatabases'
+const ACTIVE_SCHEMAS_KEY = 'db-studio.activeSchemas'
 
 function emptyObjects(): SchemaObjects {
   return { procedures: [], functions: [], triggers: [], events: [] }
@@ -223,6 +224,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { connectionId, schema } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string }
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
+      const requestedSchema = typeof schema === 'string' && schema ? schema : undefined
+      let savedSchema: string | undefined
+      try {
+        const raw = await orca.storage.get(ACTIVE_SCHEMAS_KEY)
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const candidate = (raw as Record<string, unknown>)[meta.id]
+          if (typeof candidate === 'string') savedSchema = candidate
+        }
+      } catch { /* best-effort */ }
+      if (requestedSchema) {
+        try {
+          const raw = await orca.storage.get(ACTIVE_SCHEMAS_KEY)
+          const map: Record<string, string> = {}
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+              if (typeof value === 'string') map[key] = value
+            }
+          }
+          map[meta.id] = requestedSchema
+          await orca.storage.set(ACTIVE_SCHEMAS_KEY, map)
+        } catch { /* best-effort */ }
+      }
       return await pool.run(config, async (driver) => {
         // A MySQL connection is bound to one database: show only the chosen database.
         if (meta.engine === 'mysql' && meta.database) {
@@ -233,7 +256,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const schemas = await driver.listSchemas()
         const configured = meta.engine === 'sqlite' ? 'main' : 'public'
-        const preferred = schema ?? (configured && schemas.includes(configured) ? configured : schemas[0])
+        const preferred = requestedSchema
+          ?? (savedSchema && schemas.includes(savedSchema) ? savedSchema : undefined)
+          ?? (configured && schemas.includes(configured) ? configured : schemas[0])
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
