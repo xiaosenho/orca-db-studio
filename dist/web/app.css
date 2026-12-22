@@ -416,6 +416,12 @@ button:disabled {
   background: var(--orca-background);
   color: var(--orca-foreground);
 }
+.table-row .ddl-btn {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 9px;
+}
 .schema-row {
   color: var(--orca-muted-foreground);
 }

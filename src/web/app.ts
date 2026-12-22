@@ -798,7 +798,7 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
         <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
-        <button class="row-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
+        <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
         <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? 'NULL' : 'NOT NULL'}">
