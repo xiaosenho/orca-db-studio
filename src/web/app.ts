@@ -304,7 +304,7 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
     const info = state.tables.find((item) => item.schema === schema && item.name === table)
     return {
       ...base, kind: 'table', schema, table,
-      columns: info?.columns ?? [], offset: 0, pageSize: 50,
+      columns: info?.columns ?? [], offset: 0, pageSize: 100,
       drafts: new Map(), deleted: new Set(), nextTemp: 1
     }
   })
@@ -479,28 +479,6 @@ function newQuery(sql = 'SELECT 1;'): QueryTab {
   return tab
 }
 
-function quoteSqlIdent(name: string, engine: string): string {
-  return engine === 'mysql'
-    ? '`' + name.replace(/`/g, '``') + '`'
-    : '"' + name.replace(/"/g, '""') + '"'
-}
-
-/** Double-click a table: open a query tab with SELECT * ... LIMIT 100 and run it. */
-function openTableQuery(schema: string, name: string): void {
-  state.selectedTable = { schema, table: name, connectionId: state.activeId }
-  const connection = activeConnection()
-  const engine = connection?.engine ?? 'mysql'
-  const qualified = engine === 'sqlite' && schema === 'main'
-    ? quoteSqlIdent(name, engine)
-    : `${quoteSqlIdent(schema, engine)}.${quoteSqlIdent(name, engine)}`
-  const tab = newQuery(`SELECT * FROM ${qualified} LIMIT 100;`)
-  tab.title = name
-  collapseDrawerIfNarrow()
-  renderTabs()
-  renderPane()
-  void runQuery(tab)
-}
-
 function openTable(schema: string, name: string): void {
   const info = state.tables.find((table) => table.schema === schema && table.name === name)
   if (!info) return
@@ -508,7 +486,7 @@ function openTable(schema: string, name: string): void {
   const table: TableTab = {
     id: uid('t'), kind: 'table', title: name, connectionId: state.activeId,
     schema, table: name, columns: info.columns, result: null, error: null,
-    sort: [], filters: {}, offset: 0, pageSize: 50,
+    sort: [], filters: {}, offset: 0, pageSize: 100,
     drafts: new Map(), deleted: new Set(), nextTemp: 1,
     running: false, selected: null
   }
@@ -1457,7 +1435,7 @@ function onDblClick(event: MouseEvent): void {
   if (element.dataset.act === 'toggle-table') {
     const schema = element.dataset.schema ?? ''
     const name = element.dataset.name ?? ''
-    if (schema && name) openTableQuery(schema, name)
+    if (schema && name) openTable(schema, name)
     return
   }
   if (element.dataset.act === 'cell-click') {

@@ -22934,7 +22934,7 @@ function applyWorkbenchFile(file) {
       table,
       columns: info?.columns ?? [],
       offset: 0,
-      pageSize: 50,
+      pageSize: 100,
       drafts: /* @__PURE__ */ new Map(),
       deleted: /* @__PURE__ */ new Set(),
       nextTemp: 1
@@ -23109,21 +23109,6 @@ function newQuery(sql2 = "SELECT 1;") {
   focusEditor(tab.id);
   return tab;
 }
-function quoteSqlIdent(name2, engine) {
-  return engine === "mysql" ? "`" + name2.replace(/`/g, "``") + "`" : '"' + name2.replace(/"/g, '""') + '"';
-}
-function openTableQuery(schema, name2) {
-  state.selectedTable = { schema, table: name2, connectionId: state.activeId };
-  const connection = activeConnection();
-  const engine = connection?.engine ?? "mysql";
-  const qualified = engine === "sqlite" && schema === "main" ? quoteSqlIdent(name2, engine) : `${quoteSqlIdent(schema, engine)}.${quoteSqlIdent(name2, engine)}`;
-  const tab = newQuery(`SELECT * FROM ${qualified} LIMIT 100;`);
-  tab.title = name2;
-  collapseDrawerIfNarrow();
-  renderTabs();
-  renderPane();
-  void runQuery(tab);
-}
 function openTable(schema, name2) {
   const info = state.tables.find((table2) => table2.schema === schema && table2.name === name2);
   if (!info) return;
@@ -23141,7 +23126,7 @@ function openTable(schema, name2) {
     sort: [],
     filters: {},
     offset: 0,
-    pageSize: 50,
+    pageSize: 100,
     drafts: /* @__PURE__ */ new Map(),
     deleted: /* @__PURE__ */ new Set(),
     nextTemp: 1,
@@ -24106,7 +24091,7 @@ function onDblClick(event) {
   if (element.dataset.act === "toggle-table") {
     const schema = element.dataset.schema ?? "";
     const name2 = element.dataset.name ?? "";
-    if (schema && name2) openTableQuery(schema, name2);
+    if (schema && name2) openTable(schema, name2);
     return;
   }
   if (element.dataset.act === "cell-click") {
