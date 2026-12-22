@@ -27,7 +27,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 const pool = new DriverPool()
 let pendingIntent: WorkbenchOpenIntent | null = null
 
-async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId: string; path: string }> {
+async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId: string; path: string; relativePath: string }> {
   const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
   const listing = await orca.host.call('workspace.list', undefined)
   const local = listing.workspaces.filter((item) => item.hostId === null || item.hostId === 'local')
@@ -35,6 +35,7 @@ async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId:
   if (!workspace) {
     throw new QueryError('没有可用的本地工作区。请先在 Orca 打开一个项目或文件夹，再打开查询工作台。')
   }
+  const relativePath = path.join('.orca', 'db-studio', 'workbench.dbstudio')
   const dir = path.join(workspace.path, '.orca', 'db-studio')
   const file = path.join(dir, 'workbench.dbstudio')
   await fsp.mkdir(dir, { recursive: true })
@@ -43,7 +44,7 @@ async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId:
   } catch {
     await fsp.writeFile(file, JSON.stringify({ version: 1, tabs: [], activeTabId: null }, null, 2), 'utf8')
   }
-  return { workspaceId: workspace.id, path: file }
+  return { workspaceId: workspace.id, path: file, relativePath }
 }
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
@@ -328,12 +329,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (intent) {
         const withId = { ...intent, id: randomUUID() } as WorkbenchOpenIntent
         pendingIntent = withId
-        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.path })
+        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.relativePath })
         orca.panels.post('db.openIntent', withId)
       } else {
-        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.path })
+        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.relativePath })
       }
-      return { ok: true as const, ...file }
+      return { ok: true as const, workspaceId: file.workspaceId, path: file.path }
     } catch (error) {
       return { ok: false as const, error: safeError(error) }
     }
