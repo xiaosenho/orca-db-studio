@@ -795,12 +795,12 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
     return `
       <div class="tree-row table-row ${tableSelected ? 'selected' : ''}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
            data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="单击展开字段 · 双击执行 SELECT * LIMIT 100">
+           title="单击展开字段，点「数据」按钮查看前 100 行">
         <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
         <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
-        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="打开可编辑数据表">数据</button>
+        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="查看前 100 行数据">数据</button>
         <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
@@ -1432,12 +1432,6 @@ function emptyResult(): QueryResult {
 function onDblClick(event: MouseEvent): void {
   const element = actionOf(event.target)
   if (!element) return
-  if (element.dataset.act === 'toggle-table') {
-    const schema = element.dataset.schema ?? ''
-    const name = element.dataset.name ?? ''
-    if (schema && name) openTable(schema, name)
-    return
-  }
   if (element.dataset.act === 'cell-click') {
     const value = element.dataset.value ?? ''
     if (value.length > 60) {

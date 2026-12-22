@@ -427,8 +427,11 @@ button:disabled {
 .table-row .ddl-btn {
   width: auto;
   flex: 0 0 auto;
-  padding: 0 4px;
-  font-size: 9px;
+  padding: 0 5px;
+  font-size: 10px;
+  border: 1px solid var(--orca-border);
+  border-radius: 4px;
+  color: var(--orca-foreground);
 }
 .schema-row {
   color: var(--orca-muted-foreground);

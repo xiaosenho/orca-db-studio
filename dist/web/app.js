@@ -23433,12 +23433,12 @@ function renderConnection(connection, term) {
     return `
       <div class="tree-row table-row ${tableSelected ? "selected" : ""}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
            data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="\u5355\u51FB\u5C55\u5F00\u5B57\u6BB5 \xB7 \u53CC\u51FB\u6267\u884C SELECT * LIMIT 100">
+           title="\u5355\u51FB\u5C55\u5F00\u5B57\u6BB5\uFF0C\u70B9\u300C\u6570\u636E\u300D\u6309\u94AE\u67E5\u770B\u524D 100 \u884C">
         <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
         <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25A6" : "\u25A4"}</span>
         <span class="node-label">${esc(table.name)}</span>
         ${table.kind === "view" ? '<span class="badge">view</span>' : ""}
-        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u6253\u5F00\u53EF\u7F16\u8F91\u6570\u636E\u8868">\u6570\u636E</button>
+        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
         <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? "")}" title="\u67E5\u770B\u8868 DDL">DDL</button>
       </div>
       ${tableOpen ? columns.map((column) => `
@@ -24088,12 +24088,6 @@ function emptyResult() {
 function onDblClick(event) {
   const element = actionOf(event.target);
   if (!element) return;
-  if (element.dataset.act === "toggle-table") {
-    const schema = element.dataset.schema ?? "";
-    const name2 = element.dataset.name ?? "";
-    if (schema && name2) openTable(schema, name2);
-    return;
-  }
   if (element.dataset.act === "cell-click") {
     const value = element.dataset.value ?? "";
     if (value.length > 60) {
