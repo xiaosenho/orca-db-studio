@@ -22766,7 +22766,11 @@ var state = {
   dialog: null,
   busy: false,
   editorMode: false,
-  selectedTable: null
+  selectedTable: null,
+  objects: { procedures: [], functions: [], triggers: [], events: [] },
+  tableDetails: {},
+  tableDetailsLoading: /* @__PURE__ */ new Set(),
+  tableDetailsErrors: {}
 };
 var editors = /* @__PURE__ */ new Map();
 var persist = null;
@@ -22984,11 +22988,20 @@ async function loadSchema(schema) {
     state.schemas = answer.schemas;
     state.activeSchema = answer.activeSchema;
     state.tables = answer.tables;
+    state.objects = answer.objects ?? { procedures: [], functions: [], triggers: [], events: [] };
+    state.tableDetails = {};
+    state.tableDetailsLoading = /* @__PURE__ */ new Set();
+    state.tableDetailsErrors = {};
     if (state.connections.length) {
       const active = state.connections.find((connection) => connection.id === state.activeId) ?? state.connections[0];
+      const schemaKey = `s:${active.id}:${answer.activeSchema}`;
       state.expanded.add(`g:${active.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
       state.expanded.add(`c:${active.id}`);
-      if (answer.tables[0]) state.expanded.add(`t:${answer.tables[0].schema}:${answer.tables[0].name}`);
+      state.expanded.add(schemaKey);
+      const tableCount = answer.tables.filter((table) => table.kind === "table").length;
+      const viewCount = answer.tables.filter((table) => table.kind === "view").length;
+      if (tableCount <= 50) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:tables`);
+      if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:views`);
     }
     state.busy = false;
     for (const tab of state.tabs) {
@@ -23424,51 +23437,166 @@ function renderSidebar() {
       <button class="mini-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
     </div>`;
 }
-function renderConnection(connection, term) {
-  const key = `c:${connection.id}`;
-  const open = state.expanded.has(key);
-  const active = connection.id === state.activeId;
-  const tables = state.tables.filter((table) => {
-    if (!term) return true;
-    return table.name.toLowerCase().includes(term) || table.columns.some((column) => column.name.toLowerCase().includes(term));
+function tableDetailKey(connectionId, schema, table) {
+  return `${connectionId}:${schema}:${table}`;
+}
+function ensureTableDetails(connectionId, schema, table) {
+  if (!connectionId) return;
+  const key = tableDetailKey(connectionId, schema, table);
+  if (state.tableDetails[key] || state.tableDetailsLoading.has(key)) return;
+  state.tableDetailsLoading.add(key);
+  request("db.tableMeta", { connectionId, schema, table }).then((answer) => {
+    state.tableDetailsLoading.delete(key);
+    if (answer.ok) {
+      state.tableDetails[key] = answer.details;
+      delete state.tableDetailsErrors[key];
+    } else {
+      state.tableDetailsErrors[key] = answer.error;
+    }
+    renderSidebar();
+  }).catch((error) => {
+    state.tableDetailsLoading.delete(key);
+    state.tableDetailsErrors[key] = message(error);
+    renderSidebar();
   });
-  const matched = !term || connection.name.toLowerCase().includes(term) || tables.length > 0;
-  if (!matched) return "";
-  const treeRows = tables.map((table) => {
-    const tableKeyId = `t:${table.schema}:${table.name}`;
-    const tableOpen = state.expanded.has(tableKeyId);
-    const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
-    const columns = table.columns.filter((column) => !term || column.name.toLowerCase().includes(term));
+}
+function tableMatches(table, term) {
+  if (!term) return true;
+  return table.name.toLowerCase().includes(term) || table.columns.some((column) => column.name.toLowerCase().includes(term));
+}
+function renderTableNode(table, connection, term) {
+  const tableKeyId = `t:${table.schema}:${table.name}`;
+  const tableOpen = state.expanded.has(tableKeyId);
+  const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
+  const columns = table.columns.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term));
+  const detailKey = tableDetailKey(connection.id, table.schema, table.name);
+  const details = state.tableDetails[detailKey];
+  const loading = state.tableDetailsLoading.has(detailKey);
+  const error = state.tableDetailsErrors[detailKey];
+  const catKey = (name2) => `tc:${table.schema}:${table.name}:${name2}`;
+  const category = (name2, label, icon, cls, count, content2) => {
+    const key = catKey(name2);
+    const open = state.expanded.has(key);
+    const countText = count === void 0 ? loading ? "\u2026" : "" : String(count);
     return `
-      <div class="tree-row table-row ${tableSelected ? "selected" : ""}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
-           data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="\u5355\u51FB\u5C55\u5F00\u5B57\u6BB5\uFF0C\u70B9\u300C\u6570\u636E\u300D\u6309\u94AE\u67E5\u770B\u524D 100 \u884C">
-        <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
-        <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25A6" : "\u25A4"}</span>
-        <span class="node-label">${esc(table.name)}</span>
-        ${table.kind === "view" ? '<span class="badge">view</span>' : ""}
-        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
-        <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? "")}" title="\u67E5\u770B\u8868 DDL">DDL</button>
+      <div class="tree-row cat-row" data-act="toggle-table-cat" data-key="${attr(key)}"
+           data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" data-cat="${name2}">
+        <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
+        <span class="cat-icon ${cls}">${icon}</span>
+        <span class="node-label">${label}</span>
+        <span class="cat-count">${countText}</span>
       </div>
-      ${tableOpen ? columns.map((column) => `
+      ${open ? content2 : ""}`;
+  };
+  const metaRow = (icon, cls, label, sub, tag = "") => `
+    <div class="tree-row meta-row" title="${attr(label)} ${attr(sub)}">
+      <span class="twisty blank"></span>
+      <span class="cat-icon small ${cls}">${icon}</span>
+      <span class="node-label">${esc(label)}</span>
+      ${tag ? `<span class="meta-tag">${esc(tag)}</span>` : ""}
+      <span class="meta-sub" title="${attr(sub)}">${esc(sub)}</span>
+    </div>`;
+  const emptyRow = (text) => `<div class="tree-row muted-row">${text}</div>`;
+  const fieldsContent = columns.length ? columns.map((column) => `
         <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? "NULL" : "NOT NULL"}">
           <span class="twisty blank"></span>
           <span class="col-key ${column.key ? "pk" : ""}">${column.key ? "\u25C6" : "\xB7"}</span>
           <span class="node-label">${esc(column.name)}</span>
           <span class="col-type">${esc(column.type)}</span>
-        </div>`).join("") : ""}`;
-  }).join("");
-  const schemaRows = state.schemas.map((schema) => {
-    const active2 = schema === state.activeSchema;
-    if (term && !active2 && !schema.toLowerCase().includes(term)) return "";
+        </div>`).join("") : emptyRow("\u65E0\u5B57\u6BB5");
+  const pending = loading ? emptyRow("\u52A0\u8F7D\u5143\u6570\u636E\u2026") : error ? emptyRow(`\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(error)}`) : emptyRow("\u2014 \u6682\u65E0\u6570\u636E \u2014");
+  const indexesContent = details ? details.indexes.length ? details.indexes.map((idx) => metaRow("\u2315", "cat-indexes", idx.name, idx.columns.join(", "), idx.primary ? "\u4E3B\u952E" : idx.unique ? "\u552F\u4E00" : "\u7D22\u5F15")).join("") : emptyRow("\u65E0\u7D22\u5F15") : pending;
+  const fkContent = details ? details.foreignKeys.length ? details.foreignKeys.map((fk) => metaRow("\u21C4", "cat-fks", fk.name, `${fk.columns.join(", ")} \u2192 ${fk.refTable}(${fk.refColumns.join(", ")})`)).join("") : emptyRow("\u65E0\u5916\u952E") : pending;
+  const triggerContent = details ? details.triggers.length ? details.triggers.map((tr) => metaRow("\u03DF", "cat-triggers", tr.name, [tr.timing, tr.event].filter(Boolean).join(" "))).join("") : emptyRow("\u65E0\u89E6\u53D1\u5668") : pending;
+  const partitionContent = details ? details.partitions.length ? details.partitions.map((part) => metaRow("\u25A2", "cat-partitions", part.name, [part.method, part.expression ? `(${part.expression})` : "", part.rows !== void 0 ? `${part.rows} \u884C` : ""].filter(Boolean).join(" "))).join("") : emptyRow("\u65E0\u5206\u533A") : pending;
+  return `
+    <div class="tree-row table-row ${tableSelected ? "selected" : ""}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
+         data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
+         title="\u5355\u51FB\u5C55\u5F00\u7D22\u5F15 / \u5B57\u6BB5\u7B49\uFF0C\u70B9\u300C\u6570\u636E\u300D\u6309\u94AE\u67E5\u770B\u524D 100 \u884C">
+      <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
+      <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25C9" : "\u25A4"}</span>
+      <span class="node-label">${esc(table.name)}</span>
+      ${table.kind === "view" ? '<span class="badge">VIEW</span>' : ""}
+      <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
+      <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="\u67E5\u770B\u8868 DDL">DDL</button>
+    </div>
+    ${tableOpen ? `
+      ${category("fields", "\u5B57\u6BB5", "\u2630", "cat-fields", columns.length, fieldsContent)}
+      ${category("indexes", "\u7D22\u5F15", "\u2315", "cat-indexes", details?.indexes.length, indexesContent)}
+      ${category("fks", "\u5916\u952E", "\u21C4", "cat-fks", details?.foreignKeys.length, fkContent)}
+      ${category("triggers", "\u89E6\u53D1\u5668", "\u03DF", "cat-triggers", details?.triggers.length, triggerContent)}
+      ${category("partitions", "\u5206\u533A", "\u25A2", "cat-partitions", details?.partitions.length, partitionContent)}
+    ` : ""}`;
+}
+function renderSchemaNode(connection, schema, term) {
+  const active = schema === state.activeSchema;
+  const schemaKey = `s:${connection.id}:${schema}`;
+  const schemaOpen = state.expanded.has(schemaKey);
+  if (!active) {
+    if (term && !schema.toLowerCase().includes(term)) return "";
     return `
-      <div class="tree-row schema-row ${active2 ? "active" : ""}" data-act="select-schema" data-schema="${attr(schema)}" title="\u5207\u6362\u6570\u636E\u5E93 / Schema">
-        <span class="twisty blank"></span><span class="node-icon">\u25C8</span>
+      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="\u5207\u6362\u5230\u8BE5\u6570\u636E\u5E93 / Schema">
+        <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span><span class="node-icon">\u25C8</span>
         <span class="node-label">${esc(schema)}</span>
-        ${active2 ? '<span class="badge">\u5F53\u524D</span>' : ""}
+      </div>`;
+  }
+  const tableList = state.tables.filter((table) => table.kind === "table" && tableMatches(table, term));
+  const viewList = state.tables.filter((table) => table.kind === "view" && tableMatches(table, term));
+  const allTables = state.tables.filter((table) => table.kind === "table").length;
+  const allViews = state.tables.filter((table) => table.kind === "view").length;
+  const objects = state.objects;
+  const catKey = (name2) => `dc:${connection.id}:${schema}:${name2}`;
+  const category = (name2, label, icon, cls, count, content2, forceOpen = false) => {
+    const key = catKey(name2);
+    const open = forceOpen || state.expanded.has(key);
+    return `
+      <div class="tree-row cat-row" data-act="toggle-db-cat" data-key="${attr(key)}" data-schema="${attr(schema)}" data-connection="${attr(connection.id)}">
+        <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
+        <span class="cat-icon ${cls}">${icon}</span>
+        <span class="node-label">${label}</span>
+        ${count === void 0 ? "" : `<span class="cat-count">${count}</span>`}
       </div>
-      ${active2 ? treeRows || '<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>' : ""}`;
-  }).join("");
+      ${open ? content2 : ""}`;
+  };
+  const objRows = (items) => items.length ? items.map((item) => `
+        <div class="tree-row meta-row" title="${attr(item.name)} ${attr(item.detail ?? "")}">
+          <span class="twisty blank"></span>
+          <span class="cat-icon small cat-procs">\u0192</span>
+          <span class="node-label">${esc(item.name)}</span>
+          ${item.detail ? `<span class="meta-sub">${esc(item.detail)}</span>` : ""}
+        </div>`).join("") : `<div class="tree-row muted-row">\u2014 \u6682\u65E0 \u2014</div>`;
+  const tableContent = tableList.length ? tableList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>`;
+  const viewContent = viewList.length ? viewList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u89C6\u56FE \u2014</div>`;
+  return `
+    <div class="tree-row schema-row ${active ? "active" : ""}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="\u5C55\u5F00 / \u6536\u8D77\u6570\u636E\u5E93\u5BF9\u8C61">
+      <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span><span class="node-icon">\u25C8</span>
+      <span class="node-label">${esc(schema)}</span>
+      ${active ? '<span class="badge">\u5F53\u524D</span>' : ""}
+    </div>
+    ${active && schemaOpen ? `
+      ${category("tables", "\u8868", "\u25A6", "cat-tables", allTables, tableContent, Boolean(term))}
+      ${category("views", "\u89C6\u56FE", "\u25C9", "cat-views", allViews, viewContent, Boolean(term))}
+      ${category("procedures", "\u5B58\u50A8\u8FC7\u7A0B", "\u0192", "cat-procs", objects.procedures.length, objRows(objects.procedures))}
+      ${category("functions", "\u51FD\u6570", "\u0192", "cat-funcs", objects.functions.length, objRows(objects.functions))}
+      ${category("triggers", "\u89E6\u53D1\u5668", "\u03DF", "cat-triggers", objects.triggers.length, objRows(objects.triggers))}
+      ${category("events", "\u4E8B\u4EF6", "\u25F7", "cat-events", objects.events.length, objRows(objects.events))}
+      <div class="tree-row action-row" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2">
+        <span class="twisty blank"></span><span class="cat-icon cat-query">\u2318</span>
+        <span class="node-label">\u67E5\u8BE2</span>
+      </div>
+    ` : ""}`;
+}
+function renderConnection(connection, term) {
+  const key = `c:${connection.id}`;
+  const open = state.expanded.has(key);
+  const active = connection.id === state.activeId;
+  const hasMatch = state.schemas.some((schema) => {
+    if (schema === state.activeSchema) return !term || state.tables.some((table) => tableMatches(table, term));
+    return schema.toLowerCase().includes(term);
+  });
+  const matched = !term || connection.name.toLowerCase().includes(term) || hasMatch;
+  if (!matched) return "";
+  const schemaRows = state.schemas.map((schema) => renderSchemaNode(connection, schema, term)).join("");
   return `
     <div class="tree-connection">
       <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}">
@@ -23892,6 +24020,40 @@ function onClick(event) {
       }
       break;
     }
+    case "toggle-schema": {
+      const schema = element.dataset.schema ?? "";
+      const key = element.dataset.key ?? "";
+      const opening = !state.expanded.has(key);
+      if (opening) state.expanded.add(key);
+      else state.expanded.delete(key);
+      if (schema && schema !== state.activeSchema) {
+        void loadSchema(schema).then(() => {
+          state.expanded.add(key);
+          renderSidebar();
+        });
+      } else {
+        renderSidebar();
+      }
+      break;
+    }
+    case "toggle-db-cat": {
+      const key = element.dataset.key ?? "";
+      if (state.expanded.has(key)) state.expanded.delete(key);
+      else state.expanded.add(key);
+      renderSidebar();
+      break;
+    }
+    case "toggle-table-cat": {
+      const key = element.dataset.key ?? "";
+      const opening = !state.expanded.has(key);
+      if (opening) state.expanded.add(key);
+      else state.expanded.delete(key);
+      if (opening && element.dataset.cat !== "fields" && element.dataset.schema && element.dataset.table) {
+        ensureTableDetails(element.dataset.connection || state.activeId, element.dataset.schema, element.dataset.table);
+      }
+      renderSidebar();
+      break;
+    }
     case "toggle-group":
     case "toggle-connection":
     case "toggle-table": {
@@ -23903,14 +24065,13 @@ function onClick(event) {
         };
       }
       const key = element.dataset.key ?? "";
-      if (state.expanded.has(key)) state.expanded.delete(key);
-      else state.expanded.add(key);
+      const opening = !state.expanded.has(key);
+      if (opening) state.expanded.add(key);
+      else state.expanded.delete(key);
+      if (opening && element.dataset.act === "toggle-table" && element.dataset.schema && element.dataset.name) {
+        ensureTableDetails(state.activeId, element.dataset.schema, element.dataset.name);
+      }
       renderSidebar();
-      break;
-    }
-    case "select-schema": {
-      const schema = element.dataset.schema;
-      if (schema) void loadSchema(schema);
       break;
     }
     case "toggle-pin": {

@@ -8,7 +8,7 @@ import {
 } from './util'
 import type {
   Cell, ColumnInfo, ConnectionMeta, Engine, FilterSpec, QueryHistoryEntry,
-  QueryResult, RowEdit, SortSpec, TableInfo
+  QueryResult, RowEdit, SchemaObjects, SortSpec, TableDetails, TableInfo
 } from '../protocol'
 
 type FormDraft = {
@@ -89,6 +89,10 @@ type State = {
   busy: boolean
   editorMode: boolean
   selectedTable: { schema: string; table: string; connectionId: string | null } | null
+  objects: SchemaObjects
+  tableDetails: Record<string, TableDetails>
+  tableDetailsLoading: Set<string>
+  tableDetailsErrors: Record<string, string>
 }
 
 type WorkbenchFile = {
@@ -117,7 +121,9 @@ const state: State = {
   connections: [], activeId: null, rowLimit: 200,
   schemas: [], activeSchema: '', tables: [], tabs: [], activeTabId: null,
   history: [], expanded: new Set(), search: '', sidebarCollapsed: false,
-  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null
+  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null,
+  objects: { procedures: [], functions: [], triggers: [], events: [] },
+  tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {}
 }
 
 const editors = new Map<string, EditorHandle>()
@@ -362,11 +368,20 @@ async function loadSchema(schema?: string): Promise<void> {
     state.schemas = answer.schemas
     state.activeSchema = answer.activeSchema
     state.tables = answer.tables
+    state.objects = answer.objects ?? { procedures: [], functions: [], triggers: [], events: [] }
+    state.tableDetails = {}
+    state.tableDetailsLoading = new Set()
+    state.tableDetailsErrors = {}
     if (state.connections.length) {
       const active = state.connections.find((connection) => connection.id === state.activeId) ?? state.connections[0]
+      const schemaKey = `s:${active.id}:${answer.activeSchema}`
       state.expanded.add(`g:${active.group || '默认分组'}`)
       state.expanded.add(`c:${active.id}`)
-      if (answer.tables[0]) state.expanded.add(`t:${answer.tables[0].schema}:${answer.tables[0].name}`)
+      state.expanded.add(schemaKey)
+      const tableCount = answer.tables.filter((table) => table.kind === 'table').length
+      const viewCount = answer.tables.filter((table) => table.kind === 'view').length
+      if (tableCount <= 50) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:tables`)
+      if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:views`)
     }
     state.busy = false
     for (const tab of state.tabs) {
@@ -786,52 +801,190 @@ function renderSidebar(): void {
     </div>`
 }
 
-function renderConnection(connection: ConnectionMeta, term: string): string {
-  const key = `c:${connection.id}`
-  const open = state.expanded.has(key)
-  const active = connection.id === state.activeId
-  const tables = state.tables.filter((table) => {
-    if (!term) return true
-    return table.name.toLowerCase().includes(term) ||
-      table.columns.some((column) => column.name.toLowerCase().includes(term))
-  })
-  const matched = !term || connection.name.toLowerCase().includes(term) || tables.length > 0
-  if (!matched) return ''
-  const treeRows = tables.map((table) => {
-    const tableKeyId = `t:${table.schema}:${table.name}`
-    const tableOpen = state.expanded.has(tableKeyId)
-    const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name
-    const columns = table.columns.filter((column) => !term || column.name.toLowerCase().includes(term))
+function tableDetailKey(connectionId: string, schema: string, table: string): string {
+  return `${connectionId}:${schema}:${table}`
+}
+
+function ensureTableDetails(connectionId: string | null, schema: string, table: string): void {
+  if (!connectionId) return
+  const key = tableDetailKey(connectionId, schema, table)
+  if (state.tableDetails[key] || state.tableDetailsLoading.has(key)) return
+  state.tableDetailsLoading.add(key)
+  request('db.tableMeta', { connectionId, schema, table })
+    .then((answer) => {
+      state.tableDetailsLoading.delete(key)
+      if (answer.ok) {
+        state.tableDetails[key] = answer.details
+        delete state.tableDetailsErrors[key]
+      } else {
+        state.tableDetailsErrors[key] = answer.error
+      }
+      renderSidebar()
+    })
+    .catch((error) => {
+      state.tableDetailsLoading.delete(key)
+      state.tableDetailsErrors[key] = message(error)
+      renderSidebar()
+    })
+}
+
+function tableMatches(table: TableInfo, term: string): boolean {
+  if (!term) return true
+  return table.name.toLowerCase().includes(term) ||
+    table.columns.some((column) => column.name.toLowerCase().includes(term))
+}
+
+function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: string): string {
+  const tableKeyId = `t:${table.schema}:${table.name}`
+  const tableOpen = state.expanded.has(tableKeyId)
+  const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name
+  const columns = table.columns.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term))
+  const detailKey = tableDetailKey(connection.id, table.schema, table.name)
+  const details = state.tableDetails[detailKey]
+  const loading = state.tableDetailsLoading.has(detailKey)
+  const error = state.tableDetailsErrors[detailKey]
+  const catKey = (name: string): string => `tc:${table.schema}:${table.name}:${name}`
+  const category = (name: string, label: string, icon: string, cls: string, count: number | undefined, content: string): string => {
+    const key = catKey(name)
+    const open = state.expanded.has(key)
+    const countText = count === undefined ? (loading ? '…' : '') : String(count)
     return `
-      <div class="tree-row table-row ${tableSelected ? 'selected' : ''}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
-           data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
-           title="单击展开字段，点「数据」按钮查看前 100 行">
-        <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
-        <span class="node-icon ${table.kind}">${table.kind === 'view' ? '▦' : '▤'}</span>
-        <span class="node-label">${esc(table.name)}</span>
-        ${table.kind === 'view' ? '<span class="badge">view</span>' : ''}
-        <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="查看前 100 行数据">数据</button>
-        <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(state.activeId ?? '')}" title="查看表 DDL">DDL</button>
+      <div class="tree-row cat-row" data-act="toggle-table-cat" data-key="${attr(key)}"
+           data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" data-cat="${name}">
+        <span class="twisty">${open ? '▾' : '▸'}</span>
+        <span class="cat-icon ${cls}">${icon}</span>
+        <span class="node-label">${label}</span>
+        <span class="cat-count">${countText}</span>
       </div>
-      ${tableOpen ? columns.map((column) => `
+      ${open ? content : ''}`
+  }
+  const metaRow = (icon: string, cls: string, label: string, sub: string, tag = ''): string => `
+    <div class="tree-row meta-row" title="${attr(label)} ${attr(sub)}">
+      <span class="twisty blank"></span>
+      <span class="cat-icon small ${cls}">${icon}</span>
+      <span class="node-label">${esc(label)}</span>
+      ${tag ? `<span class="meta-tag">${esc(tag)}</span>` : ''}
+      <span class="meta-sub" title="${attr(sub)}">${esc(sub)}</span>
+    </div>`
+  const emptyRow = (text: string): string => `<div class="tree-row muted-row">${text}</div>`
+  const fieldsContent = columns.length
+    ? columns.map((column) => `
         <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? 'NULL' : 'NOT NULL'}">
           <span class="twisty blank"></span>
           <span class="col-key ${column.key ? 'pk' : ''}">${column.key ? '◆' : '·'}</span>
           <span class="node-label">${esc(column.name)}</span>
           <span class="col-type">${esc(column.type)}</span>
-        </div>`).join('') : ''}`
-  }).join('')
-  const schemaRows = state.schemas.map((schema) => {
-    const active = schema === state.activeSchema
-    if (term && !active && !schema.toLowerCase().includes(term)) return ''
+        </div>`).join('')
+    : emptyRow('无字段')
+  const pending = loading ? emptyRow('加载元数据…') : error ? emptyRow(`加载失败：${esc(error)}`) : emptyRow('— 暂无数据 —')
+  const indexesContent = details
+    ? (details.indexes.length ? details.indexes.map((idx) =>
+        metaRow('⌕', 'cat-indexes', idx.name, idx.columns.join(', '), idx.primary ? '主键' : idx.unique ? '唯一' : '索引')).join('') : emptyRow('无索引'))
+    : pending
+  const fkContent = details
+    ? (details.foreignKeys.length ? details.foreignKeys.map((fk) =>
+        metaRow('⇄', 'cat-fks', fk.name, `${fk.columns.join(', ')} → ${fk.refTable}(${fk.refColumns.join(', ')})`)).join('') : emptyRow('无外键'))
+    : pending
+  const triggerContent = details
+    ? (details.triggers.length ? details.triggers.map((tr) =>
+        metaRow('ϟ', 'cat-triggers', tr.name, [tr.timing, tr.event].filter(Boolean).join(' '))).join('') : emptyRow('无触发器'))
+    : pending
+  const partitionContent = details
+    ? (details.partitions.length ? details.partitions.map((part) =>
+        metaRow('▢', 'cat-partitions', part.name, [part.method, part.expression ? `(${part.expression})` : '', part.rows !== undefined ? `${part.rows} 行` : ''].filter(Boolean).join(' '))).join('') : emptyRow('无分区'))
+    : pending
+  return `
+    <div class="tree-row table-row ${tableSelected ? 'selected' : ''}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
+         data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
+         title="单击展开索引 / 字段等，点「数据」按钮查看前 100 行">
+      <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
+      <span class="node-icon ${table.kind}">${table.kind === 'view' ? '◉' : '▤'}</span>
+      <span class="node-label">${esc(table.name)}</span>
+      ${table.kind === 'view' ? '<span class="badge">VIEW</span>' : ''}
+      <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="查看前 100 行数据">数据</button>
+      <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="查看表 DDL">DDL</button>
+    </div>
+    ${tableOpen ? `
+      ${category('fields', '字段', '☰', 'cat-fields', columns.length, fieldsContent)}
+      ${category('indexes', '索引', '⌕', 'cat-indexes', details?.indexes.length, indexesContent)}
+      ${category('fks', '外键', '⇄', 'cat-fks', details?.foreignKeys.length, fkContent)}
+      ${category('triggers', '触发器', 'ϟ', 'cat-triggers', details?.triggers.length, triggerContent)}
+      ${category('partitions', '分区', '▢', 'cat-partitions', details?.partitions.length, partitionContent)}
+    ` : ''}`
+}
+
+function renderSchemaNode(connection: ConnectionMeta, schema: string, term: string): string {
+  const active = schema === state.activeSchema
+  const schemaKey = `s:${connection.id}:${schema}`
+  const schemaOpen = state.expanded.has(schemaKey)
+  if (!active) {
+    if (term && !schema.toLowerCase().includes(term)) return ''
     return `
-      <div class="tree-row schema-row ${active ? 'active' : ''}" data-act="select-schema" data-schema="${attr(schema)}" title="切换数据库 / Schema">
-        <span class="twisty blank"></span><span class="node-icon">◈</span>
+      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="切换到该数据库 / Schema">
+        <span class="twisty">${schemaOpen ? '▾' : '▸'}</span><span class="node-icon">◈</span>
         <span class="node-label">${esc(schema)}</span>
-        ${active ? '<span class="badge">当前</span>' : ''}
+      </div>`
+  }
+  const tableList = state.tables.filter((table) => table.kind === 'table' && tableMatches(table, term))
+  const viewList = state.tables.filter((table) => table.kind === 'view' && tableMatches(table, term))
+  const allTables = state.tables.filter((table) => table.kind === 'table').length
+  const allViews = state.tables.filter((table) => table.kind === 'view').length
+  const objects = state.objects
+  const catKey = (name: string): string => `dc:${connection.id}:${schema}:${name}`
+  const category = (name: string, label: string, icon: string, cls: string, count: number | undefined, content: string, forceOpen = false): string => {
+    const key = catKey(name)
+    const open = forceOpen || state.expanded.has(key)
+    return `
+      <div class="tree-row cat-row" data-act="toggle-db-cat" data-key="${attr(key)}" data-schema="${attr(schema)}" data-connection="${attr(connection.id)}">
+        <span class="twisty">${open ? '▾' : '▸'}</span>
+        <span class="cat-icon ${cls}">${icon}</span>
+        <span class="node-label">${label}</span>
+        ${count === undefined ? '' : `<span class="cat-count">${count}</span>`}
       </div>
-      ${active ? (treeRows || '<div class="tree-row muted-row">— 无匹配表 —</div>') : ''}`
-  }).join('')
+      ${open ? content : ''}`
+  }
+  const objRows = (items: SchemaObjects['procedures']): string => items.length
+    ? items.map((item) => `
+        <div class="tree-row meta-row" title="${attr(item.name)} ${attr(item.detail ?? '')}">
+          <span class="twisty blank"></span>
+          <span class="cat-icon small cat-procs">ƒ</span>
+          <span class="node-label">${esc(item.name)}</span>
+          ${item.detail ? `<span class="meta-sub">${esc(item.detail)}</span>` : ''}
+        </div>`).join('')
+    : `<div class="tree-row muted-row">— 暂无 —</div>`
+  const tableContent = tableList.length ? tableList.map((table) => renderTableNode(table, connection, term)).join('') : `<div class="tree-row muted-row">— 无匹配表 —</div>`
+  const viewContent = viewList.length ? viewList.map((table) => renderTableNode(table, connection, term)).join('') : `<div class="tree-row muted-row">— 无匹配视图 —</div>`
+  return `
+    <div class="tree-row schema-row ${active ? 'active' : ''}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="展开 / 收起数据库对象">
+      <span class="twisty">${schemaOpen ? '▾' : '▸'}</span><span class="node-icon">◈</span>
+      <span class="node-label">${esc(schema)}</span>
+      ${active ? '<span class="badge">当前</span>' : ''}
+    </div>
+    ${active && schemaOpen ? `
+      ${category('tables', '表', '▦', 'cat-tables', allTables, tableContent, Boolean(term))}
+      ${category('views', '视图', '◉', 'cat-views', allViews, viewContent, Boolean(term))}
+      ${category('procedures', '存储过程', 'ƒ', 'cat-procs', objects.procedures.length, objRows(objects.procedures))}
+      ${category('functions', '函数', 'ƒ', 'cat-funcs', objects.functions.length, objRows(objects.functions))}
+      ${category('triggers', '触发器', 'ϟ', 'cat-triggers', objects.triggers.length, objRows(objects.triggers))}
+      ${category('events', '事件', '◷', 'cat-events', objects.events.length, objRows(objects.events))}
+      <div class="tree-row action-row" data-act="new-query" title="新建查询">
+        <span class="twisty blank"></span><span class="cat-icon cat-query">⌘</span>
+        <span class="node-label">查询</span>
+      </div>
+    ` : ''}`
+}
+
+function renderConnection(connection: ConnectionMeta, term: string): string {
+  const key = `c:${connection.id}`
+  const open = state.expanded.has(key)
+  const active = connection.id === state.activeId
+  const hasMatch = state.schemas.some((schema) => {
+    if (schema === state.activeSchema) return !term || state.tables.some((table) => tableMatches(table, term))
+    return schema.toLowerCase().includes(term)
+  })
+  const matched = !term || connection.name.toLowerCase().includes(term) || hasMatch
+  if (!matched) return ''
+  const schemaRows = state.schemas.map((schema) => renderSchemaNode(connection, schema, term)).join('')
   return `
     <div class="tree-connection">
       <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}">
@@ -1253,6 +1406,40 @@ function onClick(event: MouseEvent): void {
       }
       break
     }
+    case 'toggle-schema': {
+      const schema = element.dataset.schema ?? ''
+      const key = element.dataset.key ?? ''
+      const opening = !state.expanded.has(key)
+      if (opening) state.expanded.add(key)
+      else state.expanded.delete(key)
+      if (schema && schema !== state.activeSchema) {
+        void loadSchema(schema).then(() => {
+          state.expanded.add(key)
+          renderSidebar()
+        })
+      } else {
+        renderSidebar()
+      }
+      break
+    }
+    case 'toggle-db-cat': {
+      const key = element.dataset.key ?? ''
+      if (state.expanded.has(key)) state.expanded.delete(key)
+      else state.expanded.add(key)
+      renderSidebar()
+      break
+    }
+    case 'toggle-table-cat': {
+      const key = element.dataset.key ?? ''
+      const opening = !state.expanded.has(key)
+      if (opening) state.expanded.add(key)
+      else state.expanded.delete(key)
+      if (opening && element.dataset.cat !== 'fields' && element.dataset.schema && element.dataset.table) {
+        ensureTableDetails(element.dataset.connection || state.activeId, element.dataset.schema, element.dataset.table)
+      }
+      renderSidebar()
+      break
+    }
     case 'toggle-group':
     case 'toggle-connection':
     case 'toggle-table': {
@@ -1264,14 +1451,13 @@ function onClick(event: MouseEvent): void {
         }
       }
       const key = element.dataset.key ?? ''
-      if (state.expanded.has(key)) state.expanded.delete(key)
-      else state.expanded.add(key)
+      const opening = !state.expanded.has(key)
+      if (opening) state.expanded.add(key)
+      else state.expanded.delete(key)
+      if (opening && element.dataset.act === 'toggle-table' && element.dataset.schema && element.dataset.name) {
+        ensureTableDetails(state.activeId, element.dataset.schema, element.dataset.name)
+      }
       renderSidebar()
-      break
-    }
-    case 'select-schema': {
-      const schema = element.dataset.schema
-      if (schema) void loadSchema(schema)
       break
     }
     case 'toggle-pin': {

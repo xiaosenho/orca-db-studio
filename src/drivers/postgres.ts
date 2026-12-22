@@ -1,6 +1,6 @@
 // PostgreSQL driver using `pg` (pure JS, bundled into dist/worker.mjs).
 import { Client } from 'pg'
-import type { ColumnInfo, TableInfo } from '../protocol'
+import type { ColumnInfo, SchemaObjects, TableDetails, TableForeignKeyInfo, TableIndexInfo, TableInfo } from '../protocol'
 import { QueryError, boundedSql, quoteIdent } from '../query'
 import { buildTableSelectSql } from '../sqlgen'
 import type { RawQueryResult } from '../query'
@@ -148,6 +148,84 @@ export class PostgresDriver implements DatabaseDriver {
       return parts.join(' ')
     })
     return `CREATE TABLE ${quoteIdent(schema, 'postgres')}.${quoteIdent(table, 'postgres')} (\n${lines.join(',\n')}\n);`
+  }
+
+  async tableDetails(schema: string, table: string): Promise<TableDetails> {
+    const client = this.requireClient()
+    const [indexResult, fkResult, triggerResult] = await Promise.all([
+      client.query<{ indexname: string; indexdef: string }>(
+        `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname`,
+        [schema, table]
+      ),
+      client.query<{ constraint_name: string; column_name: string; ref_schema: string; ref_table: string; ref_column: string }>(
+        `SELECT tc.constraint_name, kcu.column_name, ccu.table_schema AS ref_schema, ccu.table_name AS ref_table, ccu.column_name AS ref_column ` +
+        `FROM information_schema.table_constraints tc ` +
+        `JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema ` +
+        `JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema ` +
+        `WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2 ` +
+        `ORDER BY tc.constraint_name, kcu.ordinal_position`,
+        [schema, table]
+      ),
+      client.query<{ trigger_name: string; action_timing: string; event_manipulation: string }>(
+        `SELECT trigger_name, action_timing, event_manipulation FROM information_schema.triggers ` +
+        `WHERE event_object_schema = $1 AND event_object_table = $2 ORDER BY trigger_name`,
+        [schema, table]
+      )
+    ])
+    const indexes: TableIndexInfo[] = indexResult.rows.map((row) => {
+      const columnsMatch = /\(([^)]+)\)/.exec(row.indexdef)
+      const parsed = (columnsMatch?.[1] ?? '')
+        .split(',')
+        .map((part) => part.trim().replace(/^[a-zA-Z_][\w]*\./, '').replace(/"/g, ''))
+        .filter(Boolean)
+      return {
+        name: row.indexname,
+        columns: parsed,
+        unique: /CREATE\s+UNIQUE\s+INDEX/i.test(row.indexdef),
+        primary: /PRIMARY KEY/i.test(row.indexdef) || /_pkey$/.test(row.indexname)
+      }
+    })
+    const fks = new Map<string, TableForeignKeyInfo>()
+    for (const row of fkResult.rows) {
+      let entry = fks.get(row.constraint_name)
+      if (!entry) {
+        entry = { name: row.constraint_name, columns: [], refSchema: row.ref_schema, refTable: row.ref_table, refColumns: [] }
+        fks.set(row.constraint_name, entry)
+      }
+      entry.columns.push(row.column_name)
+      entry.refColumns.push(row.ref_column)
+    }
+    const triggers = triggerResult.rows.map((row) => ({
+      name: row.trigger_name,
+      timing: row.action_timing,
+      event: row.event_manipulation
+    }))
+    return { indexes, foreignKeys: [...fks.values()], triggers, partitions: [] }
+  }
+
+  async schemaObjects(schema: string): Promise<SchemaObjects> {
+    const client = this.requireClient()
+    const [routineResult, triggerResult] = await Promise.all([
+      client.query<{ routine_name: string; routine_type: string }>(
+        `SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = $1 ORDER BY routine_name`,
+        [schema]
+      ),
+      client.query<{ trigger_name: string; action_timing: string; event_manipulation: string }>(
+        `SELECT trigger_name, action_timing, event_manipulation FROM information_schema.triggers WHERE trigger_schema = $1 ORDER BY trigger_name`,
+        [schema]
+      )
+    ])
+    const procedures: SchemaObjects['procedures'] = []
+    const functions: SchemaObjects['functions'] = []
+    for (const row of routineResult.rows) {
+      if (row.routine_type === 'FUNCTION') functions.push({ name: row.routine_name })
+      else procedures.push({ name: row.routine_name })
+    }
+    const triggers = triggerResult.rows.map((row) => ({
+      name: row.trigger_name,
+      detail: `${row.action_timing} ${row.event_manipulation}`
+    }))
+    return { procedures, functions, triggers, events: [] }
   }
 
   tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {

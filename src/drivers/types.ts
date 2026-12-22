@@ -1,4 +1,4 @@
-import type { FilterSpec, SortSpec, TableInfo } from '../protocol'
+import type { FilterSpec, SchemaObjects, SortSpec, TableDetails, TableInfo } from '../protocol'
 import type { RawQueryResult } from '../query'
 
 export type DriverConfig = import('../protocol').ConnectionMeta & { password?: string }
@@ -38,6 +38,10 @@ export interface DatabaseDriver {
   rollback(): Promise<void>
   /** Returns the CREATE statement for a table or view. */
   ddl(schema: string, table: string): Promise<string>
+  /** Indexes, foreign keys, triggers and partitions for the schema tree. */
+  tableDetails(schema: string, table: string): Promise<TableDetails>
+  /** Database-level stored procedures, functions, triggers and events. */
+  schemaObjects(schema: string): Promise<SchemaObjects>
   /** Dialect-specific identifier quoting, used by the SQL preview. */
   quoteIdent(name: string): string
   close(): Promise<void>

@@ -10,7 +10,10 @@ import type {
   EditResponse,
   QueryHistoryEntry,
   QueryResponse,
+  SchemaObjects,
   SchemaResponse,
+  TableDetails,
+  TableDetailsResponse,
   TableInfo
 } from './protocol'
 import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
@@ -19,7 +22,13 @@ import type { OrcaWorkerApi } from 'orca/worker'
 
 const pool = new DriverPool()
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
+const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
+const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
 const TABLE_CACHE_TTL = 60_000
+
+function emptyObjects(): SchemaObjects {
+  return { procedures: [], functions: [], triggers: [], events: [] }
+}
 
 function tableCacheKey(connectionId: string, schema: string): string {
   return `${connectionId}:${schema}`
@@ -28,6 +37,12 @@ function tableCacheKey(connectionId: string, schema: string): string {
 function dropTableCache(connectionId: string): void {
   for (const key of [...tableCache.keys()]) {
     if (key.startsWith(`${connectionId}:`)) tableCache.delete(key)
+  }
+  for (const key of [...tableDetailsCache.keys()]) {
+    if (key.startsWith(`${connectionId}:`)) tableDetailsCache.delete(key)
+  }
+  for (const key of [...schemaObjectsCache.keys()]) {
+    if (key.startsWith(`${connectionId}:`)) schemaObjectsCache.delete(key)
   }
 }
 
@@ -46,7 +61,48 @@ async function tablesFor(
     const oldest = [...tableCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
     if (oldest) tableCache.delete(oldest[0])
   }
+  if (force) {
+    for (const mapKey of [...tableDetailsCache.keys()]) {
+      if (mapKey.startsWith(`${meta.id}:${schema}:`)) tableDetailsCache.delete(mapKey)
+    }
+  }
   return tables
+}
+
+async function detailsFor(
+  meta: ConnectionMeta,
+  driver: { tableDetails(schema: string, table: string): Promise<TableDetails> },
+  schema: string,
+  table: string
+): Promise<TableDetails> {
+  const key = `${meta.id}:${schema}:${table}`
+  const hit = tableDetailsCache.get(key)
+  if (hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.details
+  const details = await driver.tableDetails(schema, table)
+  tableDetailsCache.set(key, { at: Date.now(), details })
+  if (tableDetailsCache.size > 300) {
+    const oldest = [...tableDetailsCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+    if (oldest) tableDetailsCache.delete(oldest[0])
+  }
+  return details
+}
+
+async function objectsFor(
+  meta: ConnectionMeta,
+  driver: { schemaObjects(schema: string): Promise<SchemaObjects> },
+  schema: string,
+  force = false
+): Promise<SchemaObjects> {
+  const key = `${meta.id}:${schema}`
+  const hit = schemaObjectsCache.get(key)
+  if (!force && hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.objects
+  try {
+    const objects = await driver.schemaObjects(schema)
+    schemaObjectsCache.set(key, { at: Date.now(), objects })
+    return objects
+  } catch {
+    return emptyObjects()
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -146,7 +202,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (meta.engine === 'mysql' && meta.database) {
           const activeSchema = meta.database
           const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
-          return { ok: true, schemas: [activeSchema], activeSchema, tables }
+          const objects = await objectsFor(meta, driver, activeSchema, true)
+          return { ok: true, schemas: [activeSchema], activeSchema, tables, objects }
         }
         const schemas = await driver.listSchemas()
         const configured = meta.engine === 'sqlite' ? 'main' : 'public'
@@ -155,7 +212,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
         const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
-        return { ok: true, schemas: ordered, activeSchema, tables }
+        const objects = await objectsFor(meta, driver, activeSchema, true)
+        return { ok: true, schemas: ordered, activeSchema, tables, objects }
       })
     } catch (error) {
       return { ok: false, error: safeError(error) }
@@ -222,6 +280,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const { config } = await resolveConfig(orca, store, connectionId)
       return await pool.run(config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.tableMeta', async ({ connectionId, schema, table }): Promise<TableDetailsResponse> => {
+    try {
+      const { config, meta } = await resolveConfig(orca, store, connectionId)
+      return await pool.run(config, async (driver) => ({
+        ok: true,
+        details: await detailsFor(meta, driver, schema, table)
+      }))
     } catch (error) {
       return { ok: false, error: safeError(error) }
     }

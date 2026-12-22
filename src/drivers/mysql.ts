@@ -1,6 +1,6 @@
 // MySQL driver using `mysql2/promise` (pure JS, bundled into dist/worker.mjs).
 import { createConnection, type Connection, type FieldPacket, type RowDataPacket } from 'mysql2/promise'
-import type { ColumnInfo, TableInfo } from '../protocol'
+import type { ColumnInfo, SchemaObjects, TableDetails, TableForeignKeyInfo, TableIndexInfo, TableInfo } from '../protocol'
 import { QueryError, boundedSql, quoteIdent } from '../query'
 import { buildTableSelectSql } from '../sqlgen'
 import type { RawQueryResult } from '../query'
@@ -142,6 +142,131 @@ export class MysqlDriver implements DatabaseDriver {
     )
     const row = rows[0] as Record<string, string> | undefined
     return row ? Object.values(row).slice(1).join('\n') : `-- DDL not available for ${table}`
+  }
+
+  async tableDetails(schema: string, table: string): Promise<TableDetails> {
+    const connection = this.requireConnection()
+    const [indexRows] = await connection.query(
+      `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.STATISTICS ` +
+      `WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
+      [schema, table]
+    )
+    const indexes = new Map<string, TableIndexInfo>()
+    for (const raw of indexRows as unknown as Record<string, unknown>[]) {
+      const name = String(raw.INDEX_NAME ?? '')
+      if (!name) continue
+      let entry = indexes.get(name)
+      if (!entry) {
+        entry = {
+          name,
+          columns: [],
+          unique: Number(raw.NON_UNIQUE ?? 1) === 0,
+          primary: name === 'PRIMARY',
+          ...(raw.INDEX_TYPE ? { type: String(raw.INDEX_TYPE) } : {})
+        }
+        indexes.set(name, entry)
+      }
+      const column = raw.COLUMN_NAME
+      if (column !== null && column !== undefined && !entry.columns.includes(String(column))) {
+        entry.columns.push(String(column))
+      }
+    }
+    const [fkRows] = await connection.query(
+      `SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME ` +
+      `FROM information_schema.KEY_COLUMN_USAGE ` +
+      `WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL ` +
+      `ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION`,
+      [schema, table]
+    )
+    const fks = new Map<string, TableForeignKeyInfo>()
+    for (const raw of fkRows as unknown as Record<string, unknown>[]) {
+      const name = String(raw.CONSTRAINT_NAME ?? '')
+      if (!name) continue
+      let entry = fks.get(name)
+      if (!entry) {
+        entry = {
+          name,
+          columns: [],
+          refTable: String(raw.REFERENCED_TABLE_NAME ?? ''),
+          refColumns: [],
+          ...(raw.REFERENCED_TABLE_SCHEMA ? { refSchema: String(raw.REFERENCED_TABLE_SCHEMA) } : {})
+        }
+        fks.set(name, entry)
+      }
+      const col = raw.COLUMN_NAME
+      const refCol = raw.REFERENCED_COLUMN_NAME
+      if (col !== null && col !== undefined) entry.columns.push(String(col))
+      if (refCol !== null && refCol !== undefined) entry.refColumns.push(String(refCol))
+    }
+    const [triggerRows] = await connection.query(
+      `SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT FROM information_schema.TRIGGERS ` +
+      `WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME`,
+      [schema, table]
+    )
+    const triggers = (triggerRows as unknown as Record<string, unknown>[]).map((raw) => ({
+      name: String(raw.TRIGGER_NAME ?? ''),
+      timing: raw.ACTION_TIMING ? String(raw.ACTION_TIMING) : undefined,
+      event: raw.EVENT_MANIPULATION ? String(raw.EVENT_MANIPULATION) : undefined,
+      statement: raw.ACTION_STATEMENT ? String(raw.ACTION_STATEMENT).slice(0, 200) : undefined
+    }))
+    const [partitionRows] = await connection.query(
+      `SELECT PARTITION_NAME, PARTITION_METHOD, PARTITION_EXPRESSION, TABLE_ROWS FROM information_schema.PARTITIONS ` +
+      `WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL ` +
+      `ORDER BY PARTITION_ORDINAL_POSITION`,
+      [schema, table]
+    )
+    const partitions = (partitionRows as unknown as Record<string, unknown>[]).map((raw) => ({
+      name: String(raw.PARTITION_NAME ?? ''),
+      method: raw.PARTITION_METHOD ? String(raw.PARTITION_METHOD) : undefined,
+      expression: raw.PARTITION_EXPRESSION ? String(raw.PARTITION_EXPRESSION) : undefined,
+      rows: raw.TABLE_ROWS === null || raw.TABLE_ROWS === undefined ? undefined : Number(raw.TABLE_ROWS)
+    }))
+    return {
+      indexes: [...indexes.values()],
+      foreignKeys: [...fks.values()],
+      triggers,
+      partitions
+    }
+  }
+
+  async schemaObjects(schema: string): Promise<SchemaObjects> {
+    const connection = this.requireConnection()
+    const [routineRows] = await connection.query(
+      `SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES ` +
+      `WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME`,
+      [schema]
+    )
+    const procedures: SchemaObjects['procedures'] = []
+    const functions: SchemaObjects['functions'] = []
+    for (const raw of routineRows as unknown as Record<string, unknown>[]) {
+      const name = String(raw.ROUTINE_NAME ?? '')
+      if (!name) continue
+      if (String(raw.ROUTINE_TYPE ?? '').toUpperCase() === 'FUNCTION') functions.push({ name })
+      else procedures.push({ name })
+    }
+    const [triggerRows] = await connection.query(
+      `SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING FROM information_schema.TRIGGERS ` +
+      `WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME`,
+      [schema]
+    )
+    const triggers = (triggerRows as unknown as Record<string, unknown>[]).map((raw) => ({
+      name: String(raw.TRIGGER_NAME ?? ''),
+      detail: [
+        raw.ACTION_TIMING ? String(raw.ACTION_TIMING) : '',
+        raw.EVENT_MANIPULATION ? String(raw.EVENT_MANIPULATION) : '',
+        raw.EVENT_OBJECT_TABLE ? `on ${String(raw.EVENT_OBJECT_TABLE)}` : ''
+      ].filter(Boolean).join(' ')
+    }))
+    const [eventRows] = await connection.query(
+      `SELECT EVENT_NAME, EVENT_TYPE, STATUS FROM information_schema.EVENTS ` +
+      `WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME`,
+      [schema]
+    )
+    const events = (eventRows as unknown as Record<string, unknown>[]).map((raw) => ({
+      name: String(raw.EVENT_NAME ?? ''),
+      detail: [raw.EVENT_TYPE ? String(raw.EVENT_TYPE) : '', raw.STATUS ? String(raw.STATUS) : ''].filter(Boolean).join(' ')
+    }))
+    return { procedures, functions, triggers, events }
   }
 
   tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {

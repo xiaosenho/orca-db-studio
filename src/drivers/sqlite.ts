@@ -1,5 +1,5 @@
 // SQLite driver backed by Node's built-in node:sqlite (no native addons).
-import type { ColumnInfo, TableInfo } from '../protocol'
+import type { ColumnInfo, SchemaObjects, TableDetails, TableForeignKeyInfo, TableIndexInfo, TableInfo } from '../protocol'
 import { QueryError, quoteIdent } from '../query'
 import { buildTableSelectSql } from '../sqlgen'
 import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
@@ -12,7 +12,7 @@ type SqliteDatabase = {
 }
 type SqliteStatement = {
   columns(): { name: string }[]
-  iterate(): IterableIterator<Record<string, unknown>>
+  iterate(...params: unknown[]): IterableIterator<Record<string, unknown>>
   get(...params: unknown[]): unknown
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint }
 }
@@ -61,6 +61,69 @@ export class SqliteDriver implements DatabaseDriver {
       const kind = row.type === 'view' ? 'view' : 'table'
       return { schema, name, kind, columns: this.inspectColumns(schema, name) }
     })
+  }
+
+  async tableDetails(schema: string, table: string): Promise<TableDetails> {
+    const db = this.requireDb()
+    const quotedSchema = quoteIdent(schema, 'sqlite')
+    const indexRows = [...db.prepare(`PRAGMA ${quotedSchema}.index_list(${quoteIdent(table, 'sqlite')})`).iterate()]
+    const indexes: TableIndexInfo[] = indexRows.map((row) => {
+      const name = String(row.name ?? '')
+      let columns: string[] = []
+      try {
+        columns = [...db.prepare(`PRAGMA ${quotedSchema}.index_info(${quoteIdent(name, 'sqlite')})`).iterate()]
+          .map((info) => String(info.name ?? ''))
+          .filter(Boolean)
+      } catch { /* auto index or virtual table */ }
+      return {
+        name,
+        columns,
+        unique: Boolean(Number(row.unique ?? 0)),
+        ...(row.origin === 'pk' ? { primary: true } : {}),
+        ...(row.origin ? { type: String(row.origin) } : {})
+      }
+    })
+    const fkRows = [...db.prepare(`PRAGMA ${quotedSchema}.foreign_key_list(${quoteIdent(table, 'sqlite')})`).iterate()]
+    const fks = new Map<string, TableForeignKeyInfo>()
+    for (const row of fkRows) {
+      const name = `fk_${String(row.id ?? '0')}`
+      let entry = fks.get(name)
+      if (!entry) {
+        entry = { name, columns: [], refTable: String(row.table ?? ''), refColumns: [] }
+        fks.set(name, entry)
+      }
+      if (row.from !== null && row.from !== undefined) entry.columns.push(String(row.from))
+      if (row.to !== null && row.to !== undefined) entry.refColumns.push(String(row.to))
+    }
+    const triggerRows = [...db.prepare(
+      `SELECT name, sql FROM ${quotedSchema}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? ORDER BY name`
+    ).iterate(table)]
+    const triggers = triggerRows.map((row) => {
+      const sql = String(row.sql ?? '')
+      const timing = /before\s+(insert|update|delete)/i.exec(sql)?.[1]
+      const event = /\s(before|after|instead of)\s+(insert|update|delete)/i.exec(sql)?.[2]
+      return {
+        name: String(row.name ?? ''),
+        ...(timing ? { timing: timing.toUpperCase() } : {}),
+        ...(event ? { event: event.toUpperCase() } : {}),
+        ...(sql ? { statement: sql.slice(0, 200) } : {})
+      }
+    })
+    return { indexes, foreignKeys: [...fks.values()], triggers, partitions: [] }
+  }
+
+  async schemaObjects(schema: string): Promise<SchemaObjects> {
+    const db = this.requireDb()
+    const quotedSchema = quoteIdent(schema, 'sqlite')
+    const rows = [...db.prepare(
+      `SELECT name, sql FROM ${quotedSchema}.sqlite_master WHERE type = 'trigger' ORDER BY name`
+    ).iterate()]
+    return {
+      procedures: [],
+      functions: [],
+      triggers: rows.map((row) => ({ name: String(row.name ?? ''), detail: 'TRIGGER' })),
+      events: []
+    }
   }
 
   private inspectColumns(schema: string, table: string): ColumnInfo[] {

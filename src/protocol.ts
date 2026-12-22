@@ -40,6 +40,43 @@ export type TableInfo = {
   rowCount?: number
 }
 
+export type TableIndexInfo = {
+  name: string
+  columns: string[]
+  unique: boolean
+  primary?: boolean
+  type?: string
+}
+
+export type TableForeignKeyInfo = {
+  name: string
+  columns: string[]
+  refSchema?: string
+  refTable: string
+  refColumns: string[]
+}
+
+export type TableTriggerInfo = {
+  name: string
+  timing?: string
+  event?: string
+  statement?: string
+}
+
+export type TablePartitionInfo = {
+  name: string
+  method?: string
+  expression?: string
+  rows?: number
+}
+
+export type TableDetails = {
+  indexes: TableIndexInfo[]
+  foreignKeys: TableForeignKeyInfo[]
+  triggers: TableTriggerInfo[]
+  partitions: TablePartitionInfo[]
+}
+
 export type Cell = string | number | boolean | null
 export type QueryResult = {
   kind: 'rows' | 'write' | 'ok'
@@ -69,8 +106,17 @@ export type QueryHistoryEntry = {
   error?: string
 }
 
+export type SchemaObjectInfo = { name: string; detail?: string }
+
+export type SchemaObjects = {
+  procedures: SchemaObjectInfo[]
+  functions: SchemaObjectInfo[]
+  triggers: SchemaObjectInfo[]
+  events: SchemaObjectInfo[]
+}
+
 export type SchemaResponse =
-  | { ok: true; schemas: string[]; activeSchema: string; tables: TableInfo[] }
+  | { ok: true; schemas: string[]; activeSchema: string; tables: TableInfo[]; objects?: SchemaObjects }
   | { ok: false; error: string }
 
 export type ConnectionTestResponse = {
@@ -113,6 +159,7 @@ export type EditResponse =
   | { ok: false; error: string; sql?: string[] }
 
 export type DdlResponse = { ok: true; ddl: string } | { ok: false; error: string }
+export type TableDetailsResponse = { ok: true; details: TableDetails } | { ok: false; error: string }
 
 declare module 'orca' {
   interface PluginRequests {
@@ -162,6 +209,10 @@ declare module 'orca' {
     'db.ddl': {
       input: { connectionId?: string | null; schema: string; table: string }
       output: DdlResponse
+    }
+    'db.tableMeta': {
+      input: { connectionId?: string | null; schema: string; table: string }
+      output: TableDetailsResponse
     }
     'db.edits': {
       input: EditRequest
