@@ -3,7 +3,7 @@
 import './styles.css'
 import { createEditor, type EditorHandle } from './editor'
 import {
-  attr, copyText, esc, parseFilter, request, saveFile, shapeResult, toast, uid,
+  attr, copyText, esc, parseFilter, request, saveFile, setRequestWorkspaceId, shapeResult, toast, uid,
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
@@ -46,7 +46,7 @@ type BaseTab = {
   running: boolean
   selected: { row: number; col: number } | null
 }
-type QueryTab = BaseTab & { kind: 'query'; sql: string }
+type QueryTab = BaseTab & { kind: 'query'; sql: string; schema: string; schemas: string[]; tables: TableInfo[] }
 type TableTab = BaseTab & {
   kind: 'table'
   schema: string
@@ -95,6 +95,7 @@ type State = {
   tableDetailsLoading: Set<string>
   tableDetailsErrors: Record<string, string>
   pinnedDatabases: Set<string>
+  workspaceId: string
 }
 
 type WorkbenchFile = {
@@ -126,7 +127,7 @@ const state: State = {
   splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
-  pinnedDatabases: new Set()
+  pinnedDatabases: new Set(), workspaceId: ''
 }
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
@@ -210,7 +211,7 @@ function workbenchFile(): WorkbenchFile {
       kind: tab.kind,
       title: tab.title,
       connectionId: tab.connectionId,
-      ...(tab.kind === 'query' ? { sql: tab.sql } : { schema: tab.schema, table: tab.table }),
+      ...(tab.kind === 'query' ? { sql: tab.sql, schema: tab.schema } : { schema: tab.schema, table: tab.table }),
       sort: tab.sort,
       filters: tab.filters
     })),
@@ -224,6 +225,14 @@ function persistNow(): void {
 }
 
 // ---------------------------------------------------------------- boot ----------------------------------------------------------------
+
+async function readWorkspaceId(): Promise<string> {
+  try {
+    const context = await orca.host.call('workspace.readContext', undefined)
+    if (context?.workspaceId) return context.workspaceId
+  } catch { /* fall through */ }
+  return ''
+}
 
 async function boot(): Promise<void> {
   renderShell()
@@ -245,7 +254,34 @@ async function boot(): Promise<void> {
     renderSidebar()
   })
 
+  state.workspaceId = await readWorkspaceId()
+  setRequestWorkspaceId(state.workspaceId)
+
   if (IS_NAVIGATOR) {
+    orca.on('workspace.changed', ({ context }) => {
+      const nextId = context?.workspaceId ?? ''
+      if (nextId && nextId !== state.workspaceId) {
+        state.workspaceId = nextId
+        setRequestWorkspaceId(nextId)
+        state.connections = []
+        state.activeId = null
+        state.schemas = []
+        state.activeSchema = ''
+        state.tables = []
+        state.objects = { procedures: [], functions: [], triggers: [], events: [] }
+        state.tableDetails = {}
+        state.tableDetailsLoading = new Set()
+        state.tableDetailsErrors = {}
+        state.pinnedDatabases = new Set()
+        state.selectedTable = null
+        state.history = []
+        void (async () => {
+          await loadPinnedDatabases()
+          await loadConnections()
+          renderAll()
+        })()
+      }
+    })
     await loadPinnedDatabases()
     await loadConnections()
     renderAll()
@@ -254,8 +290,9 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('db.openIntent', (intent) => {
     if (!intent?.id) return
+    if (intent.workspaceId && state.workspaceId && intent.workspaceId !== state.workspaceId) return
     if (!uiReady) { queuedIntents.push(intent); return }
-    applyOpenIntent(intent)
+    void applyOpenIntent(intent)
     void request('db.ackOpenIntent', { id: intent.id })
   })
 
@@ -279,7 +316,12 @@ async function boot(): Promise<void> {
         renderAll()
       })
       applyWorkbenchFile(session.value)
-      for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, tab.offset)
+      for (const tab of state.tabs) {
+        if (tab.kind === 'table') void loadTable(tab, tab.offset)
+        else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
+          void loadQueryTabContext(tab, tab.schema || state.activeSchema)
+        }
+      }
     } catch (error) {
       // HTML panels do not have an editable document; fall back to a normal workbench pane.
       toast(`编辑器文档同步失败：${message(error)}`, 'error')
@@ -289,10 +331,10 @@ async function boot(): Promise<void> {
   uiReady = true
   try {
     const pending = await request('db.takeOpenIntent')
-    if (pending) applyOpenIntent(pending)
+    if (pending) await applyOpenIntent(pending)
   } catch { /* intent is best-effort */ }
   for (const intent of queuedIntents.splice(0)) {
-    applyOpenIntent(intent)
+    await applyOpenIntent(intent)
     void request('db.ackOpenIntent', { id: intent.id })
   }
 
@@ -301,7 +343,7 @@ async function boot(): Promise<void> {
   // Fallback in case a worker post raced with this editor frame: drain queued intents.
   window.setInterval(() => {
     void request('db.takeOpenIntent').then((intent) => {
-      if (intent) applyOpenIntent(intent)
+      if (intent) void applyOpenIntent(intent)
     }).catch(() => {})
   }, 1200)
 }
@@ -314,10 +356,14 @@ function openInWorkbench(intent: WorkbenchIntent): void {
     .catch((error) => toast(message(error), 'error'))
 }
 
-function applyOpenIntent(intent: WorkbenchOpenIntent): void {
+async function applyOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
   if (uiReady && intent.id === lastIntentId) return
   lastIntentId = intent.id
-  void handleOpenIntent(intent).catch((error) => toast(message(error), 'error'))
+  try {
+    await handleOpenIntent(intent)
+  } catch (error) {
+    toast(message(error), 'error')
+  }
 }
 
 async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
@@ -411,7 +457,11 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
       running: false,
       selected: null
     }
-    if (saved.kind === 'query') return { ...base, kind: 'query', sql: saved.sql ?? 'SELECT 1;' }
+    if (saved.kind === 'query') {
+      const schema = saved.schema ?? state.activeSchema ?? ''
+      const tables = schema && schema === state.activeSchema ? [...state.tables] : []
+      return { ...base, kind: 'query', sql: saved.sql ?? 'SELECT 1;', schema, schemas: [...state.schemas], tables }
+    }
     const schema = saved.schema ?? ''
     const table = saved.table ?? ''
     const info = state.tables.find((item) => item.schema === schema && item.name === table)
@@ -492,7 +542,12 @@ async function loadSchema(schema?: string): Promise<void> {
     }
     state.busy = false
     for (const tab of state.tabs) {
-      if (tab.kind === 'table') {
+      if (tab.kind === 'query') {
+        tab.schemas = [...state.schemas]
+        if (!tab.schema) tab.schema = state.activeSchema
+        if (tab.schema === state.activeSchema && !tab.tables?.length) tab.tables = [...state.tables]
+        else if (tab.schema === state.activeSchema) tab.tables = [...state.tables]
+      } else {
         const info = state.tables.find((table) => table.schema === tab.schema && table.name === tab.table)
         if (info) tab.columns = info.columns
         await loadTable(tab, tab.offset)
@@ -561,6 +616,39 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
   renderStatus()
 }
 
+function tablesToNamespace(tables: TableInfo[]): Record<string, string[]> {
+  const namespace: Record<string, string[]> = {}
+  const add = (key: string, table: TableInfo) => {
+    if (key && !(key in namespace)) namespace[key] = table.columns.map((column) => column.name)
+  }
+  for (const table of tables) {
+    add(table.name, table)
+    add(`${table.schema}.${table.name}`, table)
+  }
+  return namespace
+}
+
+async function loadQueryTabContext(tab: QueryTab, schema?: string): Promise<void> {
+  try {
+    const answer = await request('db.schema', schema === undefined
+      ? { connectionId: tab.connectionId }
+      : { connectionId: tab.connectionId, schema })
+    if (!answer.ok) { toast(answer.error, 'error'); return }
+    tab.schemas = answer.schemas.length ? answer.schemas : tab.schemas
+    if (schema === undefined) tab.schema = answer.activeSchema || tab.schema || ''
+    else tab.schema = schema
+    tab.tables = answer.tables
+    persistNow()
+    const engine = connectionFor(tab)?.engine ?? 'sqlite'
+    const handle = editors.get(tab.id)
+    if (handle) handle.setContext(engine, tablesToNamespace(tab.tables))
+    renderPane()
+    renderTabs()
+  } catch (error) {
+    toast(message(error), 'error')
+  }
+}
+
 async function runQuery(tab: QueryTab): Promise<void> {
   if (!tab.connectionId) { toast('请先选择或新建连接', 'error'); return }
   const handle = editors.get(tab.id)
@@ -574,8 +662,9 @@ async function runQuery(tab: QueryTab): Promise<void> {
   tab.error = null
   renderPane()
   try {
+    const querySchema = tab.schema || state.activeSchema
     const answer = await request('db.query', {
-      connectionId: tab.connectionId, sql, limit: state.rowLimit
+      connectionId: tab.connectionId, sql, ...(querySchema ? { schema: querySchema } : {}), limit: state.rowLimit
     })
     if (answer.ok) {
       tab.result = answer.result
@@ -596,9 +685,12 @@ async function runQuery(tab: QueryTab): Promise<void> {
 // ---------------------------------------------------------------- tabs ----------------------------------------------------------------
 
 function newQuery(sql = 'SELECT 1;'): QueryTab {
+  const connection = activeConnection()
+  const schema = (state.activeSchema || connection?.database || '')
   const tab: QueryTab = {
     id: uid('q'), kind: 'query', title: '查询', connectionId: state.activeId,
-    sql, result: null, error: null, sort: [], filters: {}, running: false, selected: null
+    sql, schema, schemas: [...state.schemas], tables: schema === state.activeSchema ? [...state.tables] : [],
+    result: null, error: null, sort: [], filters: {}, running: false, selected: null
   }
   state.tabs.push(tab)
   state.activeTabId = tab.id
@@ -1271,6 +1363,8 @@ function renderPane(): void {
 
   if (tab.kind === 'query') {
     const connection = connectionFor(tab)
+    const querySchemas = tab.schemas?.length ? tab.schemas : state.schemas
+    const selectedSchema = tab.schema || state.activeSchema
     pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
@@ -1278,7 +1372,13 @@ function renderPane(): void {
             <button class="primary-btn" data-act="execute" ${tab.running ? 'disabled' : ''}>▶ 执行</button>
             <span class="pane-hint">选中部分执行 · Ctrl/Cmd+Enter</span>
             <span class="pane-spacer"></span>
-            <span class="pane-target">${connection ? esc(connection.name) : '未连接'}</span>
+            <select class="mini-select query-conn-select" data-act="set-query-connection" title="查询连接">
+              ${state.connections.map((item) => `<option value="${attr(item.id)}" ${item.id === tab.connectionId ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}
+              ${!connection ? '<option value="" selected>未连接</option>' : ''}
+            </select>
+            <select class="mini-select query-schema-select" data-act="set-query-schema" title="查询数据库 / Schema">
+              ${querySchemas.map((name) => `<option value="${attr(name)}" ${name === selectedSchema ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+            </select>
             <select class="mini-select" data-act="set-row-limit" title="行上限">
               ${[50, 200, 500, 1000].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? 'selected' : ''}>${limit} 行</option>`).join('')}
             </select>
@@ -1342,21 +1442,24 @@ function renderPane(): void {
 
 function mountEditor(tab: QueryTab): void {
   const host = q('cm-host')
+  const engine = connectionFor(tab)?.engine ?? 'sqlite'
+  const tables = tab.tables?.length ? tab.tables : (tab.schema === state.activeSchema ? state.tables : [])
+  const namespace = tablesToNamespace(tables)
   let handle = editors.get(tab.id)
   if (!handle) {
-    handle = createEditor(host, tab.sql, connectionFor(tab)?.engine ?? 'sqlite',
+    handle = createEditor(host, tab.sql, engine,
       (sql) => {
         tab.sql = sql
         persistNow()
       },
-      () => void runQuery(tab))
+      () => void runQuery(tab),
+      namespace)
     editors.set(tab.id, handle)
   } else {
     host.appendChild(handle.view.dom)
   }
-  const engine = connectionFor(tab)?.engine ?? 'sqlite'
   if (handle.getSql() !== tab.sql) handle.setSql(tab.sql)
-  void engine
+  handle.setContext(engine, namespace)
 }
 
 function gridHtml(tab: Tab, canEdit: boolean): string {
@@ -1984,6 +2087,22 @@ function onChange(event: Event): void {
   const act = element.dataset.act
   if (act === 'set-connection') {
     setConnection(element.value)
+    return
+  }
+  if (act === 'set-query-connection') {
+    const query = activeTab()
+    if (query?.kind === 'query') {
+      query.connectionId = element.value
+      persistNow()
+      void loadQueryTabContext(query)
+    }
+    return
+  }
+  if (act === 'set-query-schema') {
+    const query = activeTab()
+    if (query?.kind === 'query') {
+      void loadQueryTabContext(query, element.value)
+    }
     return
   }
   if (act === 'set-page-size') {

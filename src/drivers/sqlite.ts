@@ -40,6 +40,10 @@ export class SqliteDriver implements DatabaseDriver {
     this.ping()
   }
 
+  async useSchema(_schema: string): Promise<void> {
+    // SQLite queries are qualified with their attached schema already.
+  }
+
   async ping(): Promise<void> {
     this.requireDb().prepare('SELECT 1 AS ok').iterate().next()
   }

@@ -33,10 +33,26 @@ export function uid(prefix = 'id'): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}-${Date.now().toString(36)}`
 }
 
+let requestWorkspaceId: string | null = null
+
+/** Scopes every worker request made by this frame to its Orca workspace. */
+export function setRequestWorkspaceId(id: string | null): void {
+  requestWorkspaceId = id || null
+}
+
 export function request<K extends keyof import('orca').PluginRequests>(
   name: K,
   ...args: import('orca').PluginRequestArgs<K>
 ): Promise<import('orca').PluginRequestOutput<K>> {
+  if (requestWorkspaceId) {
+    const first = args[0]
+    if (args.length === 0) {
+      return orca.plugin.request(name, { workspaceId: requestWorkspaceId } as never) as Promise<import('orca').PluginRequestOutput<K>>
+    }
+    if (first && typeof first === 'object' && !Array.isArray(first)) {
+      return orca.plugin.request(name, { ...(first as object), workspaceId: requestWorkspaceId } as never) as Promise<import('orca').PluginRequestOutput<K>>
+    }
+  }
   return orca.plugin.request(name, ...args)
 }
 

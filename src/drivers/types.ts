@@ -18,6 +18,8 @@ export interface DatabaseDriver {
   connect(config: DriverConfig): Promise<void>
   listSchemas(): Promise<string[]>
   listTables(schema: string): Promise<TableInfo[]>
+  /** Switches the session's default schema/database for unqualified queries. */
+  useSchema(schema: string): Promise<void>
   /** Runs one SQL statement; `rowLimit` caps rows fetched (set truncated when more exist). */
   query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult>
   /** Lightweight query used by "Test connection". */

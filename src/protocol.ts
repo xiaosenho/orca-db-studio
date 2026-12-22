@@ -167,7 +167,7 @@ export type WorkbenchIntent =
   | { kind: 'table'; connectionId?: string | null; schema: string; table: string }
   | { kind: 'ddl'; connectionId?: string | null; schema: string; table: string }
 
-export type WorkbenchOpenIntent = WorkbenchIntent & { id: string }
+export type WorkbenchOpenIntent = WorkbenchIntent & { id: string; workspaceId?: string }
 
 export type OpenWorkbenchResponse =
   | { ok: true; path: string; workspaceId: string }
@@ -203,7 +203,7 @@ declare module 'orca' {
       output: SchemaResponse | { ok: false; error: string }
     }
     'db.query': {
-      input: { connectionId?: string | null; sql: string; limit?: number }
+      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number; workspaceId?: string }
       output: QueryResponse
     }
     'db.table': {
@@ -227,14 +227,15 @@ declare module 'orca' {
       output: TableDetailsResponse
     }
     'db.openWorkbench': {
-      input: { intent?: WorkbenchIntent }
+      input: { intent?: WorkbenchIntent; workspaceId?: string }
       output: OpenWorkbenchResponse
     }
     'db.takeOpenIntent': {
+      input?: { workspaceId?: string }
       output: WorkbenchOpenIntent | null
     }
     'db.ackOpenIntent': {
-      input: { id: string }
+      input: { id: string; workspaceId?: string }
       output: { ok: true }
     }
     'db.edits': {

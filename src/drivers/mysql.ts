@@ -29,6 +29,7 @@ export class MysqlDriver implements DatabaseDriver {
   readonly engine = 'mysql' as const
   private connection: Connection | null = null
   private readOnly = false
+  private currentSchema = ''
 
   async connect(config: DriverConfig): Promise<void> {
     this.readOnly = Boolean(config.readOnly)
@@ -44,10 +45,17 @@ export class MysqlDriver implements DatabaseDriver {
       dateStrings: true
     })
     this.connection = connection
+    this.currentSchema = config.database ?? ''
     if (this.readOnly) {
       await connection.query('SET SESSION TRANSACTION READ ONLY')
       await connection.query('START TRANSACTION')
     }
+  }
+
+  async useSchema(schema: string): Promise<void> {
+    if (!schema || schema === this.currentSchema) return
+    await this.requireConnection().query(`USE ${quoteIdent(schema, 'mysql')}`)
+    this.currentSchema = schema
   }
 
   async ping(): Promise<void> {

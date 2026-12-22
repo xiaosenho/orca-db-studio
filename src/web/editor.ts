@@ -1,5 +1,5 @@
 // CodeMirror 6 SQL editor, bundled locally into dist/web/app.js (no CDN).
-import { EditorState, Prec } from '@codemirror/state'
+import { Compartment, EditorState, Prec } from '@codemirror/state'
 import {
   EditorView,
   keymap,
@@ -74,6 +74,7 @@ export type EditorHandle = {
   getSql(): string
   setSql(value: string): void
   getSelection(): { from: number; to: number }
+  setContext(engine: Engine, schema: Record<string, string[]>): void
   focus(): void
   destroy(): void
 }
@@ -84,8 +85,10 @@ export function createEditor(
   initialSql: string,
   engine: Engine,
   onChange: (sql: string) => void,
-  onRun: () => void
+  onRun: () => void,
+  initialSchema: Record<string, string[]> = {}
 ): EditorHandle {
+  const language = new Compartment()
   const view = new EditorView({
     parent,
     state: EditorState.create({
@@ -102,7 +105,7 @@ export function createEditor(
         indentOnInput(),
         autocompletion(),
         syntaxHighlighting(highlight),
-        sql({ dialect: dialect(engine), upperCaseKeywords: true }),
+        language.of(sql({ dialect: dialect(engine), upperCaseKeywords: true, schema: initialSchema })),
         EditorView.lineWrapping,
         theme,
         Prec.highest(keymap.of([
@@ -126,6 +129,11 @@ export function createEditor(
       from: view.state.selection.main.from,
       to: view.state.selection.main.to
     }),
+    setContext: (nextEngine: Engine, schema: Record<string, string[]>) => {
+      view.dispatch({
+        effects: language.reconfigure(sql({ dialect: dialect(nextEngine), upperCaseKeywords: true, schema }))
+      })
+    },
     focus: () => view.focus(),
     destroy: () => view.destroy()
   }

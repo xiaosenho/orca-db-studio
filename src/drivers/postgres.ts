@@ -20,6 +20,7 @@ export class PostgresDriver implements DatabaseDriver {
   readonly engine = 'postgres' as const
   private client: Client | null = null
   private readOnly = false
+  private currentSchema = 'public'
 
   async connect(config: DriverConfig): Promise<void> {
     this.readOnly = Boolean(config.readOnly)
@@ -35,6 +36,12 @@ export class PostgresDriver implements DatabaseDriver {
     await client.connect()
     this.client = client
     if (this.readOnly) await client.query('BEGIN TRANSACTION READ ONLY')
+  }
+
+  async useSchema(schema: string): Promise<void> {
+    if (!schema || schema === this.currentSchema) return
+    await this.requireClient().query(`SET search_path TO ${quoteIdent(schema, 'postgres')}`)
+    this.currentSchema = schema
   }
 
   async ping(): Promise<void> {

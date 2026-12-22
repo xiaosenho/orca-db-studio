@@ -25,13 +25,96 @@ import { buildEditStatement, type SqlStatement } from './sqlgen'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 const pool = new DriverPool()
-let pendingIntent: WorkbenchOpenIntent | null = null
+const pendingIntents = new Map<string, WorkbenchOpenIntent>()
 
-async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId: string; path: string; relativePath: string }> {
-  const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
+type ScopedStorage = {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+  delete(key: string): Promise<void>
+}
+
+function scopedStorage(base: OrcaWorkerApi['storage'], workspaceId: string): ScopedStorage {
+  const mapKey = (key: string) => `${key}.byWorkspace`
+  const readMap = async (key: string): Promise<Record<string, unknown>> => {
+    const value = await base.get(mapKey(key))
+    return value && typeof value === 'object' && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : {}
+  }
+  return {
+    async get(key) {
+      const map = await readMap(key)
+      return map[workspaceId]
+    },
+    async set(key, value) {
+      const map = await readMap(key)
+      map[workspaceId] = value
+      await base.set(mapKey(key), map as never)
+    },
+    async delete(key) {
+      const map = await readMap(key)
+      delete map[workspaceId]
+      await base.set(mapKey(key), map as never)
+    }
+  }
+}
+
+function workspaceIdFromInput(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const value = (raw as { workspaceId?: unknown }).workspaceId
+  return typeof value === 'string' && value ? value : undefined
+}
+
+async function resolveWorkspaceId(orca: OrcaWorkerApi, raw?: unknown): Promise<string> {
+  const provided = workspaceIdFromInput(raw)
+  if (provided) return provided
+  try {
+    const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
+    if (context?.workspaceId) return context.workspaceId
+  } catch { /* fall through */ }
+  try {
+    const listing = await orca.host.call('workspace.list', undefined)
+    const local = listing.workspaces.find((item) => item.hostId === null || item.hostId === 'local')
+    if (local) return local.id
+  } catch { /* fall through */ }
+  return 'default'
+}
+
+/** One-time migration of pre-workspace-scoped storage into the first workspace that reads it. */
+async function migrateLegacyStorage(orca: OrcaWorkerApi, storage: ScopedStorage): Promise<void> {
+  try {
+    if (await orca.storage.get('db-studio.legacyScoped')) return
+    const connections = await orca.storage.get('db-studio.connections')
+    if (Array.isArray(connections) && connections.length > 0) {
+      await storage.set('db-studio.connections', connections)
+      const active = await orca.storage.get('db-studio.active')
+      if (typeof active === 'string') await storage.set('db-studio.active', active)
+      const history = await orca.storage.get('db-studio.history')
+      if (Array.isArray(history)) await storage.set('db-studio.history', history)
+      const schemas = await orca.storage.get('db-studio.activeSchemas')
+      if (schemas && typeof schemas === 'object' && !Array.isArray(schemas)) await storage.set('db-studio.activeSchemas', schemas)
+    }
+    await orca.storage.set('db-studio.legacyScoped', true)
+  } catch { /* migration is best-effort */ }
+}
+
+async function scopeFor(orca: OrcaWorkerApi, raw?: unknown) {
+  const workspaceId = await resolveWorkspaceId(orca, raw)
+  const storage = scopedStorage(orca.storage, workspaceId)
+  await migrateLegacyStorage(orca, storage)
+  const store = new ConnectionStore({ storage, secrets: orca.secrets })
+  return { workspaceId, storage, store }
+}
+
+async function resolveWorkbenchFile(orca: OrcaWorkerApi, preferredWorkspaceId?: string): Promise<{ workspaceId: string; path: string; relativePath: string }> {
   const listing = await orca.host.call('workspace.list', undefined)
   const local = listing.workspaces.filter((item) => item.hostId === null || item.hostId === 'local')
-  const workspace = (context?.workspaceId ? local.find((item) => item.id === context.workspaceId) : undefined) ?? local[0]
+  let contextId = preferredWorkspaceId
+  if (!contextId) {
+    try {
+      const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
+      contextId = context?.workspaceId
+    } catch { /* best-effort */ }
+  }
+  const workspace = (contextId ? local.find((item) => item.id === contextId) : undefined) ?? local[0]
   if (!workspace) {
     throw new QueryError('没有可用的本地工作区。请先在 Orca 打开一个项目或文件夹，再打开查询工作台。')
   }
@@ -159,13 +242,15 @@ async function resolveConfig(
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const store = new ConnectionStore({ storage: orca.storage, secrets: orca.secrets })
 
-  orca.panels.handle('db.connections.list', async () => ({
-    connections: await store.list(),
-    activeId: await store.activeId(),
-    rowLimit: await store.rowLimit()
-  }))
+  orca.panels.handle('db.connections.list', async (rawInput) => {
+    const { store } = await scopeFor(orca, rawInput)
+    return {
+      connections: await store.list(),
+      activeId: await store.activeId(),
+      rowLimit: await store.rowLimit()
+    }
+  })
 
   orca.panels.handle('db.connections.test', async ({ connection, password }) => {
     const started = Date.now()
@@ -181,9 +266,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.connections.save', async ({ connection, id, password, clearPassword }): Promise<
+  orca.panels.handle('db.connections.save', async (rawInput): Promise<
     { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
   > => {
+    const { connection, id, password, clearPassword } = rawInput
+    const { store } = await scopeFor(orca, rawInput)
     try {
       // Test before saving so saved connections are known to be reachable.
       const validated = validateConnectionInput(connection)
@@ -204,7 +291,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.connections.delete', async ({ id }) => {
+  orca.panels.handle('db.connections.delete', async (rawInput) => {
+    const { id } = rawInput
+    const { store } = await scopeFor(orca, rawInput)
     await pool.evict(id)
     dropTableCache(id)
     const result = await store.delete(id)
@@ -212,22 +301,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     return result
   })
 
-  orca.panels.handle('db.connections.active', async ({ id }) => {
+  orca.panels.handle('db.connections.active', async (rawInput) => {
+    const { id } = rawInput
+    const { store } = await scopeFor(orca, rawInput)
     const activeId = await store.setActive(id)
     changed(orca, await store.list(), activeId)
     return { activeId }
   })
 
-  orca.panels.handle('db.limit.set', async ({ limit }) => ({ rowLimit: await store.setRowLimit(limit) }))
+  orca.panels.handle('db.limit.set', async (rawInput) => {
+    const { store } = await scopeFor(orca, rawInput)
+    return { rowLimit: await store.setRowLimit(rawInput.limit) }
+  })
 
   orca.panels.handle('db.schema', async (rawInput): Promise<SchemaResponse | { ok: false; error: string }> => {
     const { connectionId, schema } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string }
+    const { store, storage } = await scopeFor(orca, rawInput)
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
       const requestedSchema = typeof schema === 'string' && schema ? schema : undefined
       let savedSchema: string | undefined
       try {
-        const raw = await orca.storage.get(ACTIVE_SCHEMAS_KEY)
+        const raw = await storage.get(ACTIVE_SCHEMAS_KEY)
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
           const candidate = (raw as Record<string, unknown>)[meta.id]
           if (typeof candidate === 'string') savedSchema = candidate
@@ -235,7 +330,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch { /* best-effort */ }
       if (requestedSchema) {
         try {
-          const raw = await orca.storage.get(ACTIVE_SCHEMAS_KEY)
+          const raw = await storage.get(ACTIVE_SCHEMAS_KEY)
           const map: Record<string, string> = {}
           if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
             for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -243,14 +338,14 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           }
           map[meta.id] = requestedSchema
-          await orca.storage.set(ACTIVE_SCHEMAS_KEY, map)
+          await storage.set(ACTIVE_SCHEMAS_KEY, map)
         } catch { /* best-effort */ }
       }
       return await pool.run(config, async (driver) => {
         // A MySQL connection is bound to one database: show only the chosen database.
         if (meta.engine === 'mysql' && meta.database) {
           const activeSchema = meta.database
-          const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
+          const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
           const objects = await objectsFor(meta, driver, activeSchema, true)
           return { ok: true, schemas: [activeSchema], activeSchema, tables, objects }
         }
@@ -262,7 +357,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
-        const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
+        const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
         const objects = await objectsFor(meta, driver, activeSchema, true)
         return { ok: true, schemas: ordered, activeSchema, tables, objects }
       })
@@ -271,9 +366,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.query', async ({ connectionId, sql, limit }): Promise<QueryResponse> => {
+  orca.panels.handle('db.query', async (rawInput): Promise<QueryResponse> => {
+    const { connectionId, sql, schema, limit } = rawInput
     const started = Date.now()
     let meta: ConnectionMeta | null = null
+    const { store } = await scopeFor(orca, rawInput)
     try {
       const resolved = await resolveConfig(orca, store, connectionId)
       meta = resolved.meta
@@ -281,9 +378,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (hasMultipleStatements(sql)) throw new QueryError('Run one SQL statement at a time.')
       assertReadOnlyStatement(sql, Boolean(meta.readOnly))
       const rowLimit = limit === undefined ? await store.rowLimit() : Math.max(1, Math.min(1000, Math.floor(limit)))
-      const result = await pool.run(resolved.config, (driver) =>
-        driver.query(sql, { rowLimit })
-      )
+      const result = await pool.run(resolved.config, async (driver) => {
+        if (typeof schema === 'string' && schema) await driver.useSchema(schema)
+        return driver.query(sql, { rowLimit })
+      })
       const normalized = normalizeResult(result, Date.now() - started, { limit: rowLimit })
       await recordHistory(store, meta, sql, { ok: true, durationMs: normalized.durationMs })
       return { ok: true, result: normalized }
@@ -294,8 +392,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.table', async ({ connectionId, schema, table, limit, offset, sort, filters }): Promise<QueryResponse> => {
+  orca.panels.handle('db.table', async (rawInput): Promise<QueryResponse> => {
+    const { connectionId, schema, table, limit, offset, sort, filters } = rawInput
     const started = Date.now()
+    const { store } = await scopeFor(orca, rawInput)
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
       const rowLimit = Math.max(1, Math.min(1000, Math.floor(limit ?? 50)))
@@ -327,7 +427,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.ddl', async ({ connectionId, schema, table }): Promise<DdlResponse> => {
+  orca.panels.handle('db.ddl', async (rawInput): Promise<DdlResponse> => {
+    const { connectionId, schema, table } = rawInput
+    const { store } = await scopeFor(orca, rawInput)
     try {
       const { config } = await resolveConfig(orca, store, connectionId)
       return await pool.run(config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
@@ -336,7 +438,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.tableMeta', async ({ connectionId, schema, table }): Promise<TableDetailsResponse> => {
+  orca.panels.handle('db.tableMeta', async (rawInput): Promise<TableDetailsResponse> => {
+    const { connectionId, schema, table } = rawInput
+    const { store } = await scopeFor(orca, rawInput)
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
       return await pool.run(config, async (driver) => ({
@@ -350,11 +454,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('db.openWorkbench', async (input) => {
     try {
-      const file = await resolveWorkbenchFile(orca)
+      const file = await resolveWorkbenchFile(orca, input?.workspaceId)
       const intent = input?.intent as WorkbenchIntent | undefined
       if (intent) {
-        const withId = { ...intent, id: randomUUID() } as WorkbenchOpenIntent
-        pendingIntent = withId
+        const withId = { ...intent, id: randomUUID(), workspaceId: file.workspaceId } as WorkbenchOpenIntent
+        pendingIntents.set(file.workspaceId, withId)
         await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.relativePath })
         orca.panels.post('db.openIntent', withId)
       } else {
@@ -366,20 +470,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.takeOpenIntent', async () => {
-    const intent = pendingIntent
-    pendingIntent = null
+  orca.panels.handle('db.takeOpenIntent', async (rawInput) => {
+    const workspaceId = await resolveWorkspaceId(orca, rawInput)
+    const intent = pendingIntents.get(workspaceId) ?? null
+    pendingIntents.delete(workspaceId)
     return intent
   })
 
-  orca.panels.handle('db.ackOpenIntent', async ({ id }) => {
-    if (pendingIntent?.id === id) pendingIntent = null
+  orca.panels.handle('db.ackOpenIntent', async (rawInput) => {
+    const workspaceId = await resolveWorkspaceId(orca, rawInput)
+    if (pendingIntents.get(workspaceId)?.id === rawInput.id) pendingIntents.delete(workspaceId)
     return { ok: true as const }
   })
 
   orca.panels.handle('db.edits', async (input): Promise<EditResponse> => {
     const started = Date.now()
     let statements: SqlStatement[] = []
+    const { store } = await scopeFor(orca, input)
     try {
       const { config, meta } = await resolveConfig(orca, store, input.connectionId)
       if (meta.readOnly) throw new QueryError('This connection is read-only; edits are disabled.')
@@ -424,21 +531,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('db.history', async () => ({ entries: await store.history() }))
+  orca.panels.handle('db.history', async (rawInput) => {
+    const { store } = await scopeFor(orca, rawInput)
+    return { entries: await store.history() }
+  })
 
-  orca.panels.handle('db.pinnedDatabases.list', async () => {
-    const value = await orca.storage.get(PINNED_DATABASES_KEY)
+  orca.panels.handle('db.pinnedDatabases.list', async (rawInput) => {
+    const { storage } = await scopeFor(orca, rawInput)
+    const value = await storage.get(PINNED_DATABASES_KEY)
     return { keys: Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [] }
   })
 
-  orca.panels.handle('db.pinnedDatabases.toggle', async ({ key }) => {
-    const value = await orca.storage.get(PINNED_DATABASES_KEY)
+  orca.panels.handle('db.pinnedDatabases.toggle', async (rawInput) => {
+    const { storage } = await scopeFor(orca, rawInput)
+    const { key } = rawInput
+    const value = await storage.get(PINNED_DATABASES_KEY)
     const keys = new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
     const pinned = !keys.has(key)
     if (pinned) keys.add(key)
     else keys.delete(key)
     const next = [...keys]
-    await orca.storage.set(PINNED_DATABASES_KEY, next)
+    await storage.set(PINNED_DATABASES_KEY, next)
     orca.panels.post('db.pinnedDatabases', { keys: next })
     return { keys: next, pinned }
   })

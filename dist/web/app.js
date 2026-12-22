@@ -22475,7 +22475,8 @@ function dialect2(engine) {
   if (engine === "postgres") return PostgreSQL;
   return SQLite;
 }
-function createEditor(parent, initialSql, engine, onChange2, onRun) {
+function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchema = {}) {
+  const language2 = new Compartment();
   const view = new EditorView({
     parent,
     state: EditorState.create({
@@ -22492,7 +22493,7 @@ function createEditor(parent, initialSql, engine, onChange2, onRun) {
         indentOnInput(),
         autocompletion(),
         syntaxHighlighting(highlight),
-        sql({ dialect: dialect2(engine), upperCaseKeywords: true }),
+        language2.of(sql({ dialect: dialect2(engine), upperCaseKeywords: true, schema: initialSchema })),
         EditorView.lineWrapping,
         theme2,
         Prec.highest(keymap.of([
@@ -22519,6 +22520,11 @@ function createEditor(parent, initialSql, engine, onChange2, onRun) {
       from: view.state.selection.main.from,
       to: view.state.selection.main.to
     }),
+    setContext: (nextEngine, schema) => {
+      view.dispatch({
+        effects: language2.reconfigure(sql({ dialect: dialect2(nextEngine), upperCaseKeywords: true, schema }))
+      });
+    },
     focus: () => view.focus(),
     destroy: () => view.destroy()
   };
@@ -22552,7 +22558,20 @@ function attr(value) {
 function uid(prefix = "id") {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}-${Date.now().toString(36)}`;
 }
+var requestWorkspaceId = null;
+function setRequestWorkspaceId(id) {
+  requestWorkspaceId = id || null;
+}
 function request(name2, ...args) {
+  if (requestWorkspaceId) {
+    const first = args[0];
+    if (args.length === 0) {
+      return orca.plugin.request(name2, { workspaceId: requestWorkspaceId });
+    }
+    if (first && typeof first === "object" && !Array.isArray(first)) {
+      return orca.plugin.request(name2, { ...first, workspaceId: requestWorkspaceId });
+    }
+  }
   return orca.plugin.request(name2, ...args);
 }
 function toast(message2, tone = "info") {
@@ -22771,7 +22790,8 @@ var state = {
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
-  pinnedDatabases: /* @__PURE__ */ new Set()
+  pinnedDatabases: /* @__PURE__ */ new Set(),
+  workspaceId: ""
 };
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
@@ -22842,7 +22862,7 @@ function workbenchFile() {
       kind: tab.kind,
       title: tab.title,
       connectionId: tab.connectionId,
-      ...tab.kind === "query" ? { sql: tab.sql } : { schema: tab.schema, table: tab.table },
+      ...tab.kind === "query" ? { sql: tab.sql, schema: tab.schema } : { schema: tab.schema, table: tab.table },
       sort: tab.sort,
       filters: tab.filters
     })),
@@ -22852,6 +22872,14 @@ function workbenchFile() {
 }
 function persistNow() {
   if (persist) persist(workbenchFile());
+}
+async function readWorkspaceId() {
+  try {
+    const context = await orca.host.call("workspace.readContext", void 0);
+    if (context?.workspaceId) return context.workspaceId;
+  } catch {
+  }
+  return "";
 }
 async function boot() {
   renderShell();
@@ -22872,7 +22900,33 @@ async function boot() {
     state.pinnedDatabases = new Set(keys);
     renderSidebar();
   });
+  state.workspaceId = await readWorkspaceId();
+  setRequestWorkspaceId(state.workspaceId);
   if (IS_NAVIGATOR) {
+    orca.on("workspace.changed", ({ context }) => {
+      const nextId = context?.workspaceId ?? "";
+      if (nextId && nextId !== state.workspaceId) {
+        state.workspaceId = nextId;
+        setRequestWorkspaceId(nextId);
+        state.connections = [];
+        state.activeId = null;
+        state.schemas = [];
+        state.activeSchema = "";
+        state.tables = [];
+        state.objects = { procedures: [], functions: [], triggers: [], events: [] };
+        state.tableDetails = {};
+        state.tableDetailsLoading = /* @__PURE__ */ new Set();
+        state.tableDetailsErrors = {};
+        state.pinnedDatabases = /* @__PURE__ */ new Set();
+        state.selectedTable = null;
+        state.history = [];
+        void (async () => {
+          await loadPinnedDatabases();
+          await loadConnections();
+          renderAll();
+        })();
+      }
+    });
     await loadPinnedDatabases();
     await loadConnections();
     renderAll();
@@ -22880,11 +22934,12 @@ async function boot() {
   }
   orca.plugin.on("db.openIntent", (intent) => {
     if (!intent?.id) return;
+    if (intent.workspaceId && state.workspaceId && intent.workspaceId !== state.workspaceId) return;
     if (!uiReady) {
       queuedIntents.push(intent);
       return;
     }
-    applyOpenIntent(intent);
+    void applyOpenIntent(intent);
     void request("db.ackOpenIntent", { id: intent.id });
   });
   await loadPinnedDatabases();
@@ -22906,7 +22961,12 @@ async function boot() {
         renderAll();
       });
       applyWorkbenchFile(session.value);
-      for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, tab.offset);
+      for (const tab of state.tabs) {
+        if (tab.kind === "table") void loadTable(tab, tab.offset);
+        else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
+          void loadQueryTabContext(tab, tab.schema || state.activeSchema);
+        }
+      }
     } catch (error) {
       toast(`\u7F16\u8F91\u5668\u6587\u6863\u540C\u6B65\u5931\u8D25\uFF1A${message(error)}`, "error");
     }
@@ -22914,18 +22974,18 @@ async function boot() {
   uiReady = true;
   try {
     const pending = await request("db.takeOpenIntent");
-    if (pending) applyOpenIntent(pending);
+    if (pending) await applyOpenIntent(pending);
   } catch {
   }
   for (const intent of queuedIntents.splice(0)) {
-    applyOpenIntent(intent);
+    await applyOpenIntent(intent);
     void request("db.ackOpenIntent", { id: intent.id });
   }
   if (state.tabs.length === 0) newQuery();
   renderAll();
   window.setInterval(() => {
     void request("db.takeOpenIntent").then((intent) => {
-      if (intent) applyOpenIntent(intent);
+      if (intent) void applyOpenIntent(intent);
     }).catch(() => {
     });
   }, 1200);
@@ -22935,10 +22995,14 @@ function openInWorkbench(intent) {
     if (!answer.ok) toast(answer.error, "error");
   }).catch((error) => toast(message(error), "error"));
 }
-function applyOpenIntent(intent) {
+async function applyOpenIntent(intent) {
   if (uiReady && intent.id === lastIntentId) return;
   lastIntentId = intent.id;
-  void handleOpenIntent(intent).catch((error) => toast(message(error), "error"));
+  try {
+    await handleOpenIntent(intent);
+  } catch (error) {
+    toast(message(error), "error");
+  }
 }
 async function handleOpenIntent(intent) {
   const targetConnection = intent.connectionId ?? state.activeId;
@@ -23027,7 +23091,11 @@ function applyWorkbenchFile(file) {
       running: false,
       selected: null
     };
-    if (saved.kind === "query") return { ...base2, kind: "query", sql: saved.sql ?? "SELECT 1;" };
+    if (saved.kind === "query") {
+      const schema2 = saved.schema ?? state.activeSchema ?? "";
+      const tables = schema2 && schema2 === state.activeSchema ? [...state.tables] : [];
+      return { ...base2, kind: "query", sql: saved.sql ?? "SELECT 1;", schema: schema2, schemas: [...state.schemas], tables };
+    }
     const schema = saved.schema ?? "";
     const table = saved.table ?? "";
     const info = state.tables.find((item) => item.schema === schema && item.name === table);
@@ -23105,7 +23173,12 @@ async function loadSchema(schema) {
     }
     state.busy = false;
     for (const tab of state.tabs) {
-      if (tab.kind === "table") {
+      if (tab.kind === "query") {
+        tab.schemas = [...state.schemas];
+        if (!tab.schema) tab.schema = state.activeSchema;
+        if (tab.schema === state.activeSchema && !tab.tables?.length) tab.tables = [...state.tables];
+        else if (tab.schema === state.activeSchema) tab.tables = [...state.tables];
+      } else {
         const info = state.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
         if (info) tab.columns = info.columns;
         await loadTable(tab, tab.offset);
@@ -23169,6 +23242,38 @@ async function loadTable(tab, offset = tab.offset) {
   renderPane();
   renderStatus();
 }
+function tablesToNamespace(tables) {
+  const namespace = {};
+  const add = (key, table) => {
+    if (key && !(key in namespace)) namespace[key] = table.columns.map((column) => column.name);
+  };
+  for (const table of tables) {
+    add(table.name, table);
+    add(`${table.schema}.${table.name}`, table);
+  }
+  return namespace;
+}
+async function loadQueryTabContext(tab, schema) {
+  try {
+    const answer = await request("db.schema", schema === void 0 ? { connectionId: tab.connectionId } : { connectionId: tab.connectionId, schema });
+    if (!answer.ok) {
+      toast(answer.error, "error");
+      return;
+    }
+    tab.schemas = answer.schemas.length ? answer.schemas : tab.schemas;
+    if (schema === void 0) tab.schema = answer.activeSchema || tab.schema || "";
+    else tab.schema = schema;
+    tab.tables = answer.tables;
+    persistNow();
+    const engine = connectionFor(tab)?.engine ?? "sqlite";
+    const handle = editors.get(tab.id);
+    if (handle) handle.setContext(engine, tablesToNamespace(tab.tables));
+    renderPane();
+    renderTabs();
+  } catch (error) {
+    toast(message(error), "error");
+  }
+}
 async function runQuery(tab) {
   if (!tab.connectionId) {
     toast("\u8BF7\u5148\u9009\u62E9\u6216\u65B0\u5EFA\u8FDE\u63A5", "error");
@@ -23188,9 +23293,11 @@ async function runQuery(tab) {
   tab.error = null;
   renderPane();
   try {
+    const querySchema = tab.schema || state.activeSchema;
     const answer = await request("db.query", {
       connectionId: tab.connectionId,
       sql: sql2,
+      ...querySchema ? { schema: querySchema } : {},
       limit: state.rowLimit
     });
     if (answer.ok) {
@@ -23209,12 +23316,17 @@ async function runQuery(tab) {
   renderStatus();
 }
 function newQuery(sql2 = "SELECT 1;") {
+  const connection = activeConnection();
+  const schema = state.activeSchema || connection?.database || "";
   const tab = {
     id: uid("q"),
     kind: "query",
     title: "\u67E5\u8BE2",
     connectionId: state.activeId,
     sql: sql2,
+    schema,
+    schemas: [...state.schemas],
+    tables: schema === state.activeSchema ? [...state.tables] : [],
     result: null,
     error: null,
     sort: [],
@@ -23866,6 +23978,8 @@ function renderPane() {
   }
   if (tab.kind === "query") {
     const connection2 = connectionFor(tab);
+    const querySchemas = tab.schemas?.length ? tab.schemas : state.schemas;
+    const selectedSchema = tab.schema || state.activeSchema;
     pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
@@ -23873,7 +23987,13 @@ function renderPane() {
             <button class="primary-btn" data-act="execute" ${tab.running ? "disabled" : ""}>\u25B6 \u6267\u884C</button>
             <span class="pane-hint">\u9009\u4E2D\u90E8\u5206\u6267\u884C \xB7 Ctrl/Cmd+Enter</span>
             <span class="pane-spacer"></span>
-            <span class="pane-target">${connection2 ? esc(connection2.name) : "\u672A\u8FDE\u63A5"}</span>
+            <select class="mini-select query-conn-select" data-act="set-query-connection" title="\u67E5\u8BE2\u8FDE\u63A5">
+              ${state.connections.map((item) => `<option value="${attr(item.id)}" ${item.id === tab.connectionId ? "selected" : ""}>${esc(item.name)}</option>`).join("")}
+              ${!connection2 ? '<option value="" selected>\u672A\u8FDE\u63A5</option>' : ""}
+            </select>
+            <select class="mini-select query-schema-select" data-act="set-query-schema" title="\u67E5\u8BE2\u6570\u636E\u5E93 / Schema">
+              ${querySchemas.map((name2) => `<option value="${attr(name2)}" ${name2 === selectedSchema ? "selected" : ""}>${esc(name2)}</option>`).join("")}
+            </select>
             <select class="mini-select" data-act="set-row-limit" title="\u884C\u4E0A\u9650">
               ${[50, 200, 500, 1e3].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? "selected" : ""}>${limit} \u884C</option>`).join("")}
             </select>
@@ -23935,25 +24055,28 @@ function renderPane() {
 }
 function mountEditor(tab) {
   const host = q("cm-host");
+  const engine = connectionFor(tab)?.engine ?? "sqlite";
+  const tables = tab.tables?.length ? tab.tables : tab.schema === state.activeSchema ? state.tables : [];
+  const namespace = tablesToNamespace(tables);
   let handle = editors.get(tab.id);
   if (!handle) {
     handle = createEditor(
       host,
       tab.sql,
-      connectionFor(tab)?.engine ?? "sqlite",
+      engine,
       (sql2) => {
         tab.sql = sql2;
         persistNow();
       },
-      () => void runQuery(tab)
+      () => void runQuery(tab),
+      namespace
     );
     editors.set(tab.id, handle);
   } else {
     host.appendChild(handle.view.dom);
   }
-  const engine = connectionFor(tab)?.engine ?? "sqlite";
   if (handle.getSql() !== tab.sql) handle.setSql(tab.sql);
-  void engine;
+  handle.setContext(engine, namespace);
 }
 function gridHtml(tab, canEdit) {
   const result = tab.result;
@@ -24596,6 +24719,22 @@ function onChange(event) {
   const act = element.dataset.act;
   if (act === "set-connection") {
     setConnection(element.value);
+    return;
+  }
+  if (act === "set-query-connection") {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      query.connectionId = element.value;
+      persistNow();
+      void loadQueryTabContext(query);
+    }
+    return;
+  }
+  if (act === "set-query-schema") {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      void loadQueryTabContext(query, element.value);
+    }
     return;
   }
   if (act === "set-page-size") {
