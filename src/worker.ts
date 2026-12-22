@@ -1,23 +1,183 @@
-// The plugin's own worker. Orca starts it on the panel's first plugin.request and transpiles
-// this file when it loads: no build step. A save restarts it and drops its in-memory state, so
-// the total lives in orca.storage (the storage:own capability).
+// DB Studio worker: all database access happens here; the panel only sends protocol requests.
+import { randomUUID } from 'node:crypto'
+import { ConnectionStore } from './connections-store'
+import { DEFAULT_PORT, validateConnectionInput } from './connections'
+import { withDriver } from './drivers'
+import type { DriverConfig } from './drivers'
+import type { ConnectionMeta, QueryHistoryEntry, QueryResponse, SchemaResponse } from './protocol'
+import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
 import type { OrcaWorkerApi } from 'orca/worker'
 
-const TOTAL = 'total'
+function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.slice(0, 600) || 'Unknown database error.'
+}
 
-async function storedTotal(orca: OrcaWorkerApi): Promise<number> {
-  const value = await orca.storage.get(TOTAL)
-  return typeof value === 'number' ? value : 0
+function changed(orca: OrcaWorkerApi, connections: ConnectionMeta[], activeId: string | null): void {
+  orca.panels.post('db.changed', { connections, activeId })
+}
+
+async function resolveConfig(
+  orca: OrcaWorkerApi,
+  store: ConnectionStore,
+  connectionId?: string | null
+): Promise<{ meta: ConnectionMeta; config: DriverConfig }> {
+  const list = await store.list()
+  const id = connectionId ?? (await store.activeId())
+  const meta = list.find((c) => c.id === id)
+  if (!meta) throw new QueryError('No active connection. Select or add a connection first.')
+  const password = await store.passwordFor(meta.id)
+  return { meta, config: password ? { ...meta, password } : { ...meta } }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('counter.get', async () => ({ total: await storedTotal(orca) }))
+  const store = new ConnectionStore({ storage: orca.storage, secrets: orca.secrets })
 
-  orca.panels.handle('counter.add', async ({ by }) => {
-    const total = (await storedTotal(orca)) + by
-    await orca.storage.set(TOTAL, total)
-    // Every open panel hears it, so a second panel stays in step.
-    orca.panels.post('counter.changed', { total })
-    return { total }
+  orca.panels.handle('db.connections.list', async () => ({
+    connections: await store.list(),
+    activeId: await store.activeId(),
+    rowLimit: await store.rowLimit()
+  }))
+
+  orca.panels.handle('db.connections.test', async ({ connection, password }) => {
+    const started = Date.now()
+    try {
+      // Validate first, then connect using the draft password (never stored).
+      const validated = validateConnectionInput(connection)
+      if (!validated.ok) return { ok: false, durationMs: 0, engine: connection.engine, error: validated.error }
+      const config: DriverConfig = { ...validated.connection, id: 'test', readOnly: validated.connection.readOnly, ...(password ? { password } : {}) }
+      await withDriver(config, (driver) => driver.ping())
+      return { ok: true, durationMs: Date.now() - started, engine: validated.connection.engine }
+    } catch (error) {
+      return { ok: false, durationMs: Date.now() - started, engine: connection.engine, error: safeError(error) }
+    }
   })
+
+  orca.panels.handle('db.connections.save', async ({ connection, id, password, clearPassword }): Promise<
+    { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
+  > => {
+    try {
+      // Test before saving so saved connections are known to be reachable.
+      const validated = validateConnectionInput(connection)
+      if (!validated.ok) return { ok: false, error: validated.error }
+      const testConfig: DriverConfig = {
+        ...validated.connection,
+        id: id ?? 'new',
+        ...(password ? { password } : {})
+      }
+      await withDriver(testConfig, (driver) => driver.ping())
+      const meta = await store.save({ id, connection, password, clearPassword }, randomUUID)
+      changed(orca, await store.list(), await store.activeId())
+      return { ok: true, connection: meta }
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.connections.delete', async ({ id }) => {
+    const result = await store.delete(id)
+    changed(orca, result.connections, result.activeId)
+    return result
+  })
+
+  orca.panels.handle('db.connections.active', async ({ id }) => {
+    const activeId = await store.setActive(id)
+    changed(orca, await store.list(), activeId)
+    return { activeId }
+  })
+
+  orca.panels.handle('db.limit.set', async ({ limit }) => ({ rowLimit: await store.setRowLimit(limit) }))
+
+  orca.panels.handle('db.schema', async (rawInput): Promise<SchemaResponse | { ok: false; error: string }> => {
+    const { connectionId, schema } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string }
+    try {
+      const { config, meta } = await resolveConfig(orca, store, connectionId)
+      return await withDriver(config, async (driver) => {
+        const schemas = (await driver.listSchemas()).slice(0, 50)
+        const preferred = schema ?? (
+          meta.engine === 'sqlite' ? 'main' :
+          meta.engine === 'postgres' ? (schemas.includes('public') ? 'public' : schemas[0]) :
+          (meta.database && schemas.includes(meta.database) ? meta.database : schemas[0])
+        )
+        const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
+        if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
+        const tables = (await driver.listTables(activeSchema)).slice(0, 200)
+        return { ok: true, schemas, activeSchema, tables }
+      })
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.query', async ({ connectionId, sql, limit }): Promise<QueryResponse> => {
+    const started = Date.now()
+    let meta: ConnectionMeta | null = null
+    try {
+      const resolved = await resolveConfig(orca, store, connectionId)
+      meta = resolved.meta
+      if (typeof sql !== 'string' || !sql.trim()) throw new QueryError('Enter a SQL statement to execute.')
+      if (hasMultipleStatements(sql)) throw new QueryError('Run one SQL statement at a time.')
+      assertReadOnlyStatement(sql, Boolean(meta.readOnly))
+      const rowLimit = limit === undefined ? await store.rowLimit() : Math.max(1, Math.min(1000, Math.floor(limit)))
+      const result = await withDriver(resolved.config, (driver) =>
+        driver.query(sql, { rowLimit })
+      )
+      const normalized = normalizeResult(result, Date.now() - started, { limit: rowLimit })
+      await recordHistory(store, meta, sql, { ok: true, durationMs: normalized.durationMs })
+      return { ok: true, result: normalized }
+    } catch (error) {
+      const message = safeError(error)
+      if (meta) await recordHistory(store, meta, sql ?? '', { ok: false, durationMs: Date.now() - started, error: message })
+      return { ok: false, error: message, durationMs: Date.now() - started }
+    }
+  })
+
+  orca.panels.handle('db.table', async ({ connectionId, schema, table, limit, offset }): Promise<QueryResponse> => {
+    const started = Date.now()
+    try {
+      const { config } = await resolveConfig(orca, store, connectionId)
+      const rowLimit = Math.max(1, Math.min(1000, Math.floor(limit ?? 50)))
+      const rowOffset = Math.max(0, Math.floor(offset ?? 0))
+      const result = await withDriver(config, async (driver) => {
+        const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset)
+        assertReadOnlyStatement(sql, Boolean(config.readOnly))
+        return driver.query(sql, { rowLimit })
+      })
+      return {
+        ok: true,
+        result: normalizeResult(result, Date.now() - started, { limit: rowLimit, offset: rowOffset })
+      }
+    } catch (error) {
+      return { ok: false, error: safeError(error), durationMs: Date.now() - started }
+    }
+  })
+
+  orca.panels.handle('db.history', async () => ({ entries: await store.history() }))
 }
+
+async function recordHistory(
+  store: ConnectionStore,
+  meta: ConnectionMeta,
+  sql: string,
+  fields: { ok: boolean; durationMs: number; error?: string }
+): Promise<void> {
+  const entry: QueryHistoryEntry = {
+    id: randomUUID(),
+    connectionId: meta.id,
+    connectionName: meta.name,
+    sql,
+    at: Date.now(),
+    ...fields
+  }
+  try {
+    await store.addHistory(entry)
+  } catch {
+    // History is best-effort; never fail a query because history could not be saved.
+  }
+}
+
+export { ConnectionStore, DEFAULT_PORT }
+// Named exports let unit tests exercise the exact bundled drivers and query helpers.
+export { assertReadOnlyStatement, boundedSql, normalizeResult, quoteTable } from './query'
+export { withDriver } from './drivers'
+export { SqliteDriver } from './drivers/sqlite'

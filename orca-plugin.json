@@ -3,19 +3,19 @@
   "id": "db-studio",
   "name": "DB Studio",
   "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "description": "Manage MySQL, PostgreSQL and SQLite connections, browse schemas and run SQL from an Orca sidebar panel.",
   "engines": {
     "orca": ">=1.4.246"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
-  "main": "src/worker.ts",
+  "main": "dist/worker.mjs",
   "contributes": {
     "panels": [
       {
         "id": "db-studio",
         "title": "DB Studio",
-        "icon": "blocks",
+        "icon": "database",
         "entry": "src/panel.tsx",
         "ui": "components"
       }
@@ -24,6 +24,9 @@
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
     }
   ]
 }
