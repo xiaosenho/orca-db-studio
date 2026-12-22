@@ -11,6 +11,7 @@ const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_sche
 type TableRow = {
   TABLE_NAME: string
   TABLE_TYPE: string
+  TABLE_COMMENT?: string
 }
 
 type ColumnRow = {
@@ -65,7 +66,7 @@ export class MysqlDriver implements DatabaseDriver {
     // Joining information_schema.TABLES and COLUMNS is extremely slow on some MySQL 5.7
     // servers (several seconds); two single-table queries against COLUMNS/TABLES are ~40ms.
     const [tableResult] = await connection.query(
-      `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES ` +
+      `SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES ` +
       `WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`,
       [schema]
     )
@@ -82,7 +83,8 @@ export class MysqlDriver implements DatabaseDriver {
       tables.set(row.TABLE_NAME, {
         schema,
         name: row.TABLE_NAME,
-        kind: row.TABLE_TYPE === 'VIEW' ? 'view' : 'table',
+        kind: row.TABLE_TYPE === 'view' ? 'view' : 'table',
+        ...(row.TABLE_COMMENT ? { comment: row.TABLE_COMMENT } : {}),
         columns: []
       })
     }

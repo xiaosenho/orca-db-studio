@@ -22772,9 +22772,13 @@ var state = {
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {}
 };
+var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
 var persist = null;
 var confirmAction = null;
+var uiReady = false;
+var lastIntentId = "";
+var queuedIntents = [];
 function q(id) {
   const element = document.getElementById(id);
   if (!element) throw new Error(`Missing element #${id}`);
@@ -22852,7 +22856,7 @@ async function boot() {
   renderShell();
   bindEvents();
   state.editorMode = Boolean(orca.document);
-  if (window.innerWidth < 620) state.sidebarCollapsed = true;
+  if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
   orca.on("theme", () => {
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
@@ -22863,9 +22867,22 @@ async function boot() {
     state.activeId = activeId;
     void loadSchema();
   });
+  if (IS_NAVIGATOR) {
+    await loadConnections();
+    renderAll();
+    return;
+  }
+  orca.plugin.on("db.openIntent", (intent) => {
+    if (!intent?.id) return;
+    if (!uiReady) {
+      queuedIntents.push(intent);
+      return;
+    }
+    applyOpenIntent(intent);
+    void request("db.ackOpenIntent", { id: intent.id });
+  });
   await loadConnections();
   const editorDocument = orca.document && typeof orca.document.session === "function" ? orca.document : null;
-  if (state.tabs.length === 0) newQuery();
   await loadHistory();
   if (editorDocument) {
     try {
@@ -22878,17 +22895,72 @@ async function boot() {
       persist = (value) => session.change(value);
       session.onReplace((value) => {
         applyWorkbenchFile(value);
-        for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, 0);
+        for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, tab.offset);
         renderAll();
       });
       applyWorkbenchFile(session.value);
-      for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, 0);
+      for (const tab of state.tabs) if (tab.kind === "table") void loadTable(tab, tab.offset);
     } catch (error) {
       toast(`\u7F16\u8F91\u5668\u6587\u6863\u540C\u6B65\u5931\u8D25\uFF1A${message(error)}`, "error");
     }
   }
+  uiReady = true;
+  try {
+    const pending = await request("db.takeOpenIntent");
+    if (pending) applyOpenIntent(pending);
+  } catch {
+  }
+  for (const intent of queuedIntents.splice(0)) {
+    applyOpenIntent(intent);
+    void request("db.ackOpenIntent", { id: intent.id });
+  }
   if (state.tabs.length === 0) newQuery();
   renderAll();
+  window.setInterval(() => {
+    void request("db.takeOpenIntent").then((intent) => {
+      if (intent) applyOpenIntent(intent);
+    }).catch(() => {
+    });
+  }, 1200);
+}
+function openInWorkbench(intent) {
+  request("db.openWorkbench", { intent }).then((answer) => {
+    if (!answer.ok) toast(answer.error, "error");
+  }).catch((error) => toast(message(error), "error"));
+}
+function applyOpenIntent(intent) {
+  if (uiReady && intent.id === lastIntentId) return;
+  lastIntentId = intent.id;
+  if (intent.connectionId && intent.connectionId !== state.activeId) {
+    state.activeId = intent.connectionId;
+    void request("db.connections.active", { id: intent.connectionId }).then(() => loadSchema());
+  }
+  if (intent.kind === "query") {
+    const tab = newQuery(intent.sql || "SELECT 1;");
+    if (intent.sql) {
+      tab.title = "\u67E5\u8BE2";
+      renderTabs();
+      renderPane();
+    }
+  } else if (intent.kind === "table") {
+    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: intent.connectionId ?? state.activeId };
+    openTable(intent.schema, intent.table);
+  } else if (intent.kind === "ddl") {
+    openDdlDialog(intent.connectionId ?? state.activeId, intent.schema, intent.table);
+  }
+}
+function openDdlDialog(connectionId, schema, table) {
+  state.dialog = { kind: "ddl", schema, table, text: "", loading: true };
+  renderDialog();
+  void request("db.ddl", { schema, table, connectionId }).then((answer) => {
+    if (state.dialog?.kind !== "ddl") return;
+    state.dialog = answer.ok ? { ...state.dialog, text: answer.ddl, loading: false } : { ...state.dialog, text: answer.error, loading: false };
+    renderDialog();
+  }).catch((error) => {
+    if (state.dialog?.kind !== "ddl") return;
+    state.dialog = { ...state.dialog, text: message(error), loading: false };
+    renderDialog();
+  });
 }
 function emptyFile() {
   return { version: 1, tabs: [], activeTabId: null };
@@ -23338,7 +23410,7 @@ function rollbackEdits(tab) {
 }
 function renderShell() {
   q("app").innerHTML = `
-    <div class="wb">
+    <div class="wb ${IS_NAVIGATOR ? "navigator" : ""}">
       <header class="toolbar" id="toolbar"></header>
       <div class="body" id="body">
         <aside class="sidebar" id="sidebar">
@@ -23362,10 +23434,15 @@ function renderShell() {
       </div>
       <div class="dialog-layer" id="dialog-layer"></div>
       <div class="toast" id="toast"></div>
+      <div class="tree-tooltip" id="tree-tooltip" hidden></div>
     </div>`;
   applyLayout();
 }
 function applyLayout() {
+  if (IS_NAVIGATOR) {
+    q("body").classList.remove("sidebar-collapsed");
+    return;
+  }
   q("sidebar").style.width = `${state.splitSidebar}px`;
   q("body").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
 }
@@ -23378,6 +23455,18 @@ function renderToolbar() {
         ${esc(connection.name)}${connection.readOnly ? " (\u53EA\u8BFB)" : ""}${connection.production ? " (\u751F\u4EA7)" : ""}
       </option>`)
   ].join("");
+  if (IS_NAVIGATOR) {
+    q("toolbar").innerHTML = `
+      <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
+      <select class="conn-select" data-act="set-connection" title="\u5F53\u524D\u8FDE\u63A5">${options}</select>
+      <span class="toolbar-sep"></span>
+      <button class="tool-btn" data-act="new-connection" title="\u65B0\u5EFA\u8FDE\u63A5">\u65B0\u5EFA\u8FDE\u63A5</button>
+      <button class="tool-btn" data-act="refresh" title="\u5237\u65B0\u6570\u636E\u5E93\u4FE1\u606F">\u5237\u65B0</button>
+      <div class="toolbar-spacer"></div>
+      ${state.busy ? '<span class="busy-dot" title="\u6B63\u5728\u52A0\u8F7D"></span>' : ""}
+      ${active ? `<span class="toolbar-conn ${active.readOnly ? "ro" : ""}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">\u672A\u8FDE\u63A5</span>'}`;
+    return;
+  }
   q("toolbar").innerHTML = `
     <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
     <select class="conn-select" data-act="set-connection" title="\u5F53\u524D\u8FDE\u63A5">${options}</select>
@@ -23467,6 +23556,63 @@ function tableMatches(table, term) {
   if (!term) return true;
   return table.name.toLowerCase().includes(term) || table.columns.some((column) => column.name.toLowerCase().includes(term));
 }
+function onTreeMouseOver(event) {
+  const target = event.target instanceof Element ? event.target.closest(".column-row") : null;
+  if (!target) return;
+  const tip = document.getElementById("tree-tooltip");
+  if (!tip) return;
+  const d = target.dataset;
+  const items = [
+    ["\u540D\u79F0", `${d.colName ?? ""} (${d.colType ?? ""})`],
+    ["\u53EF\u4E3A\u7A7A", d.colNullable === "1" ? "\u53EF\u4E3A\u7A7A" : "\u975E\u7A7A"],
+    ["\u7D22\u5F15", d.colKey || "\u65E0"]
+  ];
+  if (d.colDefault) items.push(["\u9ED8\u8BA4\u503C", d.colDefault]);
+  if (d.colAuto === "1") items.push(["\u81EA\u589E", "\u662F"]);
+  if (d.colComment) items.push(["\u6CE8\u91CA", d.colComment]);
+  tip.innerHTML = items.map(([key, value]) => `<div class="tt-row"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`).join("");
+  tip.hidden = false;
+  const rect = target.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  let left = rect.right + 8;
+  if (left + tipRect.width > window.innerWidth - 8) left = Math.max(8, rect.left - tipRect.width - 8);
+  let top2 = rect.top;
+  if (top2 + tipRect.height > window.innerHeight - 8) top2 = Math.max(8, window.innerHeight - tipRect.height - 8);
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top2}px`;
+}
+function onTreeMouseOut(event) {
+  const target = event.target instanceof Element ? event.target.closest(".column-row") : null;
+  if (!target) return;
+  const related = event.relatedTarget;
+  if (related && target.contains(related)) return;
+  hideTreeTooltip();
+}
+function hideTreeTooltip() {
+  const tip = document.getElementById("tree-tooltip");
+  if (tip) tip.hidden = true;
+}
+function columnKeyInfo(column, details) {
+  const has = (name2) => (columns) => columns.includes(name2);
+  const includesColumn = has(column.name);
+  const primary = column.key === "PK" || Boolean(details?.indexes.some((idx) => Boolean(idx.primary) && includesColumn(idx.columns)));
+  const unique = column.key === "UNI" || Boolean(details?.indexes.some((idx) => idx.unique && !idx.primary && includesColumn(idx.columns)));
+  const foreignKey = Boolean(details?.foreignKeys.some((fk) => includesColumn(fk.columns)));
+  const ordinaryIndex = Boolean(details?.indexes.some((idx) => !idx.unique && !idx.primary && includesColumn(idx.columns)));
+  const labels = [];
+  if (primary) labels.push("\u4E3B\u952E\u7D22\u5F15");
+  if (unique) labels.push("\u552F\u4E00\u7D22\u5F15");
+  if (foreignKey) labels.push("\u5916\u952E");
+  if (ordinaryIndex) labels.push("\u666E\u901A\u7D22\u5F15");
+  if (primary) return { cls: "pk", icon: "PK", labels };
+  if (unique) return { cls: "uq", icon: "UQ", labels };
+  if (foreignKey) return { cls: "fk", icon: "FK", labels };
+  if (ordinaryIndex || column.key) {
+    if (!labels.length) labels.push(column.key === "UNI" ? "\u552F\u4E00\u7D22\u5F15" : "\u666E\u901A\u7D22\u5F15");
+    return { cls: "ix", icon: "#", labels };
+  }
+  return { cls: "plain", icon: "\u25A4", labels };
+}
 function renderTableNode(table, connection, term) {
   const tableKeyId = `t:${table.schema}:${table.name}`;
   const tableOpen = state.expanded.has(tableKeyId);
@@ -23500,13 +23646,21 @@ function renderTableNode(table, connection, term) {
       <span class="meta-sub" title="${attr(sub)}">${esc(sub)}</span>
     </div>`;
   const emptyRow = (text) => `<div class="tree-row muted-row">${text}</div>`;
-  const fieldsContent = columns.length ? columns.map((column) => `
-        <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? "NULL" : "NOT NULL"}">
+  const fieldsContent = columns.length ? columns.map((column) => {
+    const info = columnKeyInfo(column, details);
+    const keyLabel = info.labels.join("\u3001") || "\u65E0";
+    return `
+        <div class="tree-row column-row" data-col-name="${attr(column.name)}" data-col-type="${attr(column.type)}"
+             data-col-nullable="${column.nullable ? "1" : "0"}" data-col-key="${attr(keyLabel)}"
+             data-col-default="${attr(column.defaultValue ?? "")}" data-col-auto="${column.autoIncrement ? "1" : "0"}"
+             data-col-comment="${attr(column.comment ?? "")}">
           <span class="twisty blank"></span>
-          <span class="col-key ${column.key ? "pk" : ""}">${column.key ? "\u25C6" : "\xB7"}</span>
-          <span class="node-label">${esc(column.name)}</span>
-          <span class="col-type">${esc(column.type)}</span>
-        </div>`).join("") : emptyRow("\u65E0\u5B57\u6BB5");
+          <span class="col-marker ${info.cls}">${info.icon}</span>
+          <span class="col-main"><span class="col-name-text">${esc(column.name)}</span><span class="col-type-text"> ${esc(column.type ? `(${column.type})` : "")}</span></span>
+          ${column.nullable ? '<span class="col-null">\u53EF\u4E3A\u7A7A</span>' : '<span class="col-notnull">\u975E\u7A7A</span>'}
+          ${column.comment ? `<span class="col-comment-text">${esc(column.comment)}</span>` : ""}
+        </div>`;
+  }).join("") : emptyRow("\u65E0\u5B57\u6BB5");
   const pending = loading ? emptyRow("\u52A0\u8F7D\u5143\u6570\u636E\u2026") : error ? emptyRow(`\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(error)}`) : emptyRow("\u2014 \u6682\u65E0\u6570\u636E \u2014");
   const indexesContent = details ? details.indexes.length ? details.indexes.map((idx) => metaRow("\u2315", "cat-indexes", idx.name, idx.columns.join(", "), idx.primary ? "\u4E3B\u952E" : idx.unique ? "\u552F\u4E00" : "\u7D22\u5F15")).join("") : emptyRow("\u65E0\u7D22\u5F15") : pending;
   const fkContent = details ? details.foreignKeys.length ? details.foreignKeys.map((fk) => metaRow("\u21C4", "cat-fks", fk.name, `${fk.columns.join(", ")} \u2192 ${fk.refTable}(${fk.refColumns.join(", ")})`)).join("") : emptyRow("\u65E0\u5916\u952E") : pending;
@@ -23519,6 +23673,7 @@ function renderTableNode(table, connection, term) {
       <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
       <span class="node-icon ${table.kind}">${table.kind === "view" ? "\u25C9" : "\u25A4"}</span>
       <span class="node-label">${esc(table.name)}</span>
+      ${table.comment ? `<span class="table-comment" title="${attr(table.comment)}">${esc(table.comment)}</span>` : ""}
       ${table.kind === "view" ? '<span class="badge">VIEW</span>' : ""}
       <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
       <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="\u67E5\u770B\u8868 DDL">DDL</button>
@@ -23939,6 +24094,12 @@ function connectionDialog(dialog) {
     </div>`;
 }
 function renderAll() {
+  if (IS_NAVIGATOR) {
+    renderToolbar();
+    renderSidebar();
+    renderDialog();
+    return;
+  }
   renderToolbar();
   renderSidebar();
   renderTabs();
@@ -23948,15 +24109,17 @@ function renderAll() {
 }
 function bindEvents() {
   const root = q("app");
-  let wasNarrow = window.innerWidth < 620;
-  window.addEventListener("resize", () => {
-    const narrow = window.innerWidth < 620;
-    if (narrow !== wasNarrow) {
-      wasNarrow = narrow;
-      state.sidebarCollapsed = narrow;
-      applyLayout();
-    }
-  });
+  if (!IS_NAVIGATOR) {
+    let wasNarrow = window.innerWidth < 620;
+    window.addEventListener("resize", () => {
+      const narrow = window.innerWidth < 620;
+      if (narrow !== wasNarrow) {
+        wasNarrow = narrow;
+        state.sidebarCollapsed = narrow;
+        applyLayout();
+      }
+    });
+  }
   root.addEventListener("click", onClick);
   root.addEventListener("dblclick", onDblClick);
   root.addEventListener("change", onChange);
@@ -23964,6 +24127,9 @@ function bindEvents() {
   root.addEventListener("keydown", onKeyDown);
   root.addEventListener("mousedown", onMouseDown);
   root.addEventListener("blur", onBlur, true);
+  root.addEventListener("mouseover", onTreeMouseOver);
+  root.addEventListener("mouseout", onTreeMouseOut);
+  root.addEventListener("scroll", hideTreeTooltip, true);
   const search = document.getElementById("tree-search");
   search?.addEventListener("input", (event) => {
     state.search = event.target.value;
@@ -24003,7 +24169,8 @@ function onClick(event) {
       break;
     }
     case "new-query":
-      newQuery();
+      if (IS_NAVIGATOR) openInWorkbench({ kind: "query" });
+      else newQuery();
       break;
     case "close-tab":
       closeTab(id);
@@ -24022,7 +24189,8 @@ function onClick(event) {
       const name2 = element.dataset.name;
       if (schema && name2) {
         state.selectedTable = { schema, table: name2, connectionId: state.activeId };
-        openTable(schema, name2);
+        if (IS_NAVIGATOR) openInWorkbench({ kind: "table", connectionId: state.activeId, schema, table: name2 });
+        else openTable(schema, name2);
       }
       break;
     }
@@ -24127,18 +24295,9 @@ function onClick(event) {
     case "open-ddl": {
       const target = element.dataset.table && element.dataset.schema ? { schema: element.dataset.schema, table: element.dataset.table, connectionId: element.dataset.connection || state.activeId } : tableTab ? { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId } : state.selectedTable;
       if (target) {
-        state.dialog = { kind: "ddl", schema: target.schema, table: target.table, text: "", loading: true };
-        renderDialog();
-        void request("db.ddl", { schema: target.schema, table: target.table, connectionId: target.connectionId }).then((answer) => {
-          if (state.dialog?.kind !== "ddl") return;
-          state.dialog = answer.ok ? { ...state.dialog, text: answer.ddl, loading: false } : { ...state.dialog, text: answer.error, loading: false };
-          renderDialog();
-        }).catch((error) => {
-          if (state.dialog?.kind !== "ddl") return;
-          state.dialog = { ...state.dialog, text: message(error), loading: false };
-          renderDialog();
-        });
-      } else toast("\u8BF7\u5148\u53CC\u51FB\u8FDE\u63A5\u6811\u4E2D\u7684\u4E00\u5F20\u8868\u6253\u5F00\u6570\u636E\u6807\u7B7E\uFF0C\u518D\u67E5\u770B DDL", "error");
+        if (IS_NAVIGATOR) openInWorkbench({ kind: "ddl", connectionId: target.connectionId, schema: target.schema, table: target.table });
+        else openDdlDialog(target.connectionId, target.schema, target.table);
+      } else toast("\u8BF7\u5148\u5728\u8FDE\u63A5\u6811\u4E2D\u70B9\u51FB\u67D0\u5F20\u8868\u7684 DDL \u6309\u94AE", "error");
       break;
     }
     case "set-limit": {

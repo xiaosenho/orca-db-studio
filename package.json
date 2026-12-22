@@ -1,11 +1,11 @@
 {
   "name": "db-studio-plugin",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "description": "Native Orca DB Studio plugin: MySQL, PostgreSQL and SQLite in a sidebar panel",
   "scripts": {
     "build:worker": "esbuild src/worker.ts --bundle --format=esm --platform=node --target=node22 --external:node:* --external:pg-native --minify --banner:js=\"import{createRequire as __orcaRequire}from'node:module';const require=__orcaRequire(import.meta.url);\" --outfile=dist/worker.mjs --log-level=warning",
-    "build:web": "esbuild src/web/app.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/web/app.js --log-level=warning && cp src/web/workbench.html dist/web/workbench.html",
+    "build:web": "esbuild src/web/app.ts --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/web/app.js --log-level=warning && cp src/web/workbench.html dist/web/workbench.html && cp src/web/navigator.html dist/web/navigator.html",
     "build": "npm run build:worker && npm run build:web",
     "typecheck": "tsc -p ."
   },

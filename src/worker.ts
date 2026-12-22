@@ -1,5 +1,7 @@
 // DB Studio worker: all database access happens here; the panel only sends protocol requests.
 import { randomUUID } from 'node:crypto'
+import { promises as fsp } from 'node:fs'
+import path from 'node:path'
 import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
 import { DriverPool, withDriver } from './drivers'
@@ -14,13 +16,35 @@ import type {
   SchemaResponse,
   TableDetails,
   TableDetailsResponse,
-  TableInfo
+  TableInfo,
+  WorkbenchIntent,
+  WorkbenchOpenIntent
 } from './protocol'
 import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
 import { buildEditStatement, type SqlStatement } from './sqlgen'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 const pool = new DriverPool()
+let pendingIntent: WorkbenchOpenIntent | null = null
+
+async function resolveWorkbenchFile(orca: OrcaWorkerApi): Promise<{ workspaceId: string; path: string }> {
+  const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
+  const listing = await orca.host.call('workspace.list', undefined)
+  const local = listing.workspaces.filter((item) => item.hostId === null || item.hostId === 'local')
+  const workspace = (context?.workspaceId ? local.find((item) => item.id === context.workspaceId) : undefined) ?? local[0]
+  if (!workspace) {
+    throw new QueryError('没有可用的本地工作区。请先在 Orca 打开一个项目或文件夹，再打开查询工作台。')
+  }
+  const dir = path.join(workspace.path, '.orca', 'db-studio')
+  const file = path.join(dir, 'workbench.dbstudio')
+  await fsp.mkdir(dir, { recursive: true })
+  try {
+    await fsp.access(file)
+  } catch {
+    await fsp.writeFile(file, JSON.stringify({ version: 1, tabs: [], activeTabId: null }, null, 2), 'utf8')
+  }
+  return { workspaceId: workspace.id, path: file }
+}
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
@@ -295,6 +319,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch (error) {
       return { ok: false, error: safeError(error) }
     }
+  })
+
+  orca.panels.handle('db.openWorkbench', async (input) => {
+    try {
+      const file = await resolveWorkbenchFile(orca)
+      const intent = input?.intent as WorkbenchIntent | undefined
+      if (intent) {
+        const withId = { ...intent, id: randomUUID() } as WorkbenchOpenIntent
+        pendingIntent = withId
+        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.path })
+        orca.panels.post('db.openIntent', withId)
+      } else {
+        await orca.host.call('editor.open', { workspaceId: file.workspaceId, path: file.path })
+      }
+      return { ok: true as const, ...file }
+    } catch (error) {
+      return { ok: false as const, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.takeOpenIntent', async () => {
+    const intent = pendingIntent
+    pendingIntent = null
+    return intent
+  })
+
+  orca.panels.handle('db.ackOpenIntent', async ({ id }) => {
+    if (pendingIntent?.id === id) pendingIntent = null
+    return { ok: true as const }
   })
 
   orca.panels.handle('db.edits', async (input): Promise<EditResponse> => {

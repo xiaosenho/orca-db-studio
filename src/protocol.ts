@@ -37,6 +37,7 @@ export type TableInfo = {
   name: string
   kind: 'table' | 'view'
   columns: ColumnInfo[]
+  comment?: string
   rowCount?: number
 }
 
@@ -161,6 +162,17 @@ export type EditResponse =
 export type DdlResponse = { ok: true; ddl: string } | { ok: false; error: string }
 export type TableDetailsResponse = { ok: true; details: TableDetails } | { ok: false; error: string }
 
+export type WorkbenchIntent =
+  | { kind: 'query'; connectionId?: string | null; sql?: string }
+  | { kind: 'table'; connectionId?: string | null; schema: string; table: string }
+  | { kind: 'ddl'; connectionId?: string | null; schema: string; table: string }
+
+export type WorkbenchOpenIntent = WorkbenchIntent & { id: string }
+
+export type OpenWorkbenchResponse =
+  | { ok: true; path: string; workspaceId: string }
+  | { ok: false; error: string }
+
 declare module 'orca' {
   interface PluginRequests {
     'db.connections.list': {
@@ -214,6 +226,17 @@ declare module 'orca' {
       input: { connectionId?: string | null; schema: string; table: string }
       output: TableDetailsResponse
     }
+    'db.openWorkbench': {
+      input: { intent?: WorkbenchIntent }
+      output: OpenWorkbenchResponse
+    }
+    'db.takeOpenIntent': {
+      output: WorkbenchOpenIntent | null
+    }
+    'db.ackOpenIntent': {
+      input: { id: string }
+      output: { ok: true }
+    }
     'db.edits': {
       input: EditRequest
       output: EditResponse
@@ -225,5 +248,6 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'db.changed': { connections: ConnectionMeta[]; activeId: string | null }
+    'db.openIntent': WorkbenchOpenIntent
   }
 }

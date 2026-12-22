@@ -8,7 +8,8 @@ import {
 } from './util'
 import type {
   Cell, ColumnInfo, ConnectionMeta, Engine, FilterSpec, QueryHistoryEntry,
-  QueryResult, RowEdit, SchemaObjects, SortSpec, TableDetails, TableInfo
+  QueryResult, RowEdit, SchemaObjects, SortSpec, TableDetails, TableInfo,
+  WorkbenchIntent, WorkbenchOpenIntent
 } from '../protocol'
 
 type FormDraft = {
@@ -126,9 +127,13 @@ const state: State = {
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {}
 }
 
+const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
 const editors = new Map<string, EditorHandle>()
 let persist: ((value: WorkbenchFile) => void) | null = null
 let confirmAction: (() => void) | null = null
+let uiReady = false
+let lastIntentId = ''
+const queuedIntents: WorkbenchOpenIntent[] = []
 
 function q<T extends HTMLElement = HTMLElement>(id: string): T {
   const element = document.getElementById(id) as T | null
@@ -222,7 +227,7 @@ async function boot(): Promise<void> {
   renderShell()
   bindEvents()
   state.editorMode = Boolean(orca.document)
-  if (window.innerWidth < 620) state.sidebarCollapsed = true
+  if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true
   applyLayout()
   orca.on('theme', () => {
     q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
@@ -234,9 +239,21 @@ async function boot(): Promise<void> {
     void loadSchema()
   })
 
+  if (IS_NAVIGATOR) {
+    await loadConnections()
+    renderAll()
+    return
+  }
+
+  orca.plugin.on('db.openIntent', (intent) => {
+    if (!intent?.id) return
+    if (!uiReady) { queuedIntents.push(intent); return }
+    applyOpenIntent(intent)
+    void request('db.ackOpenIntent', { id: intent.id })
+  })
+
   await loadConnections()
   const editorDocument = orca.document && typeof orca.document.session === 'function' ? orca.document : null
-  if (state.tabs.length === 0) newQuery()
   await loadHistory()
 
   if (editorDocument) {
@@ -250,19 +267,79 @@ async function boot(): Promise<void> {
       persist = (value) => session.change(value)
       session.onReplace((value) => {
         applyWorkbenchFile(value)
-        for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+        for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, tab.offset)
         renderAll()
       })
       applyWorkbenchFile(session.value)
-      for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, 0)
+      for (const tab of state.tabs) if (tab.kind === 'table') void loadTable(tab, tab.offset)
     } catch (error) {
       // HTML panels do not have an editable document; fall back to a normal workbench pane.
       toast(`编辑器文档同步失败：${message(error)}`, 'error')
     }
   }
 
+  uiReady = true
+  try {
+    const pending = await request('db.takeOpenIntent')
+    if (pending) applyOpenIntent(pending)
+  } catch { /* intent is best-effort */ }
+  for (const intent of queuedIntents.splice(0)) {
+    applyOpenIntent(intent)
+    void request('db.ackOpenIntent', { id: intent.id })
+  }
+
   if (state.tabs.length === 0) newQuery()
   renderAll()
+  // Fallback in case a worker post raced with this editor frame: drain queued intents.
+  window.setInterval(() => {
+    void request('db.takeOpenIntent').then((intent) => {
+      if (intent) applyOpenIntent(intent)
+    }).catch(() => {})
+  }, 1200)
+}
+
+function openInWorkbench(intent: WorkbenchIntent): void {
+  request('db.openWorkbench', { intent })
+    .then((answer) => {
+      if (!answer.ok) toast(answer.error, 'error')
+    })
+    .catch((error) => toast(message(error), 'error'))
+}
+
+function applyOpenIntent(intent: WorkbenchOpenIntent): void {
+  if (uiReady && intent.id === lastIntentId) return
+  lastIntentId = intent.id
+  if (intent.connectionId && intent.connectionId !== state.activeId) {
+    state.activeId = intent.connectionId
+    void request('db.connections.active', { id: intent.connectionId }).then(() => loadSchema())
+  }
+  if (intent.kind === 'query') {
+    const tab = newQuery(intent.sql || 'SELECT 1;')
+    if (intent.sql) { tab.title = '查询'; renderTabs(); renderPane() }
+  } else if (intent.kind === 'table') {
+    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: intent.connectionId ?? state.activeId }
+    openTable(intent.schema, intent.table)
+  } else if (intent.kind === 'ddl') {
+    openDdlDialog(intent.connectionId ?? state.activeId, intent.schema, intent.table)
+  }
+}
+
+function openDdlDialog(connectionId: string | null, schema: string, table: string): void {
+  state.dialog = { kind: 'ddl', schema, table, text: '', loading: true }
+  renderDialog()
+  void request('db.ddl', { schema, table, connectionId })
+    .then((answer) => {
+      if (state.dialog?.kind !== 'ddl') return
+      state.dialog = answer.ok
+        ? { ...state.dialog, text: answer.ddl, loading: false }
+        : { ...state.dialog, text: answer.error, loading: false }
+      renderDialog()
+    })
+    .catch((error) => {
+      if (state.dialog?.kind !== 'ddl') return
+      state.dialog = { ...state.dialog, text: message(error), loading: false }
+      renderDialog()
+    })
 }
 
 function emptyFile(): WorkbenchFile {
@@ -700,7 +777,7 @@ function rollbackEdits(tab: TableTab): void {
 
 function renderShell(): void {
   q('app').innerHTML = `
-    <div class="wb">
+    <div class="wb ${IS_NAVIGATOR ? 'navigator' : ''}">
       <header class="toolbar" id="toolbar"></header>
       <div class="body" id="body">
         <aside class="sidebar" id="sidebar">
@@ -724,11 +801,16 @@ function renderShell(): void {
       </div>
       <div class="dialog-layer" id="dialog-layer"></div>
       <div class="toast" id="toast"></div>
+      <div class="tree-tooltip" id="tree-tooltip" hidden></div>
     </div>`
   applyLayout()
 }
 
 function applyLayout(): void {
+  if (IS_NAVIGATOR) {
+    q('body').classList.remove('sidebar-collapsed')
+    return
+  }
   q('sidebar').style.width = `${state.splitSidebar}px`
   q('body').classList.toggle('sidebar-collapsed', state.sidebarCollapsed)
 }
@@ -742,6 +824,18 @@ function renderToolbar(): void {
         ${esc(connection.name)}${connection.readOnly ? ' (只读)' : ''}${connection.production ? ' (生产)' : ''}
       </option>`)
   ].join('')
+  if (IS_NAVIGATOR) {
+    q('toolbar').innerHTML = `
+      <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
+      <select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>
+      <span class="toolbar-sep"></span>
+      <button class="tool-btn" data-act="new-connection" title="新建连接">新建连接</button>
+      <button class="tool-btn" data-act="refresh" title="刷新数据库信息">刷新</button>
+      <div class="toolbar-spacer"></div>
+      ${state.busy ? '<span class="busy-dot" title="正在加载"></span>' : ''}
+      ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
+    return
+  }
   q('toolbar').innerHTML = `
     <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
     <select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>
@@ -839,6 +933,67 @@ function tableMatches(table: TableInfo, term: string): boolean {
     table.columns.some((column) => column.name.toLowerCase().includes(term))
 }
 
+function onTreeMouseOver(event: MouseEvent): void {
+  const target = event.target instanceof Element ? event.target.closest('.column-row') as HTMLElement | null : null
+  if (!target) return
+  const tip = document.getElementById('tree-tooltip')
+  if (!tip) return
+  const d = target.dataset
+  const items: Array<[string, string]> = [
+    ['名称', `${d.colName ?? ''} (${d.colType ?? ''})`],
+    ['可为空', d.colNullable === '1' ? '可为空' : '非空'],
+    ['索引', d.colKey || '无']
+  ]
+  if (d.colDefault) items.push(['默认值', d.colDefault])
+  if (d.colAuto === '1') items.push(['自增', '是'])
+  if (d.colComment) items.push(['注释', d.colComment])
+  tip.innerHTML = items.map(([key, value]) => `<div class="tt-row"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`).join('')
+  tip.hidden = false
+  const rect = target.getBoundingClientRect()
+  const tipRect = tip.getBoundingClientRect()
+  let left = rect.right + 8
+  if (left + tipRect.width > window.innerWidth - 8) left = Math.max(8, rect.left - tipRect.width - 8)
+  let top = rect.top
+  if (top + tipRect.height > window.innerHeight - 8) top = Math.max(8, window.innerHeight - tipRect.height - 8)
+  tip.style.left = `${left}px`
+  tip.style.top = `${top}px`
+}
+
+function onTreeMouseOut(event: MouseEvent): void {
+  const target = event.target instanceof Element ? event.target.closest('.column-row') : null
+  if (!target) return
+  const related = event.relatedTarget as Node | null
+  if (related && target.contains(related)) return
+  hideTreeTooltip()
+}
+
+function hideTreeTooltip(): void {
+  const tip = document.getElementById('tree-tooltip')
+  if (tip) tip.hidden = true
+}
+
+function columnKeyInfo(column: ColumnInfo, details: TableDetails | undefined): { cls: string; icon: string; labels: string[] } {
+  const has = (name: string) => (columns: string[]) => columns.includes(name)
+  const includesColumn = has(column.name)
+  const primary = column.key === 'PK' || Boolean(details?.indexes.some((idx) => Boolean(idx.primary) && includesColumn(idx.columns)))
+  const unique = column.key === 'UNI' || Boolean(details?.indexes.some((idx) => idx.unique && !idx.primary && includesColumn(idx.columns)))
+  const foreignKey = Boolean(details?.foreignKeys.some((fk) => includesColumn(fk.columns)))
+  const ordinaryIndex = Boolean(details?.indexes.some((idx) => !idx.unique && !idx.primary && includesColumn(idx.columns)))
+  const labels: string[] = []
+  if (primary) labels.push('主键索引')
+  if (unique) labels.push('唯一索引')
+  if (foreignKey) labels.push('外键')
+  if (ordinaryIndex) labels.push('普通索引')
+  if (primary) return { cls: 'pk', icon: 'PK', labels }
+  if (unique) return { cls: 'uq', icon: 'UQ', labels }
+  if (foreignKey) return { cls: 'fk', icon: 'FK', labels }
+  if (ordinaryIndex || column.key) {
+    if (!labels.length) labels.push(column.key === 'UNI' ? '唯一索引' : '普通索引')
+    return { cls: 'ix', icon: '#', labels }
+  }
+  return { cls: 'plain', icon: '▤', labels }
+}
+
 function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: string): string {
   const tableKeyId = `t:${table.schema}:${table.name}`
   const tableOpen = state.expanded.has(tableKeyId)
@@ -873,13 +1028,21 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
     </div>`
   const emptyRow = (text: string): string => `<div class="tree-row muted-row">${text}</div>`
   const fieldsContent = columns.length
-    ? columns.map((column) => `
-        <div class="tree-row column-row" title="${attr(column.type)} ${column.nullable ? 'NULL' : 'NOT NULL'}">
+    ? columns.map((column) => {
+        const info = columnKeyInfo(column, details)
+        const keyLabel = info.labels.join('、') || '无'
+        return `
+        <div class="tree-row column-row" data-col-name="${attr(column.name)}" data-col-type="${attr(column.type)}"
+             data-col-nullable="${column.nullable ? '1' : '0'}" data-col-key="${attr(keyLabel)}"
+             data-col-default="${attr(column.defaultValue ?? '')}" data-col-auto="${column.autoIncrement ? '1' : '0'}"
+             data-col-comment="${attr(column.comment ?? '')}">
           <span class="twisty blank"></span>
-          <span class="col-key ${column.key ? 'pk' : ''}">${column.key ? '◆' : '·'}</span>
-          <span class="node-label">${esc(column.name)}</span>
-          <span class="col-type">${esc(column.type)}</span>
-        </div>`).join('')
+          <span class="col-marker ${info.cls}">${info.icon}</span>
+          <span class="col-main"><span class="col-name-text">${esc(column.name)}</span><span class="col-type-text"> ${esc(column.type ? `(${column.type})` : '')}</span></span>
+          ${column.nullable ? '<span class="col-null">可为空</span>' : '<span class="col-notnull">非空</span>'}
+          ${column.comment ? `<span class="col-comment-text">${esc(column.comment)}</span>` : ''}
+        </div>`
+      }).join('')
     : emptyRow('无字段')
   const pending = loading ? emptyRow('加载元数据…') : error ? emptyRow(`加载失败：${esc(error)}`) : emptyRow('— 暂无数据 —')
   const indexesContent = details
@@ -905,6 +1068,7 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
       <span class="twisty">${tableOpen ? '▾' : '▸'}</span>
       <span class="node-icon ${table.kind}">${table.kind === 'view' ? '◉' : '▤'}</span>
       <span class="node-label">${esc(table.name)}</span>
+      ${table.comment ? `<span class="table-comment" title="${attr(table.comment)}">${esc(table.comment)}</span>` : ''}
       ${table.kind === 'view' ? '<span class="badge">VIEW</span>' : ''}
       <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="查看前 100 行数据">数据</button>
       <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="查看表 DDL">DDL</button>
@@ -1335,6 +1499,12 @@ function connectionDialog(dialog: Extract<Dialog, { kind: 'connection' }>): stri
 }
 
 function renderAll(): void {
+  if (IS_NAVIGATOR) {
+    renderToolbar()
+    renderSidebar()
+    renderDialog()
+    return
+  }
   renderToolbar()
   renderSidebar()
   renderTabs()
@@ -1347,15 +1517,17 @@ function renderAll(): void {
 
 function bindEvents(): void {
   const root = q('app')
-  let wasNarrow = window.innerWidth < 620
-  window.addEventListener('resize', () => {
-    const narrow = window.innerWidth < 620
-    if (narrow !== wasNarrow) {
-      wasNarrow = narrow
-      state.sidebarCollapsed = narrow
-      applyLayout()
-    }
-  })
+  if (!IS_NAVIGATOR) {
+    let wasNarrow = window.innerWidth < 620
+    window.addEventListener('resize', () => {
+      const narrow = window.innerWidth < 620
+      if (narrow !== wasNarrow) {
+        wasNarrow = narrow
+        state.sidebarCollapsed = narrow
+        applyLayout()
+      }
+    })
+  }
   root.addEventListener('click', onClick)
   root.addEventListener('dblclick', onDblClick)
   root.addEventListener('change', onChange)
@@ -1363,6 +1535,9 @@ function bindEvents(): void {
   root.addEventListener('keydown', onKeyDown)
   root.addEventListener('mousedown', onMouseDown)
   root.addEventListener('blur', onBlur, true)
+  root.addEventListener('mouseover', onTreeMouseOver)
+  root.addEventListener('mouseout', onTreeMouseOut)
+  root.addEventListener('scroll', hideTreeTooltip, true)
   const search = document.getElementById('tree-search')
   search?.addEventListener('input', (event) => {
     state.search = (event.target as HTMLInputElement).value
@@ -1400,7 +1575,10 @@ function onClick(event: MouseEvent): void {
       if (meta) { state.dialog = { kind: 'connection', id, draft: draftFrom(meta) }; renderDialog() }
       break
     }
-    case 'new-query': newQuery(); break
+    case 'new-query':
+      if (IS_NAVIGATOR) openInWorkbench({ kind: 'query' })
+      else newQuery()
+      break
     case 'close-tab': closeTab(id); break
     case 'select-tab': selectTab(id); break
     case 'refresh': void loadConnections(state.activeSchema); break
@@ -1410,7 +1588,8 @@ function onClick(event: MouseEvent): void {
       const name = element.dataset.name
       if (schema && name) {
         state.selectedTable = { schema, table: name, connectionId: state.activeId }
-        openTable(schema, name)
+        if (IS_NAVIGATOR) openInWorkbench({ kind: 'table', connectionId: state.activeId, schema, table: name })
+        else openTable(schema, name)
       }
       break
     }
@@ -1509,22 +1688,9 @@ function onClick(event: MouseEvent): void {
           ? { schema: tableTab.schema, table: tableTab.table, connectionId: tableTab.connectionId }
           : state.selectedTable
       if (target) {
-        state.dialog = { kind: 'ddl', schema: target.schema, table: target.table, text: '', loading: true }
-        renderDialog()
-        void request('db.ddl', { schema: target.schema, table: target.table, connectionId: target.connectionId })
-          .then((answer) => {
-            if (state.dialog?.kind !== 'ddl') return
-            state.dialog = answer.ok
-              ? { ...state.dialog, text: answer.ddl, loading: false }
-              : { ...state.dialog, text: answer.error, loading: false }
-            renderDialog()
-          })
-          .catch((error) => {
-            if (state.dialog?.kind !== 'ddl') return
-            state.dialog = { ...state.dialog, text: message(error), loading: false }
-            renderDialog()
-          })
-      } else toast('请先双击连接树中的一张表打开数据标签，再查看 DDL', 'error')
+        if (IS_NAVIGATOR) openInWorkbench({ kind: 'ddl', connectionId: target.connectionId, schema: target.schema, table: target.table })
+        else openDdlDialog(target.connectionId, target.schema, target.table)
+      } else toast('请先在连接树中点击某张表的 DDL 按钮', 'error')
       break
     }
     case 'set-limit': {

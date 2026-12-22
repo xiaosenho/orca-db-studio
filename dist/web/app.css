@@ -1370,3 +1370,122 @@ button:disabled {
     padding: 3px 10px;
   }
 }
+.wb.navigator .main,
+.wb.navigator .splitter-v,
+.wb.navigator .sidebar-backdrop,
+.wb.navigator .sidebar-reopen {
+  display: none !important;
+}
+.wb.navigator .sidebar {
+  position: static !important;
+  width: 100% !important;
+  max-width: none !important;
+  border-right: 0 !important;
+  box-shadow: none !important;
+}
+.wb.navigator .sidebar-head .icon-btn {
+  display: none;
+}
+.wb.navigator .body {
+  overflow: hidden;
+}
+.col-marker {
+  width: 20px;
+  flex: 0 0 20px;
+  text-align: center;
+  font-size: 8px;
+  font-weight: 700;
+  font-family: var(--orca-font-mono);
+}
+.col-marker.pk {
+  color: #ea580c;
+}
+.col-marker.uq {
+  color: #dc2626;
+}
+.col-marker.fk {
+  color: #2563eb;
+}
+.col-marker.ix {
+  color: #16a34a;
+}
+.col-marker.plain {
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+}
+.col-main {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.col-name-text {
+  font-weight: 600;
+}
+.col-type-text {
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+  font-family: var(--orca-font-mono);
+}
+.col-notnull {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #d9770622;
+  color: #d97706;
+  font-size: 9px;
+}
+.col-null {
+  flex: 0 0 auto;
+  color: var(--orca-muted-foreground);
+  font-size: 9px;
+}
+.col-comment-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+}
+.column-row {
+  height: 24px;
+  gap: 4px;
+}
+.table-comment {
+  flex: 0 1 auto;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+  font-weight: 400;
+}
+.tree-tooltip {
+  position: fixed;
+  z-index: 9999;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 8px 10px;
+  background: var(--orca-popover);
+  color: var(--orca-popover-foreground);
+  border: 1px solid var(--orca-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  font-size: 11px;
+  pointer-events: none;
+}
+.tree-tooltip .tt-row {
+  display: flex;
+  gap: 10px;
+  line-height: 1.7;
+}
+.tree-tooltip .tt-key {
+  flex: 0 0 48px;
+  color: var(--orca-muted-foreground);
+}
+.tree-tooltip .tt-val {
+  flex: 1;
+  word-break: break-word;
+}
