@@ -22938,9 +22938,14 @@ function openInWorkbench(intent) {
 function applyOpenIntent(intent) {
   if (uiReady && intent.id === lastIntentId) return;
   lastIntentId = intent.id;
+  void handleOpenIntent(intent).catch((error) => toast(message(error), "error"));
+}
+async function handleOpenIntent(intent) {
+  const targetConnection = intent.connectionId ?? state.activeId;
   if (intent.connectionId && intent.connectionId !== state.activeId) {
     state.activeId = intent.connectionId;
-    void request("db.connections.active", { id: intent.connectionId }).then(() => loadSchema());
+    await request("db.connections.active", { id: intent.connectionId });
+    await loadConnections();
   }
   if (intent.kind === "query") {
     const tab = newQuery(intent.sql || "SELECT 1;");
@@ -22949,11 +22954,27 @@ function applyOpenIntent(intent) {
       renderTabs();
       renderPane();
     }
-  } else if (intent.kind === "table") {
-    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: intent.connectionId ?? state.activeId };
+    return;
+  }
+  if (intent.kind === "table") {
+    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: targetConnection };
+    const found = state.tables.some((table) => table.schema === intent.schema && table.name === intent.table);
+    if (!found) {
+      const answer = await request("db.schema", { connectionId: targetConnection, schema: intent.schema });
+      if (!answer.ok) throw new Error(answer.error);
+      state.schemas = answer.schemas;
+      state.activeSchema = answer.activeSchema;
+      state.tables = answer.tables;
+      state.objects = answer.objects ?? { procedures: [], functions: [], triggers: [], events: [] };
+      state.tableDetails = {};
+      state.tableDetailsLoading = /* @__PURE__ */ new Set();
+      state.tableDetailsErrors = {};
+    }
     openTable(intent.schema, intent.table);
-  } else if (intent.kind === "ddl") {
-    openDdlDialog(intent.connectionId ?? state.activeId, intent.schema, intent.table);
+    return;
+  }
+  if (intent.kind === "ddl") {
+    openDdlDialog(targetConnection, intent.schema, intent.table);
   }
 }
 function openDdlDialog(connectionId, schema, table) {
