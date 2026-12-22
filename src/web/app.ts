@@ -591,17 +591,22 @@ function editCell(tab: TableTab, rowIndex: number, column: number, value: string
   const original = resultRows[rowIndex] ?? []
   const originalValues = columnMap(tab, original)
   const existing = tab.drafts.get(tempId)
-  const values: Record<string, Cell> = existing ? { ...existing.values } : { ...originalValues }
-  values[name] = value === '' ? null : value
-  const changed = Object.keys(originalValues).some((columnName) => !sameCellValue(originalValues[columnName], values[columnName]))
-  if (!changed) {
+  const current: Record<string, Cell> = { ...originalValues, ...(existing?.values ?? {}) }
+  current[name] = value === '' ? null : value
+  // Store only columns that actually differ so UPDATE never rewrites untouched
+  // columns (timestamps, JSON, generated columns, etc.).
+  const diff: Record<string, Cell> = {}
+  for (const columnName of Object.keys(originalValues)) {
+    if (!sameCellValue(originalValues[columnName], current[columnName])) diff[columnName] = current[columnName]
+  }
+  if (Object.keys(diff).length === 0) {
     tab.drafts.delete(tempId)
     renderStatus()
     return
   }
   const key: Record<string, Cell> = {}
   for (const pk of pkColumns(tab)) key[pk] = originalValues[pk] ?? null
-  tab.drafts.set(tempId, { tempId, kind: 'update', key, values })
+  tab.drafts.set(tempId, { tempId, kind: 'update', key, values: diff })
   renderStatus()
 }
 
@@ -1146,7 +1151,10 @@ function gridHtml(tab: Tab, canEdit: boolean): string {
     const tempId = tab.kind === 'table' ? rowTempId(tab, rowIndex) : String(rowIndex)
     const dirty = tab.kind === 'table' && tab.drafts.has(tempId)
     const deleted = tab.kind === 'table' && tab.deleted.has(tempId)
-    const cellHtml = cells.map((cell, colIndex) => {
+    const rowDraft = tab.kind === 'table' && !deleted ? tab.drafts.get(tempId) : undefined
+    const cellHtml = cells.map((originalCell, colIndex) => {
+      const colName = tab.kind === 'table' ? (tab.columns[colIndex]?.name ?? result.columns[colIndex] ?? '') : (result.columns[colIndex] ?? '')
+      const cell = rowDraft && Object.prototype.hasOwnProperty.call(rowDraft.values, colName) ? rowDraft.values[colName] : originalCell
       const text = cell === null ? 'NULL' : String(cell)
       const selected = tab.selected?.row === rowIndex && tab.selected?.col === colIndex
       const long = text.length > 60
@@ -1656,7 +1664,14 @@ function onDblClick(event: MouseEvent): void {
     const row = Number(element.dataset.row)
     const col = Number(element.dataset.col)
     if (tab?.kind === 'table' && editable(tab) && row >= 0) {
-      startCellEdit(element, value === 'NULL' ? '' : value, { row, col })
+      let editValue = value === 'NULL' ? '' : value
+      const columnName = tab.columns[col]?.name
+      const draft = columnName ? tab.drafts.get(rowTempId(tab, row)) : undefined
+      if (draft && columnName && Object.prototype.hasOwnProperty.call(draft.values, columnName)) {
+        const draftValue = draft.values[columnName]
+        editValue = draftValue === null ? '' : String(draftValue)
+      }
+      startCellEdit(element, editValue, { row, col })
       return
     }
     if (value.length > 60) {

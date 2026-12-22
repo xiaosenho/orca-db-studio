@@ -37,7 +37,10 @@ export class MysqlDriver implements DatabaseDriver {
       user: config.username,
       password: config.password,
       database: config.database,
-      connectTimeout: 8000
+      connectTimeout: 8000,
+      // Keep DATE/DATETIME/TIMESTAMP as MySQL strings so grid edits round-trip
+      // without JS Date.toISOString() producing an invalid "…T…Z" value.
+      dateStrings: true
     })
     this.connection = connection
     if (this.readOnly) {

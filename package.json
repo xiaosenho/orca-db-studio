@@ -1,6 +1,6 @@
 {
   "name": "db-studio-plugin",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Native Orca DB Studio plugin: MySQL, PostgreSQL and SQLite in a sidebar panel",
   "scripts": {
