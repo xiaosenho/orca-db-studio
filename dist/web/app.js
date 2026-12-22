@@ -23544,6 +23544,8 @@ function renderPane() {
         ${connection?.readOnly ? '<span class="badge ro">\u53EA\u8BFB\u8FDE\u63A5</span>' : ""}
         ${connection?.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
         <span class="pane-spacer"></span>
+        ${canEdit ? '<span class="pane-hint">\u53CC\u51FB\u5355\u5143\u683C\u7F16\u8F91</span>' : ""}
+        <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">\u5237\u65B0</button>
         <button class="mini-btn" data-act="open-ddl">DDL</button>
         <button class="mini-btn" data-act="export">\u5BFC\u51FA</button>
@@ -23982,7 +23984,9 @@ function onClick(event) {
       const col = Number(element.dataset.col);
       if (tab) {
         tab.selected = { row, col };
-        renderPane();
+        const pane = q("panes");
+        pane.querySelectorAll(".cell.selected").forEach((cell) => cell.classList.remove("selected"));
+        element.classList.add("selected");
       }
       break;
     }
@@ -24090,16 +24094,16 @@ function onDblClick(event) {
   if (!element) return;
   if (element.dataset.act === "cell-click") {
     const value = element.dataset.value ?? "";
-    if (value.length > 60) {
-      state.dialog = { kind: "value", title: "\u5B8C\u6574\u5355\u5143\u683C\u503C", value };
-      renderDialog();
-      return;
-    }
     const tab = activeTab();
     const row = Number(element.dataset.row);
     const col = Number(element.dataset.col);
     if (tab?.kind === "table" && editable2(tab) && row >= 0) {
       startCellEdit(element, value === "NULL" ? "" : value, { row, col });
+      return;
+    }
+    if (value.length > 60) {
+      state.dialog = { kind: "value", title: "\u5B8C\u6574\u5355\u5143\u683C\u503C", value };
+      renderDialog();
     }
   }
   if (element.dataset.act === "draft-cell") {

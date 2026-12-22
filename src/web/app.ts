@@ -910,6 +910,8 @@ function renderPane(): void {
         ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
         ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
         <span class="pane-spacer"></span>
+        ${canEdit ? '<span class="pane-hint">双击单元格编辑</span>' : ''}
+        <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">刷新</button>
         <button class="mini-btn" data-act="open-ddl">DDL</button>
         <button class="mini-btn" data-act="export">导出</button>
@@ -1334,7 +1336,13 @@ function onClick(event: MouseEvent): void {
     case 'cell-click': {
       const row = Number(element.dataset.row)
       const col = Number(element.dataset.col)
-      if (tab) { tab.selected = { row, col }; renderPane() }
+      if (tab) {
+        tab.selected = { row, col }
+        // Update selection in place: rebuilding the grid would break double-click editing.
+        const pane = q('panes')
+        pane.querySelectorAll('.cell.selected').forEach((cell) => cell.classList.remove('selected'))
+        element.classList.add('selected')
+      }
       break
     }
     case 'cell-expand':
@@ -1434,16 +1442,16 @@ function onDblClick(event: MouseEvent): void {
   if (!element) return
   if (element.dataset.act === 'cell-click') {
     const value = element.dataset.value ?? ''
-    if (value.length > 60) {
-      state.dialog = { kind: 'value', title: '完整单元格值', value }
-      renderDialog()
-      return
-    }
     const tab = activeTab()
     const row = Number(element.dataset.row)
     const col = Number(element.dataset.col)
     if (tab?.kind === 'table' && editable(tab) && row >= 0) {
       startCellEdit(element, value === 'NULL' ? '' : value, { row, col })
+      return
+    }
+    if (value.length > 60) {
+      state.dialog = { kind: 'value', title: '完整单元格值', value }
+      renderDialog()
     }
   }
   if (element.dataset.act === 'draft-cell') {
