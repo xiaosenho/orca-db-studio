@@ -23543,7 +23543,6 @@ function renderPane() {
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
         ${connection?.readOnly ? '<span class="badge ro">\u53EA\u8BFB\u8FDE\u63A5</span>' : ""}
         ${connection?.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
-        <span class="pane-spacer"></span>
         ${canEdit ? '<span class="pane-hint">\u53CC\u51FB\u5355\u5143\u683C\u7F16\u8F91</span>' : ""}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">\u5237\u65B0</button>
@@ -23563,6 +23562,11 @@ function renderPane() {
         <button class="mini-btn" data-act="prev-page" ${tab.offset === 0 ? "disabled" : ""}>\u2039 \u4E0A\u4E00\u9875</button>
         <span class="page-label">\u7B2C ${Math.floor(tab.offset / tab.pageSize) + 1} \u9875</span>
         <button class="mini-btn" data-act="next-page" ${tab.result?.truncated ? "" : "disabled"}>\u4E0B\u4E00\u9875 \u203A</button>
+        <label class="page-size">\u6BCF\u9875
+          <select data-act="set-page-size" title="\u6BCF\u9875\u884C\u6570">
+            ${[50, 100, 200, 500].map((size) => `<option value="${size}" ${size === tab.pageSize ? "selected" : ""}>${size}</option>`).join("")}
+          </select> \u884C
+        </label>
       </div>
     </div>`;
   renderStatus();
@@ -23593,13 +23597,21 @@ function gridHtml(tab, canEdit) {
   const result = tab.result;
   if (!result) return '<div class="grid-empty">\u65E0\u6570\u636E</div>';
   const types2 = result.columnTypes ?? [];
-  const header = result.columns.map((name2, index) => `
-    <th data-act="sort-column" data-col="${attr(name2)}" title="${attr(name2)} \xB7 ${attr(types2[index] ?? "")}">
-      <span class="col-name">${esc(name2)}</span>
-      <span class="col-type">${esc(types2[index] ?? "")}</span>
-      <span class="sort-ind">${sortIndicator(tab.sort, name2)}</span>
-    </th>`).join("");
+  const columnInfos = new Map(tab.kind === "table" ? tab.columns.map((column) => [column.name, column]) : []);
+  const baseRow = tab.kind === "table" ? tab.offset : 0;
+  const header = result.columns.map((name2, index) => {
+    const info = columnInfos.get(name2);
+    const type = info?.type ?? types2[index] ?? "";
+    const key = info?.key === "PK" ? '<span class="col-pk">PK</span>' : "";
+    const comment2 = info?.comment ? `<span class="col-comment" title="${attr(info.comment)}">${esc(info.comment)}</span>` : "";
+    return `
+      <th data-act="sort-column" data-col="${attr(name2)}" title="${attr(name2)} \xB7 ${attr(type)}">
+        <span class="col-head-top"><span class="col-name">${esc(name2)}</span>${key}<span class="sort-ind">${sortIndicator(tab.sort, name2)}</span></span>
+        <span class="col-head-sub"><span class="col-type">${esc(type)}</span>${comment2}</span>
+      </th>`;
+  }).join("");
   const filterRow = `<tr class="filter-row">
+    <td class="row-num"></td>
     ${result.columns.map((name2) => `<td><input data-act="filter-input" data-col="${attr(name2)}"
       value="${attr(tab.filters[name2] ?? "")}" placeholder="\u7B5B\u9009\u2026" title="\u652F\u6301 >10 / =x / NULL / \u6587\u672C\u5305\u542B"></td>`).join("")}
   </tr>`;
@@ -23618,10 +23630,11 @@ function gridHtml(tab, canEdit) {
         ${long ? `<span class="cell-expand" data-act="cell-expand" data-value="${attr(text)}" title="\u67E5\u770B\u5B8C\u6574\u503C">\u2922</span>` : ""}
       </td>`;
     }).join("");
-    return `<tr class="${dirty ? "dirty" : ""} ${deleted ? "deleted" : ""}" data-row="${rowIndex}">${cellHtml}</tr>`;
+    return `<tr class="${dirty ? "dirty" : ""} ${deleted ? "deleted" : ""}" data-row="${rowIndex}"><td class="row-num">${baseRow + rowIndex + 1}</td>${cellHtml}</tr>`;
   });
   const draftRows = tab.kind === "table" ? [...tab.drafts.values()].filter((draft) => draft.kind === "insert").map((draft) => `
         <tr class="draft-row" data-row="-1">
+          <td class="row-num">+</td>
           ${result.columns.map((name2, index) => {
     const value = draft.values[name2];
     return `<td class="cell ${value === null ? "is-null" : ""}" data-act="draft-cell"
@@ -23632,7 +23645,7 @@ function gridHtml(tab, canEdit) {
   return `
     <div class="grid-wrap">
       <table class="grid">
-        <thead><tr>${header}</tr>${filterRow}</thead>
+        <thead><tr><th class="row-head">#</th>${header}</tr>${filterRow}</thead>
         <tbody>${rows.join("")}${draftRows}</tbody>
       </table>
       ${result.truncated ? '<div class="grid-notice">\u7ED3\u679C\u5DF2\u622A\u65AD\u4EE5\u4FDD\u6301\u54CD\u5E94\u4F53\u79EF\uFF0C\u8BF7\u7F29\u5C0F\u7B5B\u9009\u8303\u56F4\u6216\u589E\u52A0\u5206\u9875\u3002</div>' : ""}
@@ -23650,6 +23663,7 @@ function renderStatus() {
     result ? `<span class="status-item">${result.durationMs} ms</span>` : "",
     tab?.kind === "table" ? `<span class="status-item">\u9875\u5927\u5C0F ${tab.pageSize}</span>` : "",
     tab?.kind === "table" ? `<span class="status-item">\u5F85\u63D0\u4EA4 ${tab.drafts.size}</span>` : "",
+    tab?.kind === "table" ? `<span class="status-item status-sql" title="\u5F53\u524D\u8868\u67E5\u8BE2">SELECT * FROM ${esc(tab.schema)}.${esc(tab.table)} LIMIT ${tab.pageSize}</span>` : "",
     `<span class="status-spacer"></span>`,
     `<button class="status-action" data-act="export">\u5BFC\u51FA CSV/JSON/SQL</button>`
   ];
@@ -24161,6 +24175,14 @@ function onChange(event) {
   const act = element.dataset.act;
   if (act === "set-connection") {
     setConnection(element.value);
+    return;
+  }
+  if (act === "set-page-size") {
+    const tab = activeTab();
+    if (tab?.kind === "table") {
+      tab.pageSize = Math.max(1, Math.min(1e3, Number(element.value) || 100));
+      void loadTable(tab, 0);
+    }
     return;
   }
   if (act === "set-row-limit") {

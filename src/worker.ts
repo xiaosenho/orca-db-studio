@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
-import { withDriver } from './drivers'
+import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
   ConnectionMeta,
@@ -10,11 +10,48 @@ import type {
   EditResponse,
   QueryHistoryEntry,
   QueryResponse,
-  SchemaResponse
+  SchemaResponse,
+  TableInfo
 } from './protocol'
 import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
 import { buildEditStatement, type SqlStatement } from './sqlgen'
 import type { OrcaWorkerApi } from 'orca/worker'
+
+const pool = new DriverPool()
+const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
+const TABLE_CACHE_TTL = 60_000
+
+function tableCacheKey(connectionId: string, schema: string): string {
+  return `${connectionId}:${schema}`
+}
+
+function dropTableCache(connectionId: string): void {
+  for (const key of [...tableCache.keys()]) {
+    if (key.startsWith(`${connectionId}:`)) tableCache.delete(key)
+  }
+}
+
+async function tablesFor(
+  meta: ConnectionMeta,
+  driver: { listTables(schema: string): Promise<TableInfo[]> },
+  schema: string,
+  force = false
+): Promise<TableInfo[]> {
+  const key = tableCacheKey(meta.id, schema)
+  const hit = tableCache.get(key)
+  if (!force && hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.tables
+  const tables = await driver.listTables(schema)
+  tableCache.set(key, { at: Date.now(), tables })
+  if (tableCache.size > 100) {
+    const oldest = [...tableCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+    if (oldest) tableCache.delete(oldest[0])
+  }
+  return tables
+}
+
+export async function deactivate(): Promise<void> {
+  await pool.closeAll()
+}
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
@@ -75,6 +112,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       await withDriver(testConfig, (driver) => driver.ping())
       const meta = await store.save({ id, connection, password, clearPassword }, randomUUID)
+      await pool.evict(meta.id)
+      dropTableCache(meta.id)
       changed(orca, await store.list(), await store.activeId())
       return { ok: true, connection: meta }
     } catch (error) {
@@ -83,6 +122,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('db.connections.delete', async ({ id }) => {
+    await pool.evict(id)
+    dropTableCache(id)
     const result = await store.delete(id)
     changed(orca, result.connections, result.activeId)
     return result
@@ -100,11 +141,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { connectionId, schema } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string }
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
-      return await withDriver(config, async (driver) => {
+      return await pool.run(config, async (driver) => {
         // A MySQL connection is bound to one database: show only the chosen database.
         if (meta.engine === 'mysql' && meta.database) {
           const activeSchema = meta.database
-          const tables = (await driver.listTables(activeSchema)).slice(0, 200)
+          const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
           return { ok: true, schemas: [activeSchema], activeSchema, tables }
         }
         const schemas = await driver.listSchemas()
@@ -113,7 +154,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
-        const tables = (await driver.listTables(activeSchema)).slice(0, 200)
+        const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 200)
         return { ok: true, schemas: ordered, activeSchema, tables }
       })
     } catch (error) {
@@ -131,7 +172,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (hasMultipleStatements(sql)) throw new QueryError('Run one SQL statement at a time.')
       assertReadOnlyStatement(sql, Boolean(meta.readOnly))
       const rowLimit = limit === undefined ? await store.rowLimit() : Math.max(1, Math.min(1000, Math.floor(limit)))
-      const result = await withDriver(resolved.config, (driver) =>
+      const result = await pool.run(resolved.config, (driver) =>
         driver.query(sql, { rowLimit })
       )
       const normalized = normalizeResult(result, Date.now() - started, { limit: rowLimit })
@@ -147,11 +188,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('db.table', async ({ connectionId, schema, table, limit, offset, sort, filters }): Promise<QueryResponse> => {
     const started = Date.now()
     try {
-      const { config } = await resolveConfig(orca, store, connectionId)
+      const { config, meta } = await resolveConfig(orca, store, connectionId)
       const rowLimit = Math.max(1, Math.min(1000, Math.floor(limit ?? 50)))
       const rowOffset = Math.max(0, Math.floor(offset ?? 0))
-      const result = await withDriver(config, async (driver) => {
-        const tables = await driver.listTables(schema)
+      const result = await pool.run(config, async (driver) => {
+        const tables = await tablesFor(meta, driver, schema)
         const info = tables.find((item) => item.name === table)
         const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, {
           ...(sort ? { sort } : {}),
@@ -180,7 +221,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('db.ddl', async ({ connectionId, schema, table }): Promise<DdlResponse> => {
     try {
       const { config } = await resolveConfig(orca, store, connectionId)
-      return await withDriver(config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
+      return await pool.run(config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
     } catch (error) {
       return { ok: false, error: safeError(error) }
     }
@@ -200,8 +241,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (input.edits.length > 1000) throw new QueryError('Too many edits in one commit (limit 1000).')
       const mode = input.mode === 'preview' ? 'preview' : 'commit'
-      return await withDriver(config, async (driver) => {
-        const tables = await driver.listTables(input.schema)
+      return await pool.run(config, async (driver) => {
+        const tables = await tablesFor(meta, driver, input.schema)
         const info = tables.find((item) => item.name === input.table && item.kind === 'table')
         if (!info) throw new QueryError('Table not found or is a view; edits are disabled.')
         statements = input.edits.map((edit) =>

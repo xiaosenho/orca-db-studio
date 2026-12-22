@@ -909,7 +909,6 @@ function renderPane(): void {
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
         ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
         ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
-        <span class="pane-spacer"></span>
         ${canEdit ? '<span class="pane-hint">双击单元格编辑</span>' : ''}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">刷新</button>
@@ -929,6 +928,11 @@ function renderPane(): void {
         <button class="mini-btn" data-act="prev-page" ${tab.offset === 0 ? 'disabled' : ''}>‹ 上一页</button>
         <span class="page-label">第 ${Math.floor(tab.offset / tab.pageSize) + 1} 页</span>
         <button class="mini-btn" data-act="next-page" ${tab.result?.truncated ? '' : 'disabled'}>下一页 ›</button>
+        <label class="page-size">每页
+          <select data-act="set-page-size" title="每页行数">
+            ${[50, 100, 200, 500].map((size) => `<option value="${size}" ${size === tab.pageSize ? 'selected' : ''}>${size}</option>`).join('')}
+          </select> 行
+        </label>
       </div>
     </div>`
   renderStatus()
@@ -957,13 +961,21 @@ function gridHtml(tab: Tab, canEdit: boolean): string {
   const result = tab.result
   if (!result) return '<div class="grid-empty">无数据</div>'
   const types = result.columnTypes ?? []
-  const header = result.columns.map((name, index) => `
-    <th data-act="sort-column" data-col="${attr(name)}" title="${attr(name)} · ${attr(types[index] ?? '')}">
-      <span class="col-name">${esc(name)}</span>
-      <span class="col-type">${esc(types[index] ?? '')}</span>
-      <span class="sort-ind">${sortIndicator(tab.sort, name)}</span>
-    </th>`).join('')
+  const columnInfos = new Map(tab.kind === 'table' ? tab.columns.map((column) => [column.name, column]) : [])
+  const baseRow = tab.kind === 'table' ? tab.offset : 0
+  const header = result.columns.map((name, index) => {
+    const info = columnInfos.get(name)
+    const type = info?.type ?? types[index] ?? ''
+    const key = info?.key === 'PK' ? '<span class="col-pk">PK</span>' : ''
+    const comment = info?.comment ? `<span class="col-comment" title="${attr(info.comment)}">${esc(info.comment)}</span>` : ''
+    return `
+      <th data-act="sort-column" data-col="${attr(name)}" title="${attr(name)} · ${attr(type)}">
+        <span class="col-head-top"><span class="col-name">${esc(name)}</span>${key}<span class="sort-ind">${sortIndicator(tab.sort, name)}</span></span>
+        <span class="col-head-sub"><span class="col-type">${esc(type)}</span>${comment}</span>
+      </th>`
+  }).join('')
   const filterRow = `<tr class="filter-row">
+    <td class="row-num"></td>
     ${result.columns.map((name) => `<td><input data-act="filter-input" data-col="${attr(name)}"
       value="${attr(tab.filters[name] ?? '')}" placeholder="筛选…" title="支持 >10 / =x / NULL / 文本包含"></td>`).join('')}
   </tr>`
@@ -982,11 +994,12 @@ function gridHtml(tab: Tab, canEdit: boolean): string {
         ${long ? `<span class="cell-expand" data-act="cell-expand" data-value="${attr(text)}" title="查看完整值">⤢</span>` : ''}
       </td>`
     }).join('')
-    return `<tr class="${dirty ? 'dirty' : ''} ${deleted ? 'deleted' : ''}" data-row="${rowIndex}">${cellHtml}</tr>`
+    return `<tr class="${dirty ? 'dirty' : ''} ${deleted ? 'deleted' : ''}" data-row="${rowIndex}"><td class="row-num">${baseRow + rowIndex + 1}</td>${cellHtml}</tr>`
   })
   const draftRows = tab.kind === 'table'
     ? [...tab.drafts.values()].filter((draft) => draft.kind === 'insert').map((draft) => `
         <tr class="draft-row" data-row="-1">
+          <td class="row-num">+</td>
           ${result.columns.map((name, index) => {
             const value = draft.values[name]
             return `<td class="cell ${value === null ? 'is-null' : ''}" data-act="draft-cell"
@@ -998,7 +1011,7 @@ function gridHtml(tab: Tab, canEdit: boolean): string {
   return `
     <div class="grid-wrap">
       <table class="grid">
-        <thead><tr>${header}</tr>${filterRow}</thead>
+        <thead><tr><th class="row-head">#</th>${header}</tr>${filterRow}</thead>
         <tbody>${rows.join('')}${draftRows}</tbody>
       </table>
       ${result.truncated ? '<div class="grid-notice">结果已截断以保持响应体积，请缩小筛选范围或增加分页。</div>' : ''}
@@ -1017,6 +1030,7 @@ function renderStatus(): void {
     result ? `<span class="status-item">${result.durationMs} ms</span>` : '',
     tab?.kind === 'table' ? `<span class="status-item">页大小 ${tab.pageSize}</span>` : '',
     tab?.kind === 'table' ? `<span class="status-item">待提交 ${tab.drafts.size}</span>` : '',
+    tab?.kind === 'table' ? `<span class="status-item status-sql" title="当前表查询">SELECT * FROM ${esc(tab.schema)}.${esc(tab.table)} LIMIT ${tab.pageSize}</span>` : '',
     `<span class="status-spacer"></span>`,
     `<button class="status-action" data-act="export">导出 CSV/JSON/SQL</button>`
   ]
@@ -1511,6 +1525,14 @@ function onChange(event: Event): void {
   const act = element.dataset.act
   if (act === 'set-connection') {
     setConnection(element.value)
+    return
+  }
+  if (act === 'set-page-size') {
+    const tab = activeTab()
+    if (tab?.kind === 'table') {
+      tab.pageSize = Math.max(1, Math.min(1000, Number(element.value) || 100))
+      void loadTable(tab, 0)
+    }
     return
   }
   if (act === 'set-row-limit') {

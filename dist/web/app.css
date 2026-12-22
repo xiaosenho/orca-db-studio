@@ -729,6 +729,7 @@ button:disabled {
   z-index: 2;
   text-align: left;
   padding: 4px 8px;
+  vertical-align: top;
   background: var(--orca-muted);
   color: var(--orca-foreground);
   border-bottom: 1px solid var(--db-grid-line);
@@ -739,20 +740,81 @@ button:disabled {
 .grid th:hover {
   background: var(--orca-accent);
 }
+.col-head-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.col-head-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  margin-top: 1px;
+  overflow: hidden;
+}
 .col-name {
   font-weight: 600;
 }
+.col-pk {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--orca-primary) 16%, transparent);
+  color: var(--orca-primary);
+  font-size: 8px;
+  font-weight: 600;
+  line-height: 14px;
+}
 .col-type {
-  margin-left: 6px;
   font-size: 9px;
   color: var(--orca-muted-foreground);
   font-family: var(--orca-font-mono);
   font-weight: 400;
 }
+.col-comment {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 9px;
+  color: var(--orca-muted-foreground);
+  font-weight: 400;
+}
 .sort-ind {
-  margin-left: 4px;
+  margin-left: auto;
   color: var(--orca-primary);
   font-size: 9px;
+}
+.grid th.row-head,
+.grid td.row-num {
+  position: sticky;
+  left: 0;
+  width: 36px;
+  min-width: 36px;
+  max-width: 36px;
+  padding: 3px 6px;
+  text-align: right;
+  color: var(--orca-muted-foreground);
+  font-family: var(--orca-font-mono);
+  font-size: 10px;
+  background: var(--orca-card);
+  border-right: 1px solid var(--db-grid-line);
+  cursor: default;
+}
+.grid th.row-head {
+  top: 0;
+  z-index: 4;
+  text-align: center;
+  background: var(--orca-muted);
+}
+.grid td.row-num {
+  z-index: 1;
+  border-bottom: 1px solid var(--db-grid-line);
+}
+.grid tbody tr:nth-child(even) td.row-num {
+  background: var(--orca-card);
+}
+.filter-row td.row-num {
+  background: var(--orca-card);
+  border-bottom: 1px solid var(--db-grid-line);
 }
 .grid td.cell {
   padding: 3px 8px;
@@ -836,6 +898,29 @@ button:disabled {
 .page-label {
   font-size: 10px;
   color: var(--orca-muted-foreground);
+}
+.page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+}
+.page-size select {
+  height: 20px;
+  padding: 0 2px;
+  font-size: 10px;
+  background: var(--orca-background);
+  color: var(--orca-foreground);
+  border: 1px solid var(--orca-input);
+  border-radius: 4px;
+}
+.status-sql {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--orca-font-mono);
 }
 .statusbar {
   display: flex;
