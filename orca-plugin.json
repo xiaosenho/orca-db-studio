@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "db-studio",
   "name": "DB Studio",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A native DBX-style database workbench for MySQL, PostgreSQL and SQLite inside Orca — sidebar panel and full-window .dbstudio editor.",
   "license": "MIT",
   "author": {
@@ -32,7 +32,9 @@
       {
         "id": "db-studio-workbench",
         "title": "DB Studio 工作台",
-        "extensions": [".dbstudio"],
+        "extensions": [
+          ".dbstudio"
+        ],
         "entry": "dist/web/workbench.html",
         "priority": "default",
         "contentKind": "text",

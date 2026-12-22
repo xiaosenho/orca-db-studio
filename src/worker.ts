@@ -101,16 +101,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const { config, meta } = await resolveConfig(orca, store, connectionId)
       return await withDriver(config, async (driver) => {
-        const schemas = (await driver.listSchemas()).slice(0, 50)
-        const preferred = schema ?? (
-          meta.engine === 'sqlite' ? 'main' :
-          meta.engine === 'postgres' ? (schemas.includes('public') ? 'public' : schemas[0]) :
-          (meta.database && schemas.includes(meta.database) ? meta.database : schemas[0])
-        )
+        let schemas = await driver.listSchemas()
+        const configured = meta.engine === 'sqlite'
+          ? 'main'
+          : meta.engine === 'postgres'
+            ? 'public'
+            : (meta.database || '')
+        // MySQL servers can expose more databases than a truncated SHOW DATABASES list;
+        // never drop the database the connection was configured with.
+        if (meta.engine === 'mysql' && configured && !schemas.includes(configured)) {
+          schemas = [configured, ...schemas]
+        }
+        const preferred = schema ?? (configured && schemas.includes(configured) ? configured : schemas[0])
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
+        const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
         const tables = (await driver.listTables(activeSchema)).slice(0, 200)
-        return { ok: true, schemas, activeSchema, tables }
+        return { ok: true, schemas: ordered, activeSchema, tables }
       })
     } catch (error) {
       return { ok: false, error: safeError(error) }

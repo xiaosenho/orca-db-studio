@@ -806,6 +806,17 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
           <span class="col-type">${esc(column.type)}</span>
         </div>`).join('') : ''}`
   }).join('')
+  const schemaRows = state.schemas.map((schema) => {
+    const active = schema === state.activeSchema
+    if (term && !active && !schema.toLowerCase().includes(term)) return ''
+    return `
+      <div class="tree-row schema-row ${active ? 'active' : ''}" data-act="select-schema" data-schema="${attr(schema)}" title="切换数据库 / Schema">
+        <span class="twisty blank"></span><span class="node-icon">◈</span>
+        <span class="node-label">${esc(schema)}</span>
+        ${active ? '<span class="badge">当前</span>' : ''}
+      </div>
+      ${active ? (treeRows || '<div class="tree-row muted-row">— 无匹配表 —</div>') : ''}`
+  }).join('')
   return `
     <div class="tree-connection">
       <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}">
@@ -818,12 +829,7 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="切换置顶">${connection.pinned ? '★' : '☆'}</button>
         <button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>
       </div>
-      ${open ? `
-        <div class="tree-row schema-row" data-act="select-schema" data-schema="${attr(state.activeSchema)}">
-          <span class="twisty blank"></span><span class="node-icon">◈</span>
-          <span class="node-label">${esc(state.activeSchema || 'schema')}</span>
-        </div>
-        ${treeRows || '<div class="tree-row muted-row">— 无匹配表 —</div>'}` : ''}
+      ${open ? schemaRows : ''}
     </div>`
 }
 

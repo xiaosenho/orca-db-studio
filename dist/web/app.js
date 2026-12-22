@@ -23444,6 +23444,17 @@ function renderConnection(connection, term) {
           <span class="col-type">${esc(column.type)}</span>
         </div>`).join("") : ""}`;
   }).join("");
+  const schemaRows = state.schemas.map((schema) => {
+    const active2 = schema === state.activeSchema;
+    if (term && !active2 && !schema.toLowerCase().includes(term)) return "";
+    return `
+      <div class="tree-row schema-row ${active2 ? "active" : ""}" data-act="select-schema" data-schema="${attr(schema)}" title="\u5207\u6362\u6570\u636E\u5E93 / Schema">
+        <span class="twisty blank"></span><span class="node-icon">\u25C8</span>
+        <span class="node-label">${esc(schema)}</span>
+        ${active2 ? '<span class="badge">\u5F53\u524D</span>' : ""}
+      </div>
+      ${active2 ? treeRows || '<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>' : ""}`;
+  }).join("");
   return `
     <div class="tree-connection">
       <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}">
@@ -23456,12 +23467,7 @@ function renderConnection(connection, term) {
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="\u5207\u6362\u7F6E\u9876">${connection.pinned ? "\u2605" : "\u2606"}</button>
         <button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>
       </div>
-      ${open ? `
-        <div class="tree-row schema-row" data-act="select-schema" data-schema="${attr(state.activeSchema)}">
-          <span class="twisty blank"></span><span class="node-icon">\u25C8</span>
-          <span class="node-label">${esc(state.activeSchema || "schema")}</span>
-        </div>
-        ${treeRows || '<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>'}` : ""}
+      ${open ? schemaRows : ""}
     </div>`;
 }
 function renderTabs() {
