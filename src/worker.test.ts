@@ -162,6 +162,58 @@ test('connection CRUD tests before saving, stores password only in secrets and p
   }
 })
 
+test('migrates v0.6.x per-workspace connection maps to global keys and preserves secrets', async () => {
+  const main = await loadBundle()
+  const fixture = createTempSqlite()
+  const current: ConnectionMeta = { ...fixtureConnection(fixture.path), id: 'sqlite-current', name: 'Current' }
+  const other: ConnectionMeta = { ...fixtureConnection(fixture.path), id: 'sqlite-other', name: 'Other' }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'resource_center', branch: 'main', displayName: 'resource_center', terminals: [] }
+    },
+    storage: {
+      'db-studio.connections.byWorkspace': { resource_center: [current], other_ws: [other] },
+      'db-studio.active.byWorkspace': { resource_center: 'sqlite-current', other_ws: 'sqlite-other' },
+      'db-studio.history.byWorkspace': { resource_center: [{ id: 'h1', connectionId: 'sqlite-current', connectionName: 'Current', sql: 'SELECT 1', at: 1, ok: true, durationMs: 1 }] },
+      'db-studio.activeSchemas.byWorkspace': { resource_center: { 'sqlite-current': 'main' } },
+      'db-studio.pinnedDatabases.byWorkspace': { resource_center: ['sqlite-current:main'] },
+      'db-studio.workbench.byWorkspace': { resource_center: { version: 1, tabs: [] } }
+    },
+    secrets: { [secretKey('sqlite-current')]: 'encrypted-secret' }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const list = await worker.request('db.connections.list')
+    assert.equal(list.connections.length, 1)
+    assert.equal(list.connections[0].id, 'sqlite-current')
+    assert.equal(list.activeId, 'sqlite-current')
+    assert.equal((await worker.request('db.history')).entries.length, 1)
+    assert.deepEqual((await worker.request('db.pinnedDatabases.list')).keys, ['sqlite-current:main'])
+    const schema = await worker.request('db.schema')
+    assert.equal(schema.ok, true)
+    if (schema.ok) assert.equal(schema.activeSchema, 'main')
+
+    const data = host.data()
+    assert.equal(data.secrets[secretKey('sqlite-current')], 'encrypted-secret')
+    assert.equal('db-studio.connections.byWorkspace' in data.storage, false)
+    assert.equal('db-studio.active.byWorkspace' in data.storage, false)
+    assert.equal('db-studio.activeSchemas.byWorkspace' in data.storage, false)
+    assert.equal('db-studio.pinnedDatabases.byWorkspace' in data.storage, false)
+    assert.deepEqual(data.storage['db-studio.connections'], [current])
+    assert.ok('db-studio.workbench.byWorkspace' in data.storage)
+
+    // Connection data is now global: it does not change when the focused workspace changes.
+    host.respond('workspace.readContext', { workspaceId: 'other_ws', branch: 'main', displayName: 'other_ws', terminals: [] })
+    const after = await worker.request('db.connections.list')
+    assert.equal(after.activeId, 'sqlite-current')
+    assert.deepEqual(after.connections.map((c) => c.id), ['sqlite-current'])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fixture.cleanup()
+  }
+})
+
 test('committed esbuild bundle loads and executes SQLite queries', async () => {
   const main = await loadBundle()
   const fixture = createTempSqlite()

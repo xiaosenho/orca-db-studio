@@ -22426,15 +22426,90 @@ var PLSQL = /* @__PURE__ */ SQLDialect.define({
 });
 
 // src/web/editor.ts
+var FALLBACK_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+var FALLBACK_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+function setVar(root, name2, value) {
+  if (root.style.getPropertyValue(name2) !== value) root.style.setProperty(name2, value);
+}
+function applyOrcaTypography(typography) {
+  const root = document.documentElement;
+  const computed = getComputedStyle(root);
+  const sans = computed.getPropertyValue("--orca-font-sans").trim();
+  const mono = computed.getPropertyValue("--orca-font-mono").trim();
+  const family = typography?.cssFontFamily?.trim() || typography?.fontFamily?.trim();
+  setVar(root, "--db-font-sans", sans || FALLBACK_SANS);
+  setVar(root, "--db-font-mono", family || mono || FALLBACK_MONO);
+  if (!typography) return;
+  const size = Number(typography.fontSize);
+  if (Number.isFinite(size) && size >= 8 && size <= 32) {
+    const px = `${size}px`;
+    setVar(root, "--db-font-size", px);
+    setVar(root, "--db-editor-font-size", px);
+  }
+  if (family) setVar(root, "--db-editor-font-family", family);
+  if (typography.fontWeight) setVar(root, "--db-editor-font-weight", typography.fontWeight);
+  const lineHeight = Number(typography.lineHeight);
+  if (Number.isFinite(lineHeight) && lineHeight > 0) {
+    setVar(root, "--db-editor-line-height", lineHeight > 5 ? `${lineHeight}px` : String(lineHeight));
+  }
+  if (typeof typography.fontLigatures === "boolean") {
+    setVar(root, "--db-editor-font-ligatures", typography.fontLigatures ? "normal" : "none");
+  }
+}
+async function syncOrcaTypography() {
+  if (typeof orca !== "undefined" && orca.host?.has?.("editor.readTypography")) {
+    try {
+      const info = await orca.host.call("editor.readTypography", void 0);
+      applyOrcaTypography(info);
+      return;
+    } catch {
+    }
+  }
+  applyOrcaTypography();
+}
+function watchOrcaTypography(onChange2) {
+  const notify = () => {
+    applyOrcaTypography();
+    onChange2?.();
+  };
+  void syncOrcaTypography().then(notify);
+  if (typeof orca !== "undefined" && orca.host?.has?.("events.subscribe")) {
+    void orca.host.call("events.subscribe", { event: "editor.typography.changed" }).then(() => {
+      orca.on("editor.typography.changed", (info) => {
+        applyOrcaTypography(info);
+        onChange2?.();
+      });
+    }).catch(() => {
+    });
+  }
+  const html = document.documentElement;
+  let last2 = `${html.className}|${html.getAttribute("style") ?? ""}`;
+  let applying = false;
+  new MutationObserver(() => {
+    if (applying) return;
+    const next = `${html.className}|${html.getAttribute("style") ?? ""}`;
+    if (next === last2) return;
+    last2 = next;
+    applying = true;
+    try {
+      void syncOrcaTypography().then(notify);
+    } finally {
+      applying = false;
+    }
+  }).observe(html, { attributes: true, attributeFilter: ["class", "style"] });
+}
 var dark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
 var theme2 = EditorView.theme({
   "&": {
     height: "100%",
     color: "var(--orca-foreground)",
     backgroundColor: "var(--orca-background)",
-    fontSize: "12px"
+    fontFamily: "var(--db-font-mono)",
+    fontSize: "var(--db-editor-font-size, var(--db-font-size))",
+    fontWeight: "var(--db-editor-font-weight, normal)",
+    fontVariantLigatures: "var(--db-editor-font-ligatures, normal)"
   },
-  ".cm-scroller": { fontFamily: "var(--orca-font-mono)", lineHeight: "1.55", overflow: "auto" },
+  ".cm-scroller": { fontFamily: "inherit", lineHeight: "var(--db-editor-line-height, 1.55)", overflow: "auto" },
   ".cm-content": { padding: "8px 0", caretColor: "var(--orca-primary)" },
   ".cm-gutters": {
     backgroundColor: "var(--orca-muted)",
@@ -22558,20 +22633,7 @@ function attr(value) {
 function uid(prefix = "id") {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}-${Date.now().toString(36)}`;
 }
-var requestWorkspaceId = null;
-function setRequestWorkspaceId(id) {
-  requestWorkspaceId = id || null;
-}
 function request(name2, ...args) {
-  if (requestWorkspaceId) {
-    const first = args[0];
-    if (args.length === 0) {
-      return orca.plugin.request(name2, { workspaceId: requestWorkspaceId });
-    }
-    if (first && typeof first === "object" && !Array.isArray(first)) {
-      return orca.plugin.request(name2, { ...first, workspaceId: requestWorkspaceId });
-    }
-  }
   return orca.plugin.request(name2, ...args);
 }
 function toast(message2, tone = "info") {
@@ -22790,8 +22852,7 @@ var state = {
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
-  pinnedDatabases: /* @__PURE__ */ new Set(),
-  workspaceId: ""
+  pinnedDatabases: /* @__PURE__ */ new Set()
 };
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
@@ -22800,6 +22861,7 @@ var pendingWorkbench = null;
 var saveTimer = 0;
 var confirmAction = null;
 var uiReady = false;
+var frameWorkspaceId = "";
 var lastIntentId = "";
 var queuedIntents = [];
 function q(id) {
@@ -22884,12 +22946,14 @@ async function readWorkspaceId() {
   return "";
 }
 async function boot() {
+  watchOrcaTypography();
   renderShell();
   bindEvents();
   state.editorMode = Boolean(orca.document);
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
   orca.on("theme", () => {
+    void syncOrcaTypography();
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
     renderAll();
   });
@@ -22902,32 +22966,10 @@ async function boot() {
     state.pinnedDatabases = new Set(keys);
     renderSidebar();
   });
-  state.workspaceId = await readWorkspaceId();
-  setRequestWorkspaceId(state.workspaceId);
+  frameWorkspaceId = await readWorkspaceId();
   if (IS_NAVIGATOR) {
     orca.on("workspace.changed", ({ context }) => {
-      const nextId = context?.workspaceId ?? "";
-      if (nextId && nextId !== state.workspaceId) {
-        state.workspaceId = nextId;
-        setRequestWorkspaceId(nextId);
-        state.connections = [];
-        state.activeId = null;
-        state.schemas = [];
-        state.activeSchema = "";
-        state.tables = [];
-        state.objects = { procedures: [], functions: [], triggers: [], events: [] };
-        state.tableDetails = {};
-        state.tableDetailsLoading = /* @__PURE__ */ new Set();
-        state.tableDetailsErrors = {};
-        state.pinnedDatabases = /* @__PURE__ */ new Set();
-        state.selectedTable = null;
-        state.history = [];
-        void (async () => {
-          await loadPinnedDatabases();
-          await loadConnections();
-          renderAll();
-        })();
-      }
+      frameWorkspaceId = context?.workspaceId ?? "";
     });
     await loadPinnedDatabases();
     await loadConnections();
@@ -22936,7 +22978,7 @@ async function boot() {
   }
   orca.plugin.on("db.openIntent", (intent) => {
     if (!intent?.id) return;
-    if (intent.workspaceId && state.workspaceId && intent.workspaceId !== state.workspaceId) return;
+    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return;
     if (!uiReady) {
       queuedIntents.push(intent);
       return;

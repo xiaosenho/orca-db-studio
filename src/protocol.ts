@@ -203,7 +203,7 @@ declare module 'orca' {
       output: SchemaResponse | { ok: false; error: string }
     }
     'db.query': {
-      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number; workspaceId?: string }
+      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number }
       output: QueryResponse
     }
     'db.table': {

@@ -1,9 +1,9 @@
 // DB Studio workbench: one HTML/JS app for the sidebar panel and the .dbstudio editor tab.
 // All database access goes through orca.plugin.request to the trusted worker.
 import './styles.css'
-import { createEditor, type EditorHandle } from './editor'
+import { createEditor, syncOrcaTypography, watchOrcaTypography, type EditorHandle } from './editor'
 import {
-  attr, copyText, esc, parseFilter, request, saveFile, setRequestWorkspaceId, shapeResult, toast, uid,
+  attr, copyText, esc, parseFilter, request, saveFile, shapeResult, toast, uid,
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
@@ -95,7 +95,6 @@ type State = {
   tableDetailsLoading: Set<string>
   tableDetailsErrors: Record<string, string>
   pinnedDatabases: Set<string>
-  workspaceId: string
 }
 
 type WorkbenchFile = {
@@ -127,7 +126,7 @@ const state: State = {
   splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
-  pinnedDatabases: new Set(), workspaceId: ''
+  pinnedDatabases: new Set()
 }
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
@@ -137,6 +136,7 @@ let pendingWorkbench: WorkbenchFile | null = null
 let saveTimer = 0
 let confirmAction: (() => void) | null = null
 let uiReady = false
+let frameWorkspaceId = ''
 let lastIntentId = ''
 const queuedIntents: WorkbenchOpenIntent[] = []
 
@@ -237,12 +237,14 @@ async function readWorkspaceId(): Promise<string> {
 }
 
 async function boot(): Promise<void> {
+  watchOrcaTypography()
   renderShell()
   bindEvents()
   state.editorMode = Boolean(orca.document)
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true
   applyLayout()
   orca.on('theme', () => {
+    void syncOrcaTypography()
     q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
     renderAll()
   })
@@ -256,33 +258,11 @@ async function boot(): Promise<void> {
     renderSidebar()
   })
 
-  state.workspaceId = await readWorkspaceId()
-  setRequestWorkspaceId(state.workspaceId)
+  frameWorkspaceId = await readWorkspaceId()
 
   if (IS_NAVIGATOR) {
     orca.on('workspace.changed', ({ context }) => {
-      const nextId = context?.workspaceId ?? ''
-      if (nextId && nextId !== state.workspaceId) {
-        state.workspaceId = nextId
-        setRequestWorkspaceId(nextId)
-        state.connections = []
-        state.activeId = null
-        state.schemas = []
-        state.activeSchema = ''
-        state.tables = []
-        state.objects = { procedures: [], functions: [], triggers: [], events: [] }
-        state.tableDetails = {}
-        state.tableDetailsLoading = new Set()
-        state.tableDetailsErrors = {}
-        state.pinnedDatabases = new Set()
-        state.selectedTable = null
-        state.history = []
-        void (async () => {
-          await loadPinnedDatabases()
-          await loadConnections()
-          renderAll()
-        })()
-      }
+      frameWorkspaceId = context?.workspaceId ?? ''
     })
     await loadPinnedDatabases()
     await loadConnections()
@@ -292,7 +272,7 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('db.openIntent', (intent) => {
     if (!intent?.id) return
-    if (intent.workspaceId && state.workspaceId && intent.workspaceId !== state.workspaceId) return
+    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return
     if (!uiReady) { queuedIntents.push(intent); return }
     void applyOpenIntent(intent)
     void request('db.ackOpenIntent', { id: intent.id })

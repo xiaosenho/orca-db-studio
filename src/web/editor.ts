@@ -16,6 +16,91 @@ import { autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } 
 import { tags } from '@lezer/highlight'
 import type { Engine } from '../protocol'
 
+export type OrcaTypography = {
+  fontFamily: string
+  cssFontFamily: string
+  fontSize: number
+  fontWeight: string
+  lineHeight: number
+  fontLigatures: boolean
+  wordWrap: 'on' | 'off'
+  minimap: boolean
+}
+
+const FALLBACK_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
+const FALLBACK_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace'
+
+function setVar(root: HTMLElement, name: string, value: string): void {
+  if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
+}
+
+/** Mirrors Orca's theme font stacks and editor typography (zoom included) into CSS variables. */
+export function applyOrcaTypography(typography?: Partial<OrcaTypography> | null): void {
+  const root = document.documentElement
+  const computed = getComputedStyle(root)
+  const sans = computed.getPropertyValue('--orca-font-sans').trim()
+  const mono = computed.getPropertyValue('--orca-font-mono').trim()
+  const family = typography?.cssFontFamily?.trim() || typography?.fontFamily?.trim()
+  setVar(root, '--db-font-sans', sans || FALLBACK_SANS)
+  setVar(root, '--db-font-mono', family || mono || FALLBACK_MONO)
+  if (!typography) return
+
+  const size = Number(typography.fontSize)
+  if (Number.isFinite(size) && size >= 8 && size <= 32) {
+    const px = `${size}px`
+    setVar(root, '--db-font-size', px)
+    setVar(root, '--db-editor-font-size', px)
+  }
+  if (family) setVar(root, '--db-editor-font-family', family)
+  if (typography.fontWeight) setVar(root, '--db-editor-font-weight', typography.fontWeight)
+  const lineHeight = Number(typography.lineHeight)
+  if (Number.isFinite(lineHeight) && lineHeight > 0) {
+    setVar(root, '--db-editor-line-height', lineHeight > 5 ? `${lineHeight}px` : String(lineHeight))
+  }
+  if (typeof typography.fontLigatures === 'boolean') {
+    setVar(root, '--db-editor-font-ligatures', typography.fontLigatures ? 'normal' : 'none')
+  }
+}
+
+export async function syncOrcaTypography(): Promise<void> {
+  if (typeof orca !== 'undefined' && orca.host?.has?.('editor.readTypography')) {
+    try {
+      const info = await orca.host.call('editor.readTypography', undefined)
+      applyOrcaTypography(info)
+      return
+    } catch { /* fall back to the injected --orca-* CSS variables */ }
+  }
+  applyOrcaTypography()
+}
+
+/** Keeps the UI and SQL editor in sync with Orca's font and theme changes. */
+export function watchOrcaTypography(onChange?: () => void): void {
+  const notify = () => {
+    applyOrcaTypography()
+    onChange?.()
+  }
+  void syncOrcaTypography().then(notify)
+  if (typeof orca !== 'undefined' && orca.host?.has?.('events.subscribe')) {
+    void orca.host.call('events.subscribe', { event: 'editor.typography.changed' }).then(() => {
+      orca.on('editor.typography.changed', (info) => {
+        applyOrcaTypography(info)
+        onChange?.()
+      })
+    }).catch(() => { /* older hosts only emit theme */ })
+  }
+  const html = document.documentElement
+  let last = `${html.className}|${html.getAttribute('style') ?? ''}`
+  let applying = false
+  new MutationObserver(() => {
+    if (applying) return
+    const next = `${html.className}|${html.getAttribute('style') ?? ''}`
+    if (next === last) return
+    last = next
+    applying = true
+    try { void syncOrcaTypography().then(notify) } finally { applying = false }
+  }).observe(html, { attributes: true, attributeFilter: ['class', 'style'] })
+}
+
 const dark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
 
 const theme = EditorView.theme({
@@ -23,9 +108,12 @@ const theme = EditorView.theme({
     height: '100%',
     color: 'var(--orca-foreground)',
     backgroundColor: 'var(--orca-background)',
-    fontSize: '12px'
+    fontFamily: 'var(--db-font-mono)',
+    fontSize: 'var(--db-editor-font-size, var(--db-font-size))',
+    fontWeight: 'var(--db-editor-font-weight, normal)',
+    fontVariantLigatures: 'var(--db-editor-font-ligatures, normal)'
   },
-  '.cm-scroller': { fontFamily: 'var(--orca-font-mono)', lineHeight: '1.55', overflow: 'auto' },
+  '.cm-scroller': { fontFamily: 'inherit', lineHeight: 'var(--db-editor-line-height, 1.55)', overflow: 'auto' },
   '.cm-content': { padding: '8px 0', caretColor: 'var(--orca-primary)' },
   '.cm-gutters': {
     backgroundColor: 'var(--orca-muted)',
