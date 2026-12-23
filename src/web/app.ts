@@ -95,8 +95,6 @@ type State = {
   tableDetailsLoading: Set<string>
   tableDetailsErrors: Record<string, string>
   pinnedDatabases: Set<string>
-  splitTabId: string | null
-  splitRatio: number
 }
 
 type WorkbenchFile = {
@@ -113,8 +111,6 @@ type WorkbenchFile = {
     filters?: Record<string, string>
   }>
   activeTabId: string | null
-  splitTabId?: string | null
-  splitRatio?: number
   rowLimit?: number
 }
 
@@ -130,7 +126,7 @@ const state: State = {
   splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
-  pinnedDatabases: new Set(), splitTabId: null, splitRatio: 0.5
+  pinnedDatabases: new Set()
 }
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
@@ -222,8 +218,6 @@ function workbenchFile(): WorkbenchFile {
       filters: tab.filters
     })),
     activeTabId: state.activeTabId,
-    splitTabId: state.splitTabId,
-    splitRatio: state.splitRatio,
     rowLimit: state.rowLimit
   }
 }
@@ -378,7 +372,6 @@ async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
   if (intent.kind === 'query') {
     const tab = newQuery(intent.sql || 'SELECT 1;')
     if (intent.sql) { tab.title = '查询'; renderTabs(); renderPane() }
-    splitTab(tab.id)
     return
   }
   if (intent.kind === 'table') {
@@ -395,10 +388,7 @@ async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
       state.tableDetailsLoading = new Set()
       state.tableDetailsErrors = {}
     }
-    const before = new Set(state.tabs.map((tab) => tab.id))
     openTable(intent.schema, intent.table)
-    const opened = state.tabs.find((tab) => !before.has(tab.id))
-    if (opened) splitTab(opened.id)
     return
   }
   if (intent.kind === 'ddl') {
@@ -451,8 +441,6 @@ function mergeWorkbench(_base: WorkbenchFile, outside: WorkbenchFile, mine: Work
     version: 1,
     tabs: [...byId.values()],
     activeTabId: mine.activeTabId ?? outside.activeTabId,
-    splitTabId: mine.splitTabId ?? outside.splitTabId,
-    splitRatio: mine.splitRatio ?? outside.splitRatio,
     rowLimit: mine.rowLimit ?? outside.rowLimit
   }
 }
@@ -489,14 +477,6 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
   state.activeTabId = file.activeTabId && state.tabs.some((tab) => tab.id === file.activeTabId)
     ? file.activeTabId
     : (state.tabs[0]?.id ?? null)
-  const splitId = file.splitTabId
-  state.splitTabId = splitId && splitId !== state.activeTabId && state.tabs.some((tab) => tab.id === splitId)
-    ? splitId
-    : null
-  if (!state.splitTabId && state.activeTabId === state.tabs[0]?.id && state.tabs.length > 1) {
-    state.activeTabId = state.tabs[state.tabs.length - 1].id
-  }
-  state.splitRatio = Math.max(0.25, Math.min(0.75, file.splitRatio ?? 0.5))
   if (file.rowLimit) state.rowLimit = file.rowLimit
 }
 
@@ -754,43 +734,18 @@ function closeTab(id: string): void {
   const handle = editors.get(id)
   if (handle) { handle.destroy(); editors.delete(id) }
   state.tabs = state.tabs.filter((tab) => tab.id !== id)
-  if (state.splitTabId === id) state.splitTabId = null
-  if (state.activeTabId === id || state.activeTabId === state.splitTabId) {
-    const remaining = state.tabs.filter((tab) => tab.id !== state.splitTabId)
-    state.activeTabId = remaining[remaining.length - 1]?.id ?? state.tabs[0]?.id ?? null
-  }
+  if (state.activeTabId === id) state.activeTabId = state.tabs[state.tabs.length - 1]?.id ?? null
   persistNow()
   renderAll()
 }
 
 function selectTab(id: string): void {
-  if (id === state.splitTabId) {
-    persistNow()
-    renderTabs()
-    focusEditor(id)
-    return
-  }
   state.activeTabId = id
   persistNow()
   renderPane()
   renderStatus()
   renderTabs()
   focusEditor(id)
-}
-
-/** Opens (or moves) a tab into the right split pane so queries and data can sit side by side. */
-function splitTab(id: string): void {
-  if (state.splitTabId === id) {
-    state.splitTabId = null
-  } else {
-    state.splitTabId = id
-    const left = state.tabs.filter((tab) => tab.id !== id)
-    if (state.activeTabId === id || !left.some((tab) => tab.id === state.activeTabId)) {
-      state.activeTabId = left[left.length - 1]?.id ?? null
-    }
-  }
-  persistNow()
-  renderAll()
 }
 
 function focusEditor(id: string): void {
@@ -1380,75 +1335,40 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
     </div>`
 }
 
-function tabHtml(tab: Tab, inSplit: boolean): string {
-  return `
-    <div class="tab ${tab.id === (inSplit ? state.splitTabId : state.activeTabId) ? 'active' : ''}"
-         data-act="select-tab" data-id="${attr(tab.id)}" data-pane="${inSplit ? 'right' : 'left'}">
-      <span class="tab-icon">${tab.kind === 'query' ? '⌘' : '▤'}</span>
-      <span class="tab-title">${esc(tab.title)}</span>
-      ${tab.kind === 'table' && tab.drafts.size > 0 ? '<span class="dirty-dot" title="有未提交更改"></span>' : ''}
-      <button class="tab-split" data-act="split-tab" data-id="${attr(tab.id)}"
-              title="${inSplit ? '移回左侧' : '在拆分窗格中打开'}">${inSplit ? '⤡' : '⧉'}</button>
-      <button class="tab-close" data-act="close-tab" data-id="${attr(tab.id)}" title="关闭">×</button>
-    </div>`
-}
-
-function applySplitLayout(): void {
-  const leftWidth = `${Math.round(state.splitRatio * 1000) / 10}%`
-  document.querySelectorAll('.tabbar-row.left, .pane-col.left').forEach((el) => {
-    (el as HTMLElement).style.width = leftWidth
-  })
-  editors.forEach((handle) => handle.view.requestMeasure())
-}
-
 function renderTabs(): void {
-  const split = state.splitTabId ? state.tabs.find((tab) => tab.id === state.splitTabId) : undefined
-  const leftTabs = state.tabs.filter((tab) => tab.id !== state.splitTabId)
   q('tabbar').innerHTML = `
-    <div class="tabbar-row left" data-pane="left">
-      <div class="tabs">${leftTabs.map((tab) => tabHtml(tab, false)).join('')}</div>
-      <button class="tab-plus" data-act="new-query" title="新建查询">＋</button>
-    </div>
-    <div class="splitter-split" id="splitter-split" title="拖动调整拆分窗格宽度"></div>
-    <div class="tabbar-row right ${split ? 'has-tab' : ''}" data-pane="right">
-      ${split ? `<div class="tabs">${tabHtml(split, true)}</div>` : '<span class="split-placeholder">拆分窗格 · 点击标签上的 ⧉ 在此打开</span>'}
-    </div>`
-  applySplitLayout()
+    <div class="tabs">${state.tabs.map((tab) => `
+      <div class="tab ${tab.id === state.activeTabId ? 'active' : ''}" data-act="select-tab" data-id="${attr(tab.id)}">
+        <span class="tab-icon">${tab.kind === 'query' ? '⌘' : '▤'}</span>
+        <span class="tab-title">${esc(tab.title)}</span>
+        ${tab.kind === 'table' && (tab.drafts.size > 0) ? '<span class="dirty-dot" title="有未提交更改"></span>' : ''}
+        <button class="tab-close" data-act="close-tab" data-id="${attr(tab.id)}" title="关闭">×</button>
+      </div>`).join('')}</div>
+    <button class="tab-plus" data-act="new-query" title="新建查询">＋</button>`
 }
 
 function renderPane(): void {
-  const split = state.splitTabId ? state.tabs.find((tab) => tab.id === state.splitTabId) : undefined
-  const panes = q('panes')
-  panes.classList.toggle('split', Boolean(split))
-  panes.innerHTML = split
-    ? `<div class="pane-col left" data-pane="left">${paneHtml(state.activeTabId, 'cm-host-left')}</div>
-       <div class="pane-col right" data-pane="right">${paneHtml(split.id, 'cm-host-right')}</div>`
-    : `<div class="pane-col left single" data-pane="left">${paneHtml(state.activeTabId, 'cm-host-left')}</div>`
-  const leftTab = state.tabs.find((tab) => tab.id === state.activeTabId)
-  if (leftTab?.kind === 'query') mountEditor(leftTab, 'cm-host-left')
-  if (split?.kind === 'query') mountEditor(split, 'cm-host-right')
-  applySplitLayout()
-  renderStatus()
-}
-
-function paneHtml(tabId: string | null, hostId: string): string {
-  const tab = tabId ? state.tabs.find((item) => item.id === tabId) : undefined
+  const pane = q('panes')
+  const tab = activeTab()
   if (!tab) {
-    return `
+    pane.innerHTML = `
       <div class="welcome">
         <div class="welcome-title">DB Studio 工作台</div>
-        <div class="welcome-sub">新建查询编写 SQL，或从左侧连接树点「数据 / 查询」在右侧拆分窗格打开。</div>
+        <div class="welcome-sub">新建查询编写 SQL，或从左侧连接树双击一张表开始浏览数据。</div>
         <div class="welcome-actions">
           <button class="primary-btn" data-act="new-query">＋ 新建查询</button>
           <button class="tool-btn" data-act="new-connection">新建连接</button>
         </div>
       </div>`
+    renderStatus()
+    return
   }
+
   if (tab.kind === 'query') {
     const connection = connectionFor(tab)
     const querySchemas = tab.schemas?.length ? tab.schemas : state.schemas
     const selectedSchema = tab.schema || state.activeSchema
-    return `
+    pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
           <div class="pane-bar">
@@ -1466,10 +1386,10 @@ function paneHtml(tabId: string | null, hostId: string): string {
               ${[50, 200, 500, 1000].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? 'selected' : ''}>${limit} 行</option>`).join('')}
             </select>
           </div>
-          <div class="cm-host" id="${hostId}"></div>
+          <div class="cm-host" id="cm-host"></div>
           ${tab.error ? `<div class="inline-error">${esc(tab.error)}</div>` : ''}
         </div>
-        <div class="splitter-h" title="拖动调整结果区高度"></div>
+        <div class="splitter-h" id="splitter-h" title="拖动调整结果区高度"></div>
         <div class="result-section">
           <div class="result-bar">
             <span class="result-label">结果</span>
@@ -1480,23 +1400,27 @@ function paneHtml(tabId: string | null, hostId: string): string {
           ${tab.result ? gridHtml(tab, false) : '<div class="grid-empty">运行查询以查看结果</div>'}
         </div>
       </div>`
+    mountEditor(tab)
+    renderStatus()
+    return
   }
-  const conn = connectionFor(tab)
+
+  const connection = connectionFor(tab)
   const canEdit = editable(tab)
   const pk = pkColumns(tab)
-  return `
+  pane.innerHTML = `
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
-        ${conn?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
-        ${conn?.production ? '<span class="badge prod">生产</span>' : ''}
+        ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
+        ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
         ${canEdit ? '<span class="pane-hint">双击单元格编辑</span>' : ''}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">刷新</button>
         <button class="mini-btn" data-act="open-ddl">DDL</button>
         <button class="mini-btn" data-act="export">导出</button>
       </div>
-      ${!canEdit ? `<div class="notice-bar">${conn?.readOnly ? '只读连接：已禁用编辑。' : pk.length ? '' : '该表没有主键，已禁用编辑以避免误写。'}</div>` : ''}
+      ${!canEdit ? `<div class="notice-bar">${connection?.readOnly ? '只读连接：已禁用编辑。' : pk.length ? '' : '该表没有主键，已禁用编辑以避免误写。'}</div>` : ''}
       <div class="result-section table-result">
         ${tab.result ? gridHtml(tab, canEdit) : '<div class="grid-empty">加载中…</div>'}
       </div>
@@ -1516,10 +1440,11 @@ function paneHtml(tabId: string | null, hostId: string): string {
         </label>
       </div>
     </div>`
+  renderStatus()
 }
 
-function mountEditor(tab: QueryTab, hostId = 'cm-host-left'): void {
-  const host = q(hostId)
+function mountEditor(tab: QueryTab): void {
+  const host = q('cm-host')
   const engine = connectionFor(tab)?.engine ?? 'sqlite'
   const tables = tab.tables?.length ? tab.tables : (tab.schema === state.activeSchema ? state.tables : [])
   const namespace = tablesToNamespace(tables)
@@ -1832,7 +1757,6 @@ function onClick(event: MouseEvent): void {
       break
     case 'close-tab': closeTab(id); break
     case 'select-tab': selectTab(id); break
-    case 'split-tab': if (id) splitTab(id); break
     case 'refresh': void loadConnections(state.activeSchema); break
     case 'refresh-table': if (tableTab) void loadTable(tableTab, 0); break
     case 'open-table': {
@@ -2332,24 +2256,7 @@ function onMouseDown(event: MouseEvent): void {
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
   }
-  if (target.id === 'splitter-split') {
-    event.preventDefault()
-    const startX = event.clientX
-    const start = state.splitRatio
-    const move = (e: MouseEvent) => {
-      const rect = (document.getElementById('body') as HTMLElement).getBoundingClientRect()
-      state.splitRatio = Math.max(0.25, Math.min(0.75, start + (e.clientX - startX) / rect.width))
-      applySplitLayout()
-    }
-    const up = () => {
-      window.removeEventListener('mousemove', move)
-      window.removeEventListener('mouseup', up)
-      persistNow()
-    }
-    window.addEventListener('mousemove', move)
-    window.addEventListener('mouseup', up)
-  }
-  if (target.classList.contains('splitter-h')) {
+  if (target.id === 'splitter-h') {
     event.preventDefault()
     const section = target.parentElement as HTMLElement
     const rect = section.getBoundingClientRect()

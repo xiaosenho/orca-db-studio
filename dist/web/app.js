@@ -22852,9 +22852,7 @@ var state = {
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
-  pinnedDatabases: /* @__PURE__ */ new Set(),
-  splitTabId: null,
-  splitRatio: 0.5
+  pinnedDatabases: /* @__PURE__ */ new Set()
 };
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
@@ -22933,8 +22931,6 @@ function workbenchFile() {
       filters: tab.filters
     })),
     activeTabId: state.activeTabId,
-    splitTabId: state.splitTabId,
-    splitRatio: state.splitRatio,
     rowLimit: state.rowLimit
   };
 }
@@ -23082,7 +23078,6 @@ async function handleOpenIntent(intent) {
       renderTabs();
       renderPane();
     }
-    splitTab(tab.id);
     return;
   }
   if (intent.kind === "table") {
@@ -23099,10 +23094,7 @@ async function handleOpenIntent(intent) {
       state.tableDetailsLoading = /* @__PURE__ */ new Set();
       state.tableDetailsErrors = {};
     }
-    const before = new Set(state.tabs.map((tab) => tab.id));
     openTable(intent.schema, intent.table);
-    const opened = state.tabs.find((tab) => !before.has(tab.id));
-    if (opened) splitTab(opened.id);
     return;
   }
   if (intent.kind === "ddl") {
@@ -23176,12 +23168,6 @@ function applyWorkbenchFile(file) {
     };
   });
   state.activeTabId = file.activeTabId && state.tabs.some((tab) => tab.id === file.activeTabId) ? file.activeTabId : state.tabs[0]?.id ?? null;
-  const splitId = file.splitTabId;
-  state.splitTabId = splitId && splitId !== state.activeTabId && state.tabs.some((tab) => tab.id === splitId) ? splitId : null;
-  if (!state.splitTabId && state.activeTabId === state.tabs[0]?.id && state.tabs.length > 1) {
-    state.activeTabId = state.tabs[state.tabs.length - 1].id;
-  }
-  state.splitRatio = Math.max(0.25, Math.min(0.75, file.splitRatio ?? 0.5));
   if (file.rowLimit) state.rowLimit = file.rowLimit;
 }
 async function loadConnections(schema) {
@@ -23454,40 +23440,17 @@ function closeTab(id) {
     editors.delete(id);
   }
   state.tabs = state.tabs.filter((tab) => tab.id !== id);
-  if (state.splitTabId === id) state.splitTabId = null;
-  if (state.activeTabId === id || state.activeTabId === state.splitTabId) {
-    const remaining = state.tabs.filter((tab) => tab.id !== state.splitTabId);
-    state.activeTabId = remaining[remaining.length - 1]?.id ?? state.tabs[0]?.id ?? null;
-  }
+  if (state.activeTabId === id) state.activeTabId = state.tabs[state.tabs.length - 1]?.id ?? null;
   persistNow();
   renderAll();
 }
 function selectTab(id) {
-  if (id === state.splitTabId) {
-    persistNow();
-    renderTabs();
-    focusEditor(id);
-    return;
-  }
   state.activeTabId = id;
   persistNow();
   renderPane();
   renderStatus();
   renderTabs();
   focusEditor(id);
-}
-function splitTab(id) {
-  if (state.splitTabId === id) {
-    state.splitTabId = null;
-  } else {
-    state.splitTabId = id;
-    const left = state.tabs.filter((tab) => tab.id !== id);
-    if (state.activeTabId === id || !left.some((tab) => tab.id === state.activeTabId)) {
-      state.activeTabId = left[left.length - 1]?.id ?? null;
-    }
-  }
-  persistNow();
-  renderAll();
 }
 function focusEditor(id) {
   const handle = editors.get(id);
@@ -24041,69 +24004,38 @@ function renderConnection(connection, term) {
       ${open ? schemaRows : ""}
     </div>`;
 }
-function tabHtml(tab, inSplit) {
-  return `
-    <div class="tab ${tab.id === (inSplit ? state.splitTabId : state.activeTabId) ? "active" : ""}"
-         data-act="select-tab" data-id="${attr(tab.id)}" data-pane="${inSplit ? "right" : "left"}">
-      <span class="tab-icon">${tab.kind === "query" ? "\u2318" : "\u25A4"}</span>
-      <span class="tab-title">${esc(tab.title)}</span>
-      ${tab.kind === "table" && tab.drafts.size > 0 ? '<span class="dirty-dot" title="\u6709\u672A\u63D0\u4EA4\u66F4\u6539"></span>' : ""}
-      <button class="tab-split" data-act="split-tab" data-id="${attr(tab.id)}"
-              title="${inSplit ? "\u79FB\u56DE\u5DE6\u4FA7" : "\u5728\u62C6\u5206\u7A97\u683C\u4E2D\u6253\u5F00"}">${inSplit ? "\u2921" : "\u29C9"}</button>
-      <button class="tab-close" data-act="close-tab" data-id="${attr(tab.id)}" title="\u5173\u95ED">\xD7</button>
-    </div>`;
-}
-function applySplitLayout() {
-  const leftWidth = `${Math.round(state.splitRatio * 1e3) / 10}%`;
-  document.querySelectorAll(".tabbar-row.left, .pane-col.left").forEach((el) => {
-    el.style.width = leftWidth;
-  });
-  editors.forEach((handle) => handle.view.requestMeasure());
-}
 function renderTabs() {
-  const split = state.splitTabId ? state.tabs.find((tab) => tab.id === state.splitTabId) : void 0;
-  const leftTabs = state.tabs.filter((tab) => tab.id !== state.splitTabId);
   q("tabbar").innerHTML = `
-    <div class="tabbar-row left" data-pane="left">
-      <div class="tabs">${leftTabs.map((tab) => tabHtml(tab, false)).join("")}</div>
-      <button class="tab-plus" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2">\uFF0B</button>
-    </div>
-    <div class="splitter-split" id="splitter-split" title="\u62D6\u52A8\u8C03\u6574\u62C6\u5206\u7A97\u683C\u5BBD\u5EA6"></div>
-    <div class="tabbar-row right ${split ? "has-tab" : ""}" data-pane="right">
-      ${split ? `<div class="tabs">${tabHtml(split, true)}</div>` : '<span class="split-placeholder">\u62C6\u5206\u7A97\u683C \xB7 \u70B9\u51FB\u6807\u7B7E\u4E0A\u7684 \u29C9 \u5728\u6B64\u6253\u5F00</span>'}
-    </div>`;
-  applySplitLayout();
+    <div class="tabs">${state.tabs.map((tab) => `
+      <div class="tab ${tab.id === state.activeTabId ? "active" : ""}" data-act="select-tab" data-id="${attr(tab.id)}">
+        <span class="tab-icon">${tab.kind === "query" ? "\u2318" : "\u25A4"}</span>
+        <span class="tab-title">${esc(tab.title)}</span>
+        ${tab.kind === "table" && tab.drafts.size > 0 ? '<span class="dirty-dot" title="\u6709\u672A\u63D0\u4EA4\u66F4\u6539"></span>' : ""}
+        <button class="tab-close" data-act="close-tab" data-id="${attr(tab.id)}" title="\u5173\u95ED">\xD7</button>
+      </div>`).join("")}</div>
+    <button class="tab-plus" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2">\uFF0B</button>`;
 }
 function renderPane() {
-  const split = state.splitTabId ? state.tabs.find((tab) => tab.id === state.splitTabId) : void 0;
-  const panes = q("panes");
-  panes.classList.toggle("split", Boolean(split));
-  panes.innerHTML = split ? `<div class="pane-col left" data-pane="left">${paneHtml(state.activeTabId, "cm-host-left")}</div>
-       <div class="pane-col right" data-pane="right">${paneHtml(split.id, "cm-host-right")}</div>` : `<div class="pane-col left single" data-pane="left">${paneHtml(state.activeTabId, "cm-host-left")}</div>`;
-  const leftTab = state.tabs.find((tab) => tab.id === state.activeTabId);
-  if (leftTab?.kind === "query") mountEditor(leftTab, "cm-host-left");
-  if (split?.kind === "query") mountEditor(split, "cm-host-right");
-  applySplitLayout();
-  renderStatus();
-}
-function paneHtml(tabId, hostId) {
-  const tab = tabId ? state.tabs.find((item) => item.id === tabId) : void 0;
+  const pane = q("panes");
+  const tab = activeTab();
   if (!tab) {
-    return `
+    pane.innerHTML = `
       <div class="welcome">
         <div class="welcome-title">DB Studio \u5DE5\u4F5C\u53F0</div>
-        <div class="welcome-sub">\u65B0\u5EFA\u67E5\u8BE2\u7F16\u5199 SQL\uFF0C\u6216\u4ECE\u5DE6\u4FA7\u8FDE\u63A5\u6811\u70B9\u300C\u6570\u636E / \u67E5\u8BE2\u300D\u5728\u53F3\u4FA7\u62C6\u5206\u7A97\u683C\u6253\u5F00\u3002</div>
+        <div class="welcome-sub">\u65B0\u5EFA\u67E5\u8BE2\u7F16\u5199 SQL\uFF0C\u6216\u4ECE\u5DE6\u4FA7\u8FDE\u63A5\u6811\u53CC\u51FB\u4E00\u5F20\u8868\u5F00\u59CB\u6D4F\u89C8\u6570\u636E\u3002</div>
         <div class="welcome-actions">
           <button class="primary-btn" data-act="new-query">\uFF0B \u65B0\u5EFA\u67E5\u8BE2</button>
           <button class="tool-btn" data-act="new-connection">\u65B0\u5EFA\u8FDE\u63A5</button>
         </div>
       </div>`;
+    renderStatus();
+    return;
   }
   if (tab.kind === "query") {
-    const connection = connectionFor(tab);
+    const connection2 = connectionFor(tab);
     const querySchemas = tab.schemas?.length ? tab.schemas : state.schemas;
     const selectedSchema = tab.schema || state.activeSchema;
-    return `
+    pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
           <div class="pane-bar">
@@ -24112,7 +24044,7 @@ function paneHtml(tabId, hostId) {
             <span class="pane-spacer"></span>
             <select class="mini-select query-conn-select" data-act="set-query-connection" title="\u67E5\u8BE2\u8FDE\u63A5">
               ${state.connections.map((item) => `<option value="${attr(item.id)}" ${item.id === tab.connectionId ? "selected" : ""}>${esc(item.name)}</option>`).join("")}
-              ${!connection ? '<option value="" selected>\u672A\u8FDE\u63A5</option>' : ""}
+              ${!connection2 ? '<option value="" selected>\u672A\u8FDE\u63A5</option>' : ""}
             </select>
             <select class="mini-select query-schema-select" data-act="set-query-schema" title="\u67E5\u8BE2\u6570\u636E\u5E93 / Schema">
               ${querySchemas.map((name2) => `<option value="${attr(name2)}" ${name2 === selectedSchema ? "selected" : ""}>${esc(name2)}</option>`).join("")}
@@ -24121,10 +24053,10 @@ function paneHtml(tabId, hostId) {
               ${[50, 200, 500, 1e3].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? "selected" : ""}>${limit} \u884C</option>`).join("")}
             </select>
           </div>
-          <div class="cm-host" id="${hostId}"></div>
+          <div class="cm-host" id="cm-host"></div>
           ${tab.error ? `<div class="inline-error">${esc(tab.error)}</div>` : ""}
         </div>
-        <div class="splitter-h" title="\u62D6\u52A8\u8C03\u6574\u7ED3\u679C\u533A\u9AD8\u5EA6"></div>
+        <div class="splitter-h" id="splitter-h" title="\u62D6\u52A8\u8C03\u6574\u7ED3\u679C\u533A\u9AD8\u5EA6"></div>
         <div class="result-section">
           <div class="result-bar">
             <span class="result-label">\u7ED3\u679C</span>
@@ -24135,23 +24067,26 @@ function paneHtml(tabId, hostId) {
           ${tab.result ? gridHtml(tab, false) : '<div class="grid-empty">\u8FD0\u884C\u67E5\u8BE2\u4EE5\u67E5\u770B\u7ED3\u679C</div>'}
         </div>
       </div>`;
+    mountEditor(tab);
+    renderStatus();
+    return;
   }
-  const conn = connectionFor(tab);
+  const connection = connectionFor(tab);
   const canEdit = editable2(tab);
   const pk = pkColumns(tab);
-  return `
+  pane.innerHTML = `
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
-        ${conn?.readOnly ? '<span class="badge ro">\u53EA\u8BFB\u8FDE\u63A5</span>' : ""}
-        ${conn?.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
+        ${connection?.readOnly ? '<span class="badge ro">\u53EA\u8BFB\u8FDE\u63A5</span>' : ""}
+        ${connection?.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
         ${canEdit ? '<span class="pane-hint">\u53CC\u51FB\u5355\u5143\u683C\u7F16\u8F91</span>' : ""}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">\u5237\u65B0</button>
         <button class="mini-btn" data-act="open-ddl">DDL</button>
         <button class="mini-btn" data-act="export">\u5BFC\u51FA</button>
       </div>
-      ${!canEdit ? `<div class="notice-bar">${conn?.readOnly ? "\u53EA\u8BFB\u8FDE\u63A5\uFF1A\u5DF2\u7981\u7528\u7F16\u8F91\u3002" : pk.length ? "" : "\u8BE5\u8868\u6CA1\u6709\u4E3B\u952E\uFF0C\u5DF2\u7981\u7528\u7F16\u8F91\u4EE5\u907F\u514D\u8BEF\u5199\u3002"}</div>` : ""}
+      ${!canEdit ? `<div class="notice-bar">${connection?.readOnly ? "\u53EA\u8BFB\u8FDE\u63A5\uFF1A\u5DF2\u7981\u7528\u7F16\u8F91\u3002" : pk.length ? "" : "\u8BE5\u8868\u6CA1\u6709\u4E3B\u952E\uFF0C\u5DF2\u7981\u7528\u7F16\u8F91\u4EE5\u907F\u514D\u8BEF\u5199\u3002"}</div>` : ""}
       <div class="result-section table-result">
         ${tab.result ? gridHtml(tab, canEdit) : '<div class="grid-empty">\u52A0\u8F7D\u4E2D\u2026</div>'}
       </div>
@@ -24171,9 +24106,10 @@ function paneHtml(tabId, hostId) {
         </label>
       </div>
     </div>`;
+  renderStatus();
 }
-function mountEditor(tab, hostId = "cm-host-left") {
-  const host = q(hostId);
+function mountEditor(tab) {
+  const host = q("cm-host");
   const engine = connectionFor(tab)?.engine ?? "sqlite";
   const tables = tab.tables?.length ? tab.tables : tab.schema === state.activeSchema ? state.tables : [];
   const namespace = tablesToNamespace(tables);
@@ -24486,9 +24422,6 @@ function onClick(event) {
       break;
     case "select-tab":
       selectTab(id);
-      break;
-    case "split-tab":
-      if (id) splitTab(id);
       break;
     case "refresh":
       void loadConnections(state.activeSchema);
@@ -25012,24 +24945,7 @@ function onMouseDown(event) {
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
   }
-  if (target.id === "splitter-split") {
-    event.preventDefault();
-    const startX = event.clientX;
-    const start = state.splitRatio;
-    const move = (e) => {
-      const rect = document.getElementById("body").getBoundingClientRect();
-      state.splitRatio = Math.max(0.25, Math.min(0.75, start + (e.clientX - startX) / rect.width));
-      applySplitLayout();
-    };
-    const up = () => {
-      window.removeEventListener("mousemove", move);
-      window.removeEventListener("mouseup", up);
-      persistNow();
-    };
-    window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", up);
-  }
-  if (target.classList.contains("splitter-h")) {
+  if (target.id === "splitter-h") {
     event.preventDefault();
     const section = target.parentElement;
     const rect = section.getBoundingClientRect();
