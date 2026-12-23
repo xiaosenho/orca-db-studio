@@ -44,6 +44,7 @@ type BaseTab = {
   sort: SortSpec[]
   filters: Record<string, string>
   running: boolean
+  loadId: number
   selected: { row: number; col: number } | null
 }
 type QueryTab = BaseTab & { kind: 'query'; sql: string; schema: string; schemas: string[]; tables: TableInfo[] }
@@ -88,6 +89,7 @@ type State = {
   splitPane: number
   dialog: Dialog | null
   busy: boolean
+  bootLoading: string | null
   editorMode: boolean
   selectedTable: { schema: string; table: string; connectionId: string | null } | null
   objects: SchemaObjects
@@ -123,7 +125,7 @@ const state: State = {
   connections: [], activeId: null, rowLimit: 200,
   schemas: [], activeSchema: '', tables: [], tabs: [], activeTabId: null,
   history: [], expanded: new Set(), search: '', sidebarCollapsed: false,
-  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, editorMode: false, selectedTable: null,
+  splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, bootLoading: null, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
   pinnedDatabases: new Set()
@@ -169,6 +171,38 @@ function tableKey(schema: string, name: string): string {
 function sortIndicator(sort: SortSpec[], column: string): string {
   const found = sort.find((item) => item.column === column)
   return found ? (found.dir === 'asc' ? '▲' : '▼') : ''
+}
+
+function loadingHtml(label: string, detail?: string): string {
+  return `
+    <div class="loading-state" role="status" aria-live="polite">
+      <div class="loading-spinner" aria-hidden="true"></div>
+      <div class="loading-copy">
+        <div class="loading-label">${esc(label)}</div>
+        ${detail ? `<div class="loading-detail">${esc(detail)}</div>` : ''}
+      </div>
+      <div class="loading-skeleton" aria-hidden="true">
+        <div class="loading-skeleton-row"></div><div class="loading-skeleton-row"></div>
+        <div class="loading-skeleton-row"></div><div class="loading-skeleton-row"></div>
+        <div class="loading-skeleton-row"></div>
+      </div>
+    </div>`
+}
+
+function tableLoadingLabel(schema: string, table: string): string {
+  return `正在加载 ${schema}.${table} 的数据…`
+}
+
+function tabLoadingLabel(tab: Tab): string {
+  return tab.kind === 'table'
+    ? tableLoadingLabel(tab.schema, tab.table)
+    : '正在执行查询…'
+}
+
+function intentLoadingLabel(intent: WorkbenchOpenIntent): string {
+  if (intent.kind === 'table') return tableLoadingLabel(intent.schema, intent.table)
+  if (intent.kind === 'ddl') return `正在加载 ${intent.schema}.${intent.table} 的 DDL…`
+  return '正在初始化工作台…'
 }
 
 function draftFrom(meta: ConnectionMeta): FormDraft {
@@ -243,6 +277,11 @@ async function boot(): Promise<void> {
   state.editorMode = Boolean(orca.document)
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true
   applyLayout()
+  // Paint the central loading state immediately so the workbench is never blank
+  // while the worker, connections, schema and saved tabs are coming up.
+  state.busy = true
+  state.bootLoading = '正在初始化工作台…'
+  renderAll()
   orca.on('theme', () => {
     void syncOrcaTypography()
     q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
@@ -251,16 +290,31 @@ async function boot(): Promise<void> {
   orca.plugin.on('db.changed', ({ connections, activeId }) => {
     state.connections = connections
     state.activeId = activeId
-    void loadSchema()
+    // Boot's loadConnections() already loads the schema; avoid a duplicate burst.
+    if (uiReady) void loadSchema()
   })
   orca.plugin.on('db.pinnedDatabases', ({ keys }) => {
     state.pinnedDatabases = new Set(keys)
     renderSidebar()
   })
 
+  orca.plugin.on('db.openIntent', (intent) => {
+    if (IS_NAVIGATOR || !intent?.id) return
+    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return
+    if (!uiReady) {
+      queuedIntents.push(intent)
+      state.bootLoading = intentLoadingLabel(intent)
+      renderPane()
+      return
+    }
+    void applyOpenIntent(intent)
+    void request('db.ackOpenIntent', { id: intent.id, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
+  })
+
   frameWorkspaceId = await readWorkspaceId()
 
   if (IS_NAVIGATOR) {
+    state.bootLoading = null
     orca.on('workspace.changed', ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? ''
     })
@@ -270,13 +324,15 @@ async function boot(): Promise<void> {
     return
   }
 
-  orca.plugin.on('db.openIntent', (intent) => {
-    if (!intent?.id) return
-    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return
-    if (!uiReady) { queuedIntents.push(intent); return }
-    void applyOpenIntent(intent)
-    void request('db.ackOpenIntent', { id: intent.id })
-  })
+  // Peek the queued intent early so the first paint already names the target table.
+  let bootIntent: WorkbenchOpenIntent | null = null
+  try {
+    bootIntent = await request('db.takeOpenIntent', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
+  } catch { /* intent is best-effort */ }
+  if (bootIntent) {
+    state.bootLoading = intentLoadingLabel(bootIntent)
+    renderPane()
+  }
 
   await loadPinnedDatabases()
   await loadConnections()
@@ -288,7 +344,7 @@ async function boot(): Promise<void> {
   // workbench.dbstudio dirty or asks to save on close.
   let savedFile: WorkbenchFile | null = null
   try {
-    const answer = await request('db.workbench.load')
+    const answer = await request('db.workbench.load', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
     if (answer.file) savedFile = normalizeWorkbench(answer.file)
   } catch { /* fresh workspace */ }
   if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === 'function') {
@@ -307,7 +363,7 @@ async function boot(): Promise<void> {
     saveTimer = window.setTimeout(() => {
       const next = pendingWorkbench
       pendingWorkbench = null
-      if (next) void request('db.workbench.save', { file: next as unknown }).catch(() => {})
+      if (next) void request('db.workbench.save', { file: next as unknown, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) }).catch(() => {})
     }, 250)
   }
   applyWorkbenchFile(initialFile)
@@ -321,27 +377,23 @@ async function boot(): Promise<void> {
     if (!pendingWorkbench) return
     const file = pendingWorkbench
     pendingWorkbench = null
-    void request('db.workbench.save', { file: file as unknown }).catch(() => {})
+    void request('db.workbench.save', { file: file as unknown, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) }).catch(() => {})
   })
 
   uiReady = true
   try {
-    const pending = await request('db.takeOpenIntent')
+    const pending = bootIntent ?? await request('db.takeOpenIntent', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
     if (pending) await applyOpenIntent(pending)
   } catch { /* intent is best-effort */ }
   for (const intent of queuedIntents.splice(0)) {
     await applyOpenIntent(intent)
-    void request('db.ackOpenIntent', { id: intent.id })
+    void request('db.ackOpenIntent', { id: intent.id, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
   }
 
+  state.bootLoading = null
+  state.busy = false
   if (state.tabs.length === 0) newQuery()
   renderAll()
-  // Fallback in case a worker post raced with this editor frame: drain queued intents.
-  window.setInterval(() => {
-    void request('db.takeOpenIntent').then((intent) => {
-      if (intent) void applyOpenIntent(intent)
-    }).catch(() => {})
-  }, 1200)
 }
 
 function openInWorkbench(intent: WorkbenchIntent): void {
@@ -364,6 +416,12 @@ async function applyOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
 
 async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
   const targetConnection = intent.connectionId ?? state.activeId
+  if (intent.kind === 'table') {
+    // Create the table tab and its loading state before any slow worker round-trip.
+    const tab = openTable(intent.schema, intent.table, targetConnection, false)
+    void loadIntentTable(tab)
+    return
+  }
   if (intent.connectionId && intent.connectionId !== state.activeId) {
     state.activeId = intent.connectionId
     await request('db.connections.active', { id: intent.connectionId })
@@ -374,11 +432,24 @@ async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
     if (intent.sql) { tab.title = '查询'; renderTabs(); renderPane() }
     return
   }
-  if (intent.kind === 'table') {
-    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: targetConnection }
-    const found = state.tables.some((table) => table.schema === intent.schema && table.name === intent.table)
-    if (!found) {
-      const answer = await request('db.schema', { connectionId: targetConnection, schema: intent.schema })
+  if (intent.kind === 'ddl') {
+    openDdlDialog(targetConnection, intent.schema, intent.table)
+  }
+}
+
+async function loadIntentTable(tab: TableTab): Promise<void> {
+  tab.running = true
+  tab.error = null
+  renderPane()
+  try {
+    if (tab.connectionId && tab.connectionId !== state.activeId) {
+      state.activeId = tab.connectionId
+      await request('db.connections.active', { id: tab.connectionId })
+      await loadConnections()
+    }
+    const info = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table)
+    if (!info) {
+      const answer = await request('db.schema', { connectionId: tab.connectionId, schema: tab.schema })
       if (!answer.ok) throw new Error(answer.error)
       state.schemas = answer.schemas
       state.activeSchema = answer.activeSchema
@@ -387,12 +458,17 @@ async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
       state.tableDetails = {}
       state.tableDetailsLoading = new Set()
       state.tableDetailsErrors = {}
+      renderSidebar()
+      const next = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table)
+      if (next) tab.columns = next.columns
     }
-    openTable(intent.schema, intent.table)
-    return
-  }
-  if (intent.kind === 'ddl') {
-    openDdlDialog(targetConnection, intent.schema, intent.table)
+    await loadTable(tab, tab.offset)
+  } catch (error) {
+    tab.error = message(error)
+    tab.running = false
+    renderPane()
+    renderStatus()
+    toast(message(error), 'error')
   }
 }
 
@@ -458,6 +534,7 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
       sort: saved.sort ?? [],
       filters: saved.filters ?? {},
       running: false,
+      loadId: 0,
       selected: null
     }
     if (saved.kind === 'query') {
@@ -586,6 +663,7 @@ function filtersFor(tab: Tab): FilterSpec[] {
 }
 
 async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
+  const loadId = ++tab.loadId
   tab.offset = offset
   tab.running = true
   renderPane()
@@ -599,6 +677,7 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
       sort: tab.sort,
       filters: filtersFor(tab)
     })
+    if (tab.loadId !== loadId) return
     if (answer.ok) {
       tab.result = answer.result
       tab.error = null
@@ -612,6 +691,7 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
       tab.error = answer.error
     }
   } catch (error) {
+    if (tab.loadId !== loadId) return
     tab.error = message(error)
   }
   tab.running = false
@@ -661,6 +741,7 @@ async function runQuery(tab: QueryTab): Promise<void> {
     if (from !== to) sql = tab.sql.slice(from, to)
   }
   if (!sql.trim()) { toast('请输入 SQL 语句', 'error'); return }
+  const loadId = ++tab.loadId
   tab.running = true
   tab.error = null
   renderPane()
@@ -669,6 +750,7 @@ async function runQuery(tab: QueryTab): Promise<void> {
     const answer = await request('db.query', {
       connectionId: tab.connectionId, sql, ...(querySchema ? { schema: querySchema } : {}), limit: state.rowLimit
     })
+    if (tab.loadId !== loadId) return
     if (answer.ok) {
       tab.result = answer.result
       tab.error = null
@@ -678,6 +760,7 @@ async function runQuery(tab: QueryTab): Promise<void> {
     }
     await loadHistory()
   } catch (error) {
+    if (tab.loadId !== loadId) return
     tab.error = message(error)
   }
   tab.running = false
@@ -693,7 +776,7 @@ function newQuery(sql = 'SELECT 1;'): QueryTab {
   const tab: QueryTab = {
     id: uid('q'), kind: 'query', title: '查询', connectionId: state.activeId,
     sql, schema, schemas: [...state.schemas], tables: schema === state.activeSchema ? [...state.tables] : [],
-    result: null, error: null, sort: [], filters: {}, running: false, selected: null
+    result: null, error: null, sort: [], filters: {}, running: false, loadId: 0, selected: null
   }
   state.tabs.push(tab)
   state.activeTabId = tab.id
@@ -703,23 +786,23 @@ function newQuery(sql = 'SELECT 1;'): QueryTab {
   return tab
 }
 
-function openTable(schema: string, name: string): void {
+function openTable(schema: string, name: string, connectionId: string | null = state.activeId, startLoad = true): TableTab {
   const info = state.tables.find((table) => table.schema === schema && table.name === name)
-  if (!info) return
-  state.selectedTable = { schema, table: name, connectionId: state.activeId }
+  state.selectedTable = { schema, table: name, connectionId }
   const table: TableTab = {
-    id: uid('t'), kind: 'table', title: name, connectionId: state.activeId,
-    schema, table: name, columns: info.columns, result: null, error: null,
+    id: uid('t'), kind: 'table', title: name, connectionId,
+    schema, table: name, columns: info?.columns ?? [], result: null, error: null,
     sort: [], filters: {}, offset: 0, pageSize: 100,
     drafts: new Map(), deleted: new Set(), nextTemp: 1,
-    running: false, selected: null
+    running: startLoad, loadId: 0, selected: null
   }
   state.tabs.push(table)
   state.activeTabId = table.id
   persistNow()
   collapseDrawerIfNarrow()
   renderAll()
-  void loadTable(table, 0)
+  if (startLoad) void loadTable(table, 0)
+  return table
 }
 
 /** On narrow screens the connection tree is an overlay; close it after navigation. */
@@ -1351,6 +1434,11 @@ function renderPane(): void {
   const pane = q('panes')
   const tab = activeTab()
   if (!tab) {
+    if (state.bootLoading) {
+      pane.innerHTML = loadingHtml(state.bootLoading)
+      renderStatus()
+      return
+    }
     pane.innerHTML = `
       <div class="welcome">
         <div class="welcome-title">DB Studio 工作台</div>
@@ -1397,7 +1485,7 @@ function renderPane(): void {
             <span class="pane-spacer"></span>
             <button class="mini-btn" data-act="export">导出</button>
           </div>
-          ${tab.result ? gridHtml(tab, false) : '<div class="grid-empty">运行查询以查看结果</div>'}
+          ${tab.running ? loadingHtml(tabLoadingLabel(tab)) : tab.result ? gridHtml(tab, false) : '<div class="grid-empty">运行查询以查看结果</div>'}
         </div>
       </div>`
     mountEditor(tab)
@@ -1422,7 +1510,7 @@ function renderPane(): void {
       </div>
       ${!canEdit ? `<div class="notice-bar">${connection?.readOnly ? '只读连接：已禁用编辑。' : pk.length ? '' : '该表没有主键，已禁用编辑以避免误写。'}</div>` : ''}
       <div class="result-section table-result">
-        ${tab.result ? gridHtml(tab, canEdit) : '<div class="grid-empty">加载中…</div>'}
+        ${gridHtml(tab, canEdit)}
       </div>
       <div class="table-actions">
         <button class="mini-btn" data-act="add-row" ${canEdit ? '' : 'disabled'}>＋ 新增行</button>
@@ -1467,7 +1555,11 @@ function mountEditor(tab: QueryTab): void {
 
 function gridHtml(tab: Tab, canEdit: boolean): string {
   const result = tab.result
-  if (!result) return '<div class="grid-empty">无数据</div>'
+  if (!result) {
+    if (tab.running) return loadingHtml(tabLoadingLabel(tab))
+    if (tab.error) return `<div class="grid-empty grid-error">${esc(tab.error)}</div>`
+    return '<div class="grid-empty">无数据</div>'
+  }
   const types = result.columnTypes ?? []
   const columnInfos = new Map(tab.kind === 'table' ? tab.columns.map((column) => [column.name, column]) : [])
   const baseRow = tab.kind === 'table' ? tab.offset : 0
@@ -2375,6 +2467,7 @@ async function runTransfer(tab: TableTab, dialog: Extract<Dialog, { kind: 'trans
 
 boot().catch((error) => {
   state.busy = false
+  state.bootLoading = null
   if (state.tabs.length === 0) newQuery()
   renderAll()
   toast(`初始化失败：${message(error)}`, 'error')

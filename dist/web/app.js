@@ -1,4 +1,4 @@
-// node_modules/@marijn/find-cluster-break/src/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -72,7 +72,7 @@ function codePointSize(code) {
   return code < 65536 ? 1 : 2;
 }
 
-// node_modules/@codemirror/state/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/state/dist/index.js
 var Text = class _Text {
   /**
   Get the line description around the given position.
@@ -3484,7 +3484,7 @@ function findColumn(string2, col, tabSize, strict) {
   return strict === true ? -1 : string2.length;
 }
 
-// node_modules/style-mod/src/style-mod.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/style-mod/src/style-mod.js
 var C = "\u037C";
 var COUNT = typeof Symbol == "undefined" ? "__" + C : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -3642,7 +3642,7 @@ var StyleSet = class {
   }
 };
 
-// node_modules/w3c-keyname/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/w3c-keyname/index.js
 var base = {
   8: "Backspace",
   9: "Tab",
@@ -3748,7 +3748,7 @@ function keyName(event) {
   return name2;
 }
 
-// node_modules/@codemirror/view/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : { userAgent: "", vendor: "", platform: "" };
 var doc = typeof document != "undefined" ? document : { documentElement: { style: {} } };
 var ie_edge = /* @__PURE__ */ /Edge\/(\d+)/.exec(nav.userAgent);
@@ -13665,7 +13665,7 @@ function highlightActiveLineGutter() {
   return activeLineGutterHighlighter;
 }
 
-// node_modules/@lezer/common/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/common/dist/index.js
 var DefaultBufferLength = 1024;
 var nextPropID = 0;
 var Range2 = class {
@@ -15304,7 +15304,7 @@ var StringInput = class {
 };
 var stoppedInner = new NodeProp({ perNode: true });
 
-// node_modules/@lezer/highlight/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 var Tag = class _Tag {
   /**
@@ -16028,7 +16028,7 @@ var classHighlighter = tagHighlighter([
   { tag: tags.punctuation, class: "tok-punctuation" }
 ]);
 
-// node_modules/@codemirror/language/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/language/dist/index.js
 var _a;
 var languageDataProp = /* @__PURE__ */ new NodeProp();
 function defineLanguageFacet(baseData) {
@@ -17252,7 +17252,7 @@ var marks = {
   auto: /* @__PURE__ */ Decoration.mark({ class: "cm-iso", inclusive: true, attributes: { dir: "auto" }, bidiIsolate: null })
 };
 
-// node_modules/@codemirror/commands/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/commands/dist/index.js
 var toggleComment = (target) => {
   let { state: state2 } = target, line = state2.doc.lineAt(state2.selection.main.from), config2 = getConfig(target.state, line.from);
   return config2.line ? toggleLineComment(target) : config2.block ? toggleBlockCommentByLine(target) : false;
@@ -18347,7 +18347,7 @@ var defaultKeymap = /* @__PURE__ */ [
 ].concat(standardKeymap);
 var indentWithTab = { key: "Tab", run: indentMore, shift: indentLess };
 
-// node_modules/@lezer/lr/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/lr/dist/index.js
 var Stack = class _Stack {
   /**
   @internal
@@ -20112,7 +20112,7 @@ function getSpecializer(spec) {
   return spec.get;
 }
 
-// node_modules/@codemirror/autocomplete/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/autocomplete/dist/index.js
 var CompletionContext = class {
   /**
   Create a new completion context. (Mostly useful for testing
@@ -21710,7 +21710,7 @@ var completionKeymap = [
 ];
 var completionKeymapExt = /* @__PURE__ */ Prec.highest(/* @__PURE__ */ keymap.computeN([completionConfig], (state2) => state2.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
 
-// node_modules/@codemirror/lang-sql/dist/index.js
+// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/lang-sql/dist/index.js
 var whitespace = 36;
 var LineComment = 1;
 var BlockComment = 2;
@@ -22846,6 +22846,7 @@ var state = {
   splitPane: 0.42,
   dialog: null,
   busy: false,
+  bootLoading: null,
   editorMode: false,
   selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
@@ -22887,6 +22888,32 @@ function tableKey(schema, name2) {
 function sortIndicator(sort, column) {
   const found = sort.find((item) => item.column === column);
   return found ? found.dir === "asc" ? "\u25B2" : "\u25BC" : "";
+}
+function loadingHtml(label, detail) {
+  return `
+    <div class="loading-state" role="status" aria-live="polite">
+      <div class="loading-spinner" aria-hidden="true"></div>
+      <div class="loading-copy">
+        <div class="loading-label">${esc(label)}</div>
+        ${detail ? `<div class="loading-detail">${esc(detail)}</div>` : ""}
+      </div>
+      <div class="loading-skeleton" aria-hidden="true">
+        <div class="loading-skeleton-row"></div><div class="loading-skeleton-row"></div>
+        <div class="loading-skeleton-row"></div><div class="loading-skeleton-row"></div>
+        <div class="loading-skeleton-row"></div>
+      </div>
+    </div>`;
+}
+function tableLoadingLabel(schema, table) {
+  return `\u6B63\u5728\u52A0\u8F7D ${schema}.${table} \u7684\u6570\u636E\u2026`;
+}
+function tabLoadingLabel(tab) {
+  return tab.kind === "table" ? tableLoadingLabel(tab.schema, tab.table) : "\u6B63\u5728\u6267\u884C\u67E5\u8BE2\u2026";
+}
+function intentLoadingLabel(intent) {
+  if (intent.kind === "table") return tableLoadingLabel(intent.schema, intent.table);
+  if (intent.kind === "ddl") return `\u6B63\u5728\u52A0\u8F7D ${intent.schema}.${intent.table} \u7684 DDL\u2026`;
+  return "\u6B63\u5728\u521D\u59CB\u5316\u5DE5\u4F5C\u53F0\u2026";
 }
 function draftFrom(meta2) {
   return {
@@ -22952,6 +22979,9 @@ async function boot() {
   state.editorMode = Boolean(orca.document);
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
+  state.busy = true;
+  state.bootLoading = "\u6B63\u5728\u521D\u59CB\u5316\u5DE5\u4F5C\u53F0\u2026";
+  renderAll();
   orca.on("theme", () => {
     void syncOrcaTypography();
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
@@ -22960,14 +22990,27 @@ async function boot() {
   orca.plugin.on("db.changed", ({ connections, activeId }) => {
     state.connections = connections;
     state.activeId = activeId;
-    void loadSchema();
+    if (uiReady) void loadSchema();
   });
   orca.plugin.on("db.pinnedDatabases", ({ keys }) => {
     state.pinnedDatabases = new Set(keys);
     renderSidebar();
   });
+  orca.plugin.on("db.openIntent", (intent) => {
+    if (IS_NAVIGATOR || !intent?.id) return;
+    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return;
+    if (!uiReady) {
+      queuedIntents.push(intent);
+      state.bootLoading = intentLoadingLabel(intent);
+      renderPane();
+      return;
+    }
+    void applyOpenIntent(intent);
+    void request("db.ackOpenIntent", { id: intent.id, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
+  });
   frameWorkspaceId = await readWorkspaceId();
   if (IS_NAVIGATOR) {
+    state.bootLoading = null;
     orca.on("workspace.changed", ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? "";
     });
@@ -22976,23 +23019,22 @@ async function boot() {
     renderAll();
     return;
   }
-  orca.plugin.on("db.openIntent", (intent) => {
-    if (!intent?.id) return;
-    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return;
-    if (!uiReady) {
-      queuedIntents.push(intent);
-      return;
-    }
-    void applyOpenIntent(intent);
-    void request("db.ackOpenIntent", { id: intent.id });
-  });
+  let bootIntent = null;
+  try {
+    bootIntent = await request("db.takeOpenIntent", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
+  } catch {
+  }
+  if (bootIntent) {
+    state.bootLoading = intentLoadingLabel(bootIntent);
+    renderPane();
+  }
   await loadPinnedDatabases();
   await loadConnections();
   const editorDocument = orca.document ?? null;
   await loadHistory();
   let savedFile = null;
   try {
-    const answer = await request("db.workbench.load");
+    const answer = await request("db.workbench.load", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
     if (answer.file) savedFile = normalizeWorkbench(answer.file);
   } catch {
   }
@@ -23013,7 +23055,7 @@ async function boot() {
     saveTimer = window.setTimeout(() => {
       const next = pendingWorkbench;
       pendingWorkbench = null;
-      if (next) void request("db.workbench.save", { file: next }).catch(() => {
+      if (next) void request("db.workbench.save", { file: next, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).catch(() => {
       });
     }, 250);
   };
@@ -23028,27 +23070,23 @@ async function boot() {
     if (!pendingWorkbench) return;
     const file = pendingWorkbench;
     pendingWorkbench = null;
-    void request("db.workbench.save", { file }).catch(() => {
+    void request("db.workbench.save", { file, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).catch(() => {
     });
   });
   uiReady = true;
   try {
-    const pending = await request("db.takeOpenIntent");
+    const pending = bootIntent ?? await request("db.takeOpenIntent", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
     if (pending) await applyOpenIntent(pending);
   } catch {
   }
   for (const intent of queuedIntents.splice(0)) {
     await applyOpenIntent(intent);
-    void request("db.ackOpenIntent", { id: intent.id });
+    void request("db.ackOpenIntent", { id: intent.id, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
   }
+  state.bootLoading = null;
+  state.busy = false;
   if (state.tabs.length === 0) newQuery();
   renderAll();
-  window.setInterval(() => {
-    void request("db.takeOpenIntent").then((intent) => {
-      if (intent) void applyOpenIntent(intent);
-    }).catch(() => {
-    });
-  }, 1200);
 }
 function openInWorkbench(intent) {
   request("db.openWorkbench", { intent }).then((answer) => {
@@ -23066,6 +23104,11 @@ async function applyOpenIntent(intent) {
 }
 async function handleOpenIntent(intent) {
   const targetConnection = intent.connectionId ?? state.activeId;
+  if (intent.kind === "table") {
+    const tab = openTable(intent.schema, intent.table, targetConnection, false);
+    void loadIntentTable(tab);
+    return;
+  }
   if (intent.connectionId && intent.connectionId !== state.activeId) {
     state.activeId = intent.connectionId;
     await request("db.connections.active", { id: intent.connectionId });
@@ -23080,11 +23123,23 @@ async function handleOpenIntent(intent) {
     }
     return;
   }
-  if (intent.kind === "table") {
-    state.selectedTable = { schema: intent.schema, table: intent.table, connectionId: targetConnection };
-    const found = state.tables.some((table) => table.schema === intent.schema && table.name === intent.table);
-    if (!found) {
-      const answer = await request("db.schema", { connectionId: targetConnection, schema: intent.schema });
+  if (intent.kind === "ddl") {
+    openDdlDialog(targetConnection, intent.schema, intent.table);
+  }
+}
+async function loadIntentTable(tab) {
+  tab.running = true;
+  tab.error = null;
+  renderPane();
+  try {
+    if (tab.connectionId && tab.connectionId !== state.activeId) {
+      state.activeId = tab.connectionId;
+      await request("db.connections.active", { id: tab.connectionId });
+      await loadConnections();
+    }
+    const info = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
+    if (!info) {
+      const answer = await request("db.schema", { connectionId: tab.connectionId, schema: tab.schema });
       if (!answer.ok) throw new Error(answer.error);
       state.schemas = answer.schemas;
       state.activeSchema = answer.activeSchema;
@@ -23093,12 +23148,17 @@ async function handleOpenIntent(intent) {
       state.tableDetails = {};
       state.tableDetailsLoading = /* @__PURE__ */ new Set();
       state.tableDetailsErrors = {};
+      renderSidebar();
+      const next = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
+      if (next) tab.columns = next.columns;
     }
-    openTable(intent.schema, intent.table);
-    return;
-  }
-  if (intent.kind === "ddl") {
-    openDdlDialog(targetConnection, intent.schema, intent.table);
+    await loadTable(tab, tab.offset);
+  } catch (error) {
+    tab.error = message(error);
+    tab.running = false;
+    renderPane();
+    renderStatus();
+    toast(message(error), "error");
   }
 }
 function openDdlDialog(connectionId, schema, table) {
@@ -23144,6 +23204,7 @@ function applyWorkbenchFile(file) {
       sort: saved.sort ?? [],
       filters: saved.filters ?? {},
       running: false,
+      loadId: 0,
       selected: null
     };
     if (saved.kind === "query") {
@@ -23265,6 +23326,7 @@ function filtersFor(tab) {
   return Object.entries(tab.filters).map(([column, value]) => parseFilter(value, column)).filter((filter) => filter !== null);
 }
 async function loadTable(tab, offset = tab.offset) {
+  const loadId = ++tab.loadId;
   tab.offset = offset;
   tab.running = true;
   renderPane();
@@ -23278,6 +23340,7 @@ async function loadTable(tab, offset = tab.offset) {
       sort: tab.sort,
       filters: filtersFor(tab)
     });
+    if (tab.loadId !== loadId) return;
     if (answer.ok) {
       tab.result = answer.result;
       tab.error = null;
@@ -23291,6 +23354,7 @@ async function loadTable(tab, offset = tab.offset) {
       tab.error = answer.error;
     }
   } catch (error) {
+    if (tab.loadId !== loadId) return;
     tab.error = message(error);
   }
   tab.running = false;
@@ -23344,6 +23408,7 @@ async function runQuery(tab) {
     toast("\u8BF7\u8F93\u5165 SQL \u8BED\u53E5", "error");
     return;
   }
+  const loadId = ++tab.loadId;
   tab.running = true;
   tab.error = null;
   renderPane();
@@ -23355,6 +23420,7 @@ async function runQuery(tab) {
       ...querySchema ? { schema: querySchema } : {},
       limit: state.rowLimit
     });
+    if (tab.loadId !== loadId) return;
     if (answer.ok) {
       tab.result = answer.result;
       tab.error = null;
@@ -23364,6 +23430,7 @@ async function runQuery(tab) {
     }
     await loadHistory();
   } catch (error) {
+    if (tab.loadId !== loadId) return;
     tab.error = message(error);
   }
   tab.running = false;
@@ -23387,6 +23454,7 @@ function newQuery(sql2 = "SELECT 1;") {
     sort: [],
     filters: {},
     running: false,
+    loadId: 0,
     selected: null
   };
   state.tabs.push(tab);
@@ -23396,18 +23464,17 @@ function newQuery(sql2 = "SELECT 1;") {
   focusEditor(tab.id);
   return tab;
 }
-function openTable(schema, name2) {
+function openTable(schema, name2, connectionId = state.activeId, startLoad = true) {
   const info = state.tables.find((table2) => table2.schema === schema && table2.name === name2);
-  if (!info) return;
-  state.selectedTable = { schema, table: name2, connectionId: state.activeId };
+  state.selectedTable = { schema, table: name2, connectionId };
   const table = {
     id: uid("t"),
     kind: "table",
     title: name2,
-    connectionId: state.activeId,
+    connectionId,
     schema,
     table: name2,
-    columns: info.columns,
+    columns: info?.columns ?? [],
     result: null,
     error: null,
     sort: [],
@@ -23417,7 +23484,8 @@ function openTable(schema, name2) {
     drafts: /* @__PURE__ */ new Map(),
     deleted: /* @__PURE__ */ new Set(),
     nextTemp: 1,
-    running: false,
+    running: startLoad,
+    loadId: 0,
     selected: null
   };
   state.tabs.push(table);
@@ -23425,7 +23493,8 @@ function openTable(schema, name2) {
   persistNow();
   collapseDrawerIfNarrow();
   renderAll();
-  void loadTable(table, 0);
+  if (startLoad) void loadTable(table, 0);
+  return table;
 }
 function collapseDrawerIfNarrow() {
   if (window.innerWidth < 620) {
@@ -24019,6 +24088,11 @@ function renderPane() {
   const pane = q("panes");
   const tab = activeTab();
   if (!tab) {
+    if (state.bootLoading) {
+      pane.innerHTML = loadingHtml(state.bootLoading);
+      renderStatus();
+      return;
+    }
     pane.innerHTML = `
       <div class="welcome">
         <div class="welcome-title">DB Studio \u5DE5\u4F5C\u53F0</div>
@@ -24064,7 +24138,7 @@ function renderPane() {
             <span class="pane-spacer"></span>
             <button class="mini-btn" data-act="export">\u5BFC\u51FA</button>
           </div>
-          ${tab.result ? gridHtml(tab, false) : '<div class="grid-empty">\u8FD0\u884C\u67E5\u8BE2\u4EE5\u67E5\u770B\u7ED3\u679C</div>'}
+          ${tab.running ? loadingHtml(tabLoadingLabel(tab)) : tab.result ? gridHtml(tab, false) : '<div class="grid-empty">\u8FD0\u884C\u67E5\u8BE2\u4EE5\u67E5\u770B\u7ED3\u679C</div>'}
         </div>
       </div>`;
     mountEditor(tab);
@@ -24088,7 +24162,7 @@ function renderPane() {
       </div>
       ${!canEdit ? `<div class="notice-bar">${connection?.readOnly ? "\u53EA\u8BFB\u8FDE\u63A5\uFF1A\u5DF2\u7981\u7528\u7F16\u8F91\u3002" : pk.length ? "" : "\u8BE5\u8868\u6CA1\u6709\u4E3B\u952E\uFF0C\u5DF2\u7981\u7528\u7F16\u8F91\u4EE5\u907F\u514D\u8BEF\u5199\u3002"}</div>` : ""}
       <div class="result-section table-result">
-        ${tab.result ? gridHtml(tab, canEdit) : '<div class="grid-empty">\u52A0\u8F7D\u4E2D\u2026</div>'}
+        ${gridHtml(tab, canEdit)}
       </div>
       <div class="table-actions">
         <button class="mini-btn" data-act="add-row" ${canEdit ? "" : "disabled"}>\uFF0B \u65B0\u589E\u884C</button>
@@ -24135,7 +24209,11 @@ function mountEditor(tab) {
 }
 function gridHtml(tab, canEdit) {
   const result = tab.result;
-  if (!result) return '<div class="grid-empty">\u65E0\u6570\u636E</div>';
+  if (!result) {
+    if (tab.running) return loadingHtml(tabLoadingLabel(tab));
+    if (tab.error) return `<div class="grid-empty grid-error">${esc(tab.error)}</div>`;
+    return '<div class="grid-empty">\u65E0\u6570\u636E</div>';
+  }
   const types2 = result.columnTypes ?? [];
   const columnInfos = new Map(tab.kind === "table" ? tab.columns.map((column) => [column.name, column]) : []);
   const baseRow = tab.kind === "table" ? tab.offset : 0;
@@ -25086,6 +25164,7 @@ async function runTransfer(tab, dialog) {
 }
 boot().catch((error) => {
   state.busy = false;
+  state.bootLoading = null;
   if (state.tabs.length === 0) newQuery();
   renderAll();
   toast(`\u521D\u59CB\u5316\u5931\u8D25\uFF1A${message(error)}`, "error");

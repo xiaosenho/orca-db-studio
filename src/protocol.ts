@@ -231,7 +231,7 @@ declare module 'orca' {
       output: OpenWorkbenchResponse
     }
     'db.takeOpenIntent': {
-      input?: { workspaceId?: string }
+      input: { workspaceId?: string } | undefined
       output: WorkbenchOpenIntent | null
     }
     'db.ackOpenIntent': {
@@ -246,7 +246,7 @@ declare module 'orca' {
       output: { entries: QueryHistoryEntry[] }
     }
     'db.workbench.load': {
-      input?: { workspaceId?: string }
+      input: { workspaceId?: string } | undefined
       output: { file: unknown }
     }
     'db.workbench.save': {
