@@ -9,7 +9,10 @@ import {
   ccloudEnvs,
   ccloudQuery,
   clearCCloudConfigCache,
+  clearCCloudObserveCache,
+  discoverCCloudRuntimeDependencies,
   extractRepoTableNames,
+  getCachedCCloudObserveDeps,
   mapCCloudConfig,
   readCCloudConfig,
   runCCloudCli,
@@ -526,11 +529,17 @@ async function ccloudConfigForOpenedProject(
     scanLocalConfigClues(project.path).catch(() => [])
   ])
   const probedMatches = probedMatchesCache.get(repoKey)
+  const runtimeDeps = getCachedCCloudObserveDeps(project.path)
   const { environments, appNames, resources, recommended, others } = buildCCloudEnvironmentGroups(
     config,
     project.name,
     project.path,
-    { history, configClues, ...(probedMatches ? { probedMatches } : {}) }
+    {
+      history,
+      configClues,
+      ...(probedMatches ? { probedMatches } : {}),
+      ...(runtimeDeps.length ? { runtimeDeps } : {})
+    }
   )
   const env = selectDefaultCCloudEnv(resources, branch)
   const group = environments.find((entry) => entry.env === env)
@@ -904,6 +913,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     await pool.evict(id)
     dropTableCache(id)
     const result = await store.delete(id)
+    // Clean stale per-connection UI preferences (active schema & pinned databases).
+    try {
+      const rawSchemas = await orca.storage.get(ACTIVE_SCHEMAS_KEY)
+      if (rawSchemas && typeof rawSchemas === 'object' && !Array.isArray(rawSchemas) && id in (rawSchemas as Record<string, unknown>)) {
+        const nextSchemas = { ...(rawSchemas as Record<string, unknown>) }
+        delete nextSchemas[id]
+        await orca.storage.set(ACTIVE_SCHEMAS_KEY, nextSchemas as never)
+      }
+      const rawPinned = await orca.storage.get(PINNED_DATABASES_KEY)
+      if (Array.isArray(rawPinned)) {
+        const prefix = `${id}:`
+        const nextPinned = rawPinned.filter((item): item is string => typeof item === 'string' && !item.startsWith(prefix))
+        if (nextPinned.length !== rawPinned.length) {
+          await orca.storage.set(PINNED_DATABASES_KEY, nextPinned)
+          orca.panels.post('db.pinnedDatabases', { keys: nextPinned })
+        }
+      }
+    } catch { /* best-effort cleanup */ }
     changed(orca, result.connections, result.activeId)
     return result
   })
@@ -954,8 +981,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       return await pool.run(config, async (driver) => {
         const isCCloudPg = meta.engine === 'ccloud' && (meta.ccloud?.resourceType ?? '').toLowerCase() === 'postgresql'
-        // MySQL and MySQL-family CCloud connections are bound to one database: show only that database.
-        if ((meta.engine === 'mysql' || (meta.engine === 'ccloud' && !isCCloudPg)) && meta.database) {
+        // CCloud MySQL-family resources are pre-bound to one single database; never pass display names as cross-DB schema.
+        if (meta.engine === 'ccloud' && !isCCloudPg) {
+          const fallbackSchema = meta.database || meta.name || 'default'
+          const rawTables = (await tablesFor(meta, driver, fallbackSchema, true)).slice(0, 1000)
+          const resolvedSchema = driver.resolvedDatabase?.() || rawTables[0]?.schema || fallbackSchema
+          const tables = rawTables.map((t) => (t.schema === resolvedSchema ? t : { ...t, schema: resolvedSchema }))
+          if (resolvedSchema !== fallbackSchema) {
+            tableCache.set(tableCacheKey(meta.id, resolvedSchema), { at: Date.now(), tables })
+          }
+          const objects = await objectsFor(meta, driver, resolvedSchema, true)
+          return { ok: true, schemas: [resolvedSchema], activeSchema: resolvedSchema, tables, objects }
+        }
+        // Standard MySQL connections configured with a database show that database.
+        if (meta.engine === 'mysql' && meta.database) {
           const activeSchema = requestedSchema ?? meta.database
           const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
           const objects = await objectsFor(meta, driver, activeSchema, true)
@@ -1228,6 +1267,43 @@ export default function activate(orca: OrcaWorkerApi): void {
     return ccloudConfigForOpenedProject(orca, store, input)
   })
 
+  // Non-blocking on-demand APM runtime dependency enrichment (`ccloud-cli observe dependencies`).
+  orca.panels.handle('db.ccloud.observe', async (input, context): Promise<CCloudConfigResponse> => {
+    await migration
+    const resolved = await resolveOpenedProject(orca, input)
+    if (resolved.error) {
+      return { path: '', name: '', resources: [], envs: [], error: resolved.error }
+    }
+    const project = resolved.project
+    if (!project) {
+      return { path: '', name: '', resources: [], envs: [], error: '未找到当前打开的本地项目，请先在 Orca 打开一个项目或文件夹。' }
+    }
+    let config: CCloudRepoConfig | null
+    try {
+      config = await readCCloudConfig(project.path, { refresh: refreshFlagFromInput(input) })
+    } catch (error) {
+      return { path: project.path, name: project.name, resources: [], envs: [], error: sanitizeErrorMessage(error) }
+    }
+    if (!config) {
+      return { path: project.path, name: project.name, resources: [], envs: [], error: CCloudConfigMissing }
+    }
+    const observe = await discoverCCloudRuntimeDependencies(project.path, config, {
+      env: typeof input?.env === 'string' ? input.env : undefined,
+      refresh: refreshFlagFromInput(input),
+      signal: context.signal
+    })
+    const enriched = await ccloudConfigForOpenedProject(orca, store, input, resolved)
+    const matchedCount = (enriched.recommended ?? []).filter((entry) => entry.tier === 'runtime').length
+    return {
+      ...enriched,
+      observeMeta: {
+        queriedApps: observe.queriedApps,
+        matchedCount,
+        fromCache: observe.fromCache
+      }
+    }
+  })
+
   // Stable read-only resolution for agents: reuses L0~L3 smart recognition engine.
   orca.panels.handle('db.ccloud.resolve', async (input): Promise<CCloudResolveResponse> => {
     await migration
@@ -1417,6 +1493,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       await runCCloudCli(['config', 'init'], project.path)
       clearCCloudConfigCache(project.path)
+      clearCCloudObserveCache(project.path)
     } catch (error) {
       return { path: project.path, name: project.name, resources: [], envs: [], error: sanitizeErrorMessage(error) }
     }

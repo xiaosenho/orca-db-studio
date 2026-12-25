@@ -439,6 +439,10 @@ button:disabled {
   background: var(--orca-background);
   color: var(--orca-foreground);
 }
+.row-btn.danger-btn:hover {
+  background: #dc26261a;
+  color: var(--orca-destructive);
+}
 .table-row .ddl-btn {
   width: auto;
   flex: 0 0 auto;
@@ -1810,6 +1814,11 @@ button:disabled {
 .ccloud-pill.env-pro {
   background: #dc262622;
   color: #dc2626;
+}
+.ccloud-pill.tier-runtime {
+  background: #0596692b;
+  color: #059669;
+  font-weight: 600;
 }
 .ccloud-pill.tier-L0,
 .ccloud-pill.tier-L1,

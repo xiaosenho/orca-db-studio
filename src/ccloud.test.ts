@@ -8,16 +8,20 @@ import {
   ccloudEnvs,
   ccloudQuery,
   clearCCloudConfigCache,
+  clearCCloudObserveCache,
   deriveCCloudEnv,
   deriveCCloudEnvFromBranch,
+  discoverCCloudRuntimeDependencies,
   extractRepoTableNames,
   formatCCloudRawCommand,
   inferCCloudResourceEnv,
   mapCCloudConfig,
+  normalizeHostName,
   parseAsciiTable,
   parseExplicitLimit,
   readCCloudConfig,
   scanLocalConfigClues,
+  selectAppsForObserve,
   selectDefaultCCloudEnv,
   stringDisplayWidth
 } from './ccloud'
@@ -77,6 +81,8 @@ function writeCCloudConfigYaml(dir: string, config: CCloudRepoConfig): void {
     lines.push('apps:')
     for (const app of config.apps) {
       lines.push(`  - clusterId: ${app.clusterId ?? 0}`)
+      if (app.appId) lines.push(`    appId: ${JSON.stringify(app.appId)}`)
+      if (app.psdcloudId) lines.push(`    psdcloudId: ${app.psdcloudId}`)
       if (app.envType) lines.push(`    envType: ${JSON.stringify(app.envType)}`)
       if (app.envName) lines.push(`    envName: ${JSON.stringify(app.envName)}`)
       if (app.appName) lines.push(`    appName: ${JSON.stringify(app.appName)}`)
@@ -111,6 +117,8 @@ function writeCCloudConfigYaml(dir: string, config: CCloudRepoConfig): void {
         if (r.name) lines.push(`      name: ${JSON.stringify(r.name)}`)
         if (r.identity) lines.push(`      identity: ${JSON.stringify(r.identity)}`)
         if (r.masterHost) lines.push(`      masterHost: ${JSON.stringify(r.masterHost)}`)
+        if (r.slaveHost) lines.push(`      slaveHost: ${JSON.stringify(r.slaveHost)}`)
+        if (r.readHost) lines.push(`      readHost: ${JSON.stringify(r.readHost)}`)
         if (r.psdcloudId) lines.push(`      psdcloudId: ${r.psdcloudId}`)
         if (r.teamId) lines.push(`      teamId: ${JSON.stringify(r.teamId)}`)
         if (r.desc) lines.push(`      desc: ${JSON.stringify(r.desc)}`)
@@ -351,14 +359,14 @@ test('CCloud connection validation forces read-only and strips passwords', () =>
   assert.equal(validateConnectionInput({ engine: 'ccloud', name: 'Bad' }).ok, false)
 })
 
-test('CCloudDriver supports both MySQL and PostgreSQL dialects for SQL quoting', async () => {
+test('CCloudDriver supports both MySQL (unqualified anti-cross-DB) and PostgreSQL dialects for SQL quoting', async () => {
   const mysqlDriver = new CCloudDriver()
   assert.equal(
     mysqlDriver.tableSelectSql('demo', 't_area_room', 51, 2, {
       sort: [{ column: 'c_id', dir: 'desc' }],
       filters: [{ column: 'c_is_split', op: 'eq', value: '1' }]
     }),
-    'SELECT * FROM `demo`.`t_area_room` WHERE `c_is_split` = 1 ORDER BY `c_id` DESC LIMIT 51 OFFSET 2'
+    'SELECT * FROM `t_area_room` WHERE `c_is_split` = 1 ORDER BY `c_id` DESC LIMIT 51 OFFSET 2'
   )
 
   const pgDriver = new CCloudDriver()
@@ -390,7 +398,14 @@ test('ccloudEnvs orders non-pro first and selectDefaultCCloudEnv never picks pro
 type CliCall = { args: string[]; cwd: string; at: number }
 
 /** Installs a fake `ccloud-cli` via HOME so tests never touch the real CLI or its config. */
-function installFakeCCloudCli(logPath: string, extra?: { bigLimitRows?: number; failSchema?: string }): () => void {
+function installFakeCCloudCli(logPath: string, extra?: {
+  bigLimitRows?: number
+  failSchema?: string
+  rejectCrossDb?: boolean
+  truncateDdl?: boolean
+  realDbName?: string
+  observeByAppId?: Record<string, { dependencies?: unknown[]; fail?: boolean; delayMs?: number }>
+}): () => void {
   const home = mkdtempSync(path.join(tmpdir(), 'db-studio-cli-home-'))
   const binDir = path.join(home, '.local', 'bin')
   mkdirSync(binDir, { recursive: true })
@@ -414,17 +429,29 @@ function installFakeCCloudCli(logPath: string, extra?: { bigLimitRows?: number; 
     '  const sql = rawCmd.trim();',
     `  const failSchema = ${JSON.stringify(extra?.failSchema ?? '')};`,
     `  const bigLimitRows = ${Number(extra?.bigLimitRows ?? 0)};`,
+    `  const rejectCrossDb = ${Boolean(extra?.rejectCrossDb)};`,
+    `  const truncateDdl = ${Boolean(extra?.truncateDdl)};`,
+    `  const realDbName = ${JSON.stringify(extra?.realDbName ?? 'demo')};`,
     '  let result;',
     "  if (failSchema && sql.includes('`' + failSchema + '`')) {",
     "    process.stdout.write(JSON.stringify({ data: { querySuccess: false, message: 'Unknown database ' + failSchema } })); process.exit(0);",
     '  }',
-    "  if (/^SHOW FULL TABLES/i.test(sql)) result = ascii(['Tables_in_demo', 'Table_type'], [['', 'BASE TABLE'], ['t_a', 'BASE TABLE'], ['v_summary', 'VIEW'], ['t_fail', 'BASE TABLE']]);",
-    "  else if (/^SHOW TABLES/i.test(sql)) result = ascii(['Tables_in_demo'], [['t_order_item'], ['t_payment_log']]);",
-    "  else if (/^SHOW CREATE TABLE/i.test(sql)) result = ascii(['Table', 'Create Table'], [['t_a', 'CREATE TABLE `t_a` (`id` bigint NOT NULL PRIMARY KEY, `long_column_description_exceeds_sixty_characters` varchar(255)) ENGINE=InnoDB;']]);",
-    "  else if (/^SHOW INDEX FROM/i.test(sql)) result = ascii(['Table', 'Non_unique', 'Key_name', 'Seq_in_index', 'Column_name', 'Index_type'], [['t_a', '0', 'PRIMARY', '1', 'id', 'BTREE']]);",
+    "  const resourceId = args[args.indexOf('--resource-id') + 1] || '';",
+    '  const isPgResource = resourceId === "3396";',
+    '  if (rejectCrossDb && !isPgResource && (/`[^`]+`\\.`[^`]+`/.test(sql) || /\\bINFORMATION_SCHEMA\\b/i.test(sql) || /^SHOW\\s+(?:FULL\\s+)?TABLES\\s+FROM\\b/i.test(sql))) {',
+    "    process.stdout.write(JSON.stringify({ data: { querySuccess: false, message: '禁止跨库查询' } })); process.exit(0);",
+    '  }',
+    "  if (/^SELECT\\s+DATABASE\\(\\)/i.test(sql)) result = ascii(['DATABASE()'], [[realDbName]]);",
+    "  else if (/^SHOW FULL TABLES/i.test(sql)) result = ascii(['Tables_in_' + realDbName, 'Table_type'], [['', 'BASE TABLE'], ['t_a', 'BASE TABLE'], ['v_summary', 'VIEW'], ['t_fail', 'BASE TABLE']]);",
+    "  else if (/^SHOW TABLES/i.test(sql)) result = ascii(['Tables_in_' + realDbName], [['t_order_item'], ['t_payment_log']]);",
+    "  else if (/^SHOW CREATE TABLE/i.test(sql)) {",
+    "    const ddlText = truncateDdl ? 'CREATE TABLE `t_a` (\\\\n `id` bigint NOT NULL AUTO_INC' : 'CREATE TABLE `t_a` (`id` bigint NOT NULL PRIMARY KEY, `long_column_description_exceeds_sixty_characters` varchar(255)) ENGINE=InnoDB;';",
+    "    result = ascii(['Table', 'Create Table'], [['t_a', ddlText]]);",
+    '  }',
+    "  else if (/^SHOW INDEX FROM/i.test(sql)) result = ascii(['Table', 'Non_unique', 'Key_name', 'Seq_in_index', 'Column_name', 'Index_type'], [['t_a', '0', 'PRIMARY', '1', 'id', 'BTREE'], ['t_a', '0', 'uk_name', '1', 'name', 'BTREE']]);",
     "  else if (/^DESCRIBE /i.test(sql)) {",
     "    if (/t_fail/.test(sql)) { process.stdout.write(JSON.stringify({ data: { querySuccess: false, message: 'describe failed' } })); process.exit(0); }",
-    "    result = ascii(['Field', 'Type', 'Null', 'Key', 'Default', 'Extra'], [['id', 'bigint', 'NO', 'PRI', 'NULL', ''], ['name', 'varchar(64)', 'YES', '', '', '']]);",
+    "    result = ascii(['Field', 'Type', 'Null', 'Key', 'Default', 'Extra'], [['id', 'bigint', 'NO', 'PRI', 'NULL', 'auto_increment'], ['name', 'varchar(64)', 'YES', '', '', '']]);",
     "  } else if (/FROM information_schema\\.schemata/i.test(sql)) result = ascii(['schema_name'], [['public'], ['analytics']]);",
     "  else if (/FROM information_schema\\.tables/i.test(sql)) result = ascii(['table_name', 'table_type'], [['orders', 'BASE TABLE'], ['v_orders', 'VIEW']]);",
     "  else if (/FROM information_schema\\.columns/i.test(sql)) result = ascii(['column_name', 'udt_name', 'data_type', 'is_nullable', 'column_default'], [['id', 'int8', 'bigint', 'NO', null]]);",
@@ -438,6 +465,19 @@ function installFakeCCloudCli(logPath: string, extra?: { bigLimitRows?: number; 
     "  else result = ascii(['id', 'name'], [['1', 'Ada']]);",
     "  process.stdout.write(JSON.stringify({ data: { querySuccess: true, result } }));",
     '  process.exit(0);',
+    '}',
+    "if (args[0] === 'observe' && args[1] === 'dependencies') {",
+    `  const observeMap = ${JSON.stringify(extra?.observeByAppId ?? {})};`,
+    "  const appId = args[args.indexOf('--app-id') + 1] || '';",
+    "  const clusterId = Number(args[args.indexOf('--cluster-id') + 1] || 0);",
+    '  const spec = observeMap[appId] || { dependencies: [] };',
+    '  const finish = () => {',
+    '    if (spec.fail) { process.stderr.write("observe failed for " + appId); process.exit(1); }',
+    '    process.stdout.write(JSON.stringify({ resource: "observe", action: "dependencies", data: { appId, clusterId, dependencies: spec.dependencies || [] } }));',
+    '    process.exit(0);',
+    '  };',
+    '  if (spec.delayMs) setTimeout(finish, spec.delayMs); else finish();',
+    '  return;',
     '}',
     "if (args[0] === 'config' && args[1] === 'init') {",
     "  process.stdout.write('ok'); process.exit(0);",
@@ -515,25 +555,29 @@ test('ccloudQuery handles leading -- comments safely and sets backendTruncated f
   }
 })
 
-test('CCloudDriver handles wide DDL, PG dialect, empty-row listTables alignment and explicit schema failure', async () => {
+test('CCloudDriver handles wide DDL, PG dialect, empty-row listTables alignment and unqualified anti-cross-DB SQL', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-ccloud-drv-'))
   const logPath = path.join(dir, 'cli-calls.log')
-  const restoreCli = installFakeCCloudCli(logPath, { failSchema: 'missing_db' })
+  const restoreCli = installFakeCCloudCli(logPath, { rejectCrossDb: true, realDbName: 'encloud' })
   try {
     const mysqlDrv = new CCloudDriver()
     await mysqlDrv.connect({
-      id: 'c1', engine: 'ccloud', name: 'MySQL CCloud', readOnly: true, database: 'demo',
-      ccloud: { repoPath: dir, clusterId: 50, resourceId: 3395, resourceType: 'MySQL', env: 'dev' }
+      id: 'c1', engine: 'ccloud', name: 'EN5主服务', readOnly: true, database: 'EN5主服务',
+      ccloud: { repoPath: dir, clusterId: 50, resourceId: 54, resourceType: 'MySQL', env: 'test' }
     })
-    // listTables filters leading empty row WITHOUT misaligning `v_summary` as table!
-    const tables = await mysqlDrv.listTables('demo')
-    assert.deepEqual(tables.map((t) => [t.name, t.kind]), [
-      ['t_a', 'table'], ['v_summary', 'view'], ['t_fail', 'table']
+    // listTables uses unqualified SHOW FULL TABLES, resolves real DB from Tables_in_encloud, and preserves row alignment!
+    const tables = await mysqlDrv.listTables('EN5主服务')
+    assert.deepEqual(tables.map((t) => [t.schema, t.name, t.kind]), [
+      ['encloud', 't_a', 'table'], ['encloud', 'v_summary', 'view'], ['encloud', 't_fail', 'table']
     ])
-    // Explicit missing schema throws instead of silently falling back to default DB.
-    await assert.rejects(() => mysqlDrv.listTables('missing_db'), /Unknown database missing_db/)
-    // Wide >= 60-col DDL succeeds!
-    const ddl = await mysqlDrv.ddl('demo', 't_a')
+    assert.equal(mysqlDrv.resolvedDatabase(), 'encloud')
+    assert.deepEqual(await mysqlDrv.listSchemas(), ['encloud'])
+    // Describe, tableDetails, tableSelectSql, and ddl NEVER emit `schema`.`table` so CCloud never rejects with 禁止跨库查询!
+    const cols = await mysqlDrv.describeTable('encloud', 't_a')
+    assert.deepEqual(cols.map((c) => c.name), ['id', 'name'])
+    const details = await mysqlDrv.tableDetails('encloud', 't_a')
+    assert.equal(details.indexes[0].name, 'PRIMARY')
+    const ddl = await mysqlDrv.ddl('encloud', 't_a')
     assert.match(ddl, /CREATE TABLE `t_a`/)
 
     // PostgreSQL CCloudDriver dialect end-to-end.
@@ -968,4 +1012,261 @@ test('deriveCCloudEnvFromBranch covers dev/test/uat/pro branches safely', () => 
   assert.equal(deriveCCloudEnvFromBranch('release/uat'), 'uat')
   assert.equal(deriveCCloudEnvFromBranch('main'), 'pro')
   assert.equal(deriveCCloudEnvFromBranch('feature/unknown'), undefined)
+})
+
+test('CCloud worker resolves Chinese display names (EN5主服务 -> encloud), avoids 禁止跨库查询, reconstructs truncated DDL and cleanly deletes CCloud connections', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-ccloud-strict-'))
+  const logPath = path.join(dir, 'cli-calls.log')
+  writeCCloudYaml(dir, ['test'])
+  const restoreCli = installFakeCCloudCli(logPath, {
+    rejectCrossDb: true,
+    truncateDdl: true,
+    realDbName: 'encloud'
+  })
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-strict', branch: 'feat/test', displayName: 'test', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [{ id: 'ws-strict', kind: 'worktree', name: 'test', project: 'encloud-cbank', path: dir, branch: 'feat/test', hostId: 'local' }]
+      },
+      'project.list': { truncated: false, projects: [] }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Save a legacy/display-named CCloud connection whose database field was set to "EN5主服务"
+    const saved = await worker.request('db.connections.save', {
+      workspaceId: 'ws-strict',
+      connection: ccloudConnectionInput(dir, { name: 'EN5主服务', database: 'EN5主服务' })
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const connId = saved.connection.id
+
+    // db.schema resolves real bound DB "encloud" instead of failing with Unknown database 'EN5主服务'!
+    const schema = await worker.request('db.schema', { connectionId: connId })
+    assert.equal(schema.ok, true)
+    if (!schema.ok) return
+    assert.deepEqual(schema.schemas, ['encloud'])
+    assert.equal(schema.activeSchema, 'encloud')
+    assert.equal(schema.tables[0].schema, 'encloud')
+
+    // db.tableMeta, db.table, and db.ddl ALL succeed under strict anti-cross-DB CCloud gateway!
+    const meta = await worker.request('db.tableMeta', { connectionId: connId, schema: 'encloud', table: 't_a' })
+    assert.equal(meta.ok, true)
+    if (meta.ok) {
+      assert.deepEqual(meta.details.columns?.map((c) => c.name), ['id', 'name'])
+      assert.deepEqual(meta.details.indexes.map((i) => i.name), ['PRIMARY', 'uk_name'])
+    }
+
+    const tableRes = await worker.request('db.table', { connectionId: connId, schema: 'encloud', table: 't_a', limit: 5 })
+    assert.equal(tableRes.ok, true)
+    if (tableRes.ok) assert.deepEqual(tableRes.result.rows, [['1', 'Ada']])
+
+    // When SHOW CREATE TABLE is truncated by CCloud CLI, ddl() reconstructs full CREATE TABLE via DESCRIBE + SHOW INDEX!
+    const ddl = await worker.request('db.ddl', { connectionId: connId, schema: 'encloud', table: 't_a' })
+    assert.equal(ddl.ok, true)
+    if (ddl.ok) {
+      assert.match(ddl.ddl, /CREATE TABLE `t_a`/)
+      assert.match(ddl.ddl, /`id` bigint NOT NULL AUTO_INCREMENT/)
+      assert.match(ddl.ddl, /PRIMARY KEY \(`id`\)/)
+      assert.match(ddl.ddl, /UNIQUE KEY `uk_name` \(`name`\)/)
+    }
+
+    // Manual cross-DB SQL from user gets clear hint preserving "禁止跨库查询"
+    const crossErr = await worker.request('db.query', { connectionId: connId, sql: 'SELECT * FROM `other_db`.`t_a` LIMIT 1' })
+    assert.equal(crossErr.ok, false)
+    if (!crossErr.ok) {
+      assert.match(crossErr.error, /禁止跨库查询/)
+      assert.match(crossErr.error, /请勿加库名前缀/)
+    }
+
+    // Pin a DB, then delete the CCloud connection: must be gone from list, workspace state & pinned DBs, and NEVER resurrected!
+    await worker.request('db.pinnedDatabases.toggle', { key: `${connId}:encloud` })
+    const deleted = await worker.request('db.connections.delete', { id: connId })
+    assert.equal(deleted.connections.length, 0)
+    assert.equal(deleted.activeId, null)
+
+    const wsState = await worker.request('db.workspace.state', { workspaceId: 'ws-strict' })
+    assert.equal(wsState.connections.length, 0)
+    assert.equal(wsState.workspaceActiveConnectionId, null)
+    const pinnedAfter = await worker.request('db.pinnedDatabases.list')
+    assert.equal(pinnedAfter.keys.length, 0)
+
+    // Sidebar UI exposes remove-connection button for CCloud rows as well!
+    const appSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8')
+    assert.match(appSrc, /data-act="remove-connection"/)
+    assert.equal(/connection\.engine === 'ccloud' \? '' : .*remove-connection/.test(appSrc), false)
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('APM observe dependencies: host+db precision match, shared-host isolation, mixed-cluster env calibration, TTL cache, abort & cold fallback', async () => {
+  // 1. Host normalization & app selection unit checks
+  assert.equal(normalizeHostName('MYSQL://Encloud-Test.CVTE.CN:3472/resource_library'), 'encloud-test.cvte.cn')
+  assert.equal(normalizeHostName('encloud-test.cvte.cn:3306'), 'encloud-test.cvte.cn')
+
+  const sampleApps = [
+    { appId: 'a-pro', appName: 'cbank-provider', clusterId: 101, envType: 'pro', envName: 'pro' },
+    { appId: 'a-fatone', appName: 'cbank-provider-test', clusterId: 50, envType: 'fat', envName: 'fatone' },
+    { appId: 'a-fat', appName: 'cbank-provider-test', clusterId: 50, envType: 'fat', envName: 'fat' },
+    { appId: 'a-api', appName: 'cbank-api-test', clusterId: 50, envType: 'fat', envName: 'fat' },
+    { appId: 'a-dev', appName: 'cbank-provider-test', clusterId: 50, envType: 'dev', envName: 'dev' }
+  ]
+  const nonProSelected = selectAppsForObserve(sampleApps, 'non-pro', 3)
+  assert.equal(nonProSelected.some((a) => a.appId === 'a-pro'), false)
+  // Canonical `fat` provider beats `fatone` and appears before api/dev
+  assert.equal(nonProSelected[0].appId, 'a-fat')
+  assert.equal(selectAppsForObserve(sampleApps, 'all', 10).some((a) => a.appId === 'a-pro'), true)
+
+  // 2. Exact host+db matching vs shared host sibling isolation & mixed-cluster env calibration
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-observe-'))
+  const logPath = path.join(dir, 'cli-calls.log')
+  const cbankLikeConfig: CCloudRepoConfig = {
+    version: 1,
+    apps: [
+      { appId: 'app-fat-provider', appName: 'encloud-courseware-bank-dubbo-provider-test', clusterId: 50, envType: 'fat', envName: 'fat', projectName: 'EN-cloud-cbank', teamId: 't-shared' },
+      { appId: 'app-pro-provider', appName: 'encloud-courseware-bank-dubbo-provider', clusterId: 101, envType: 'pro', envName: 'pro', projectName: 'EN-CBank', teamId: 't-pro' },
+      { appId: 'app-cold-api', appName: 'encloud-courseware-bank-api_test', clusterId: 50, envType: 'fat', envName: 'fat', projectName: 'EN-cloud-cbank', teamId: 't-shared' },
+      { appId: 'app-broken', appName: 'encloud-edge-broken', clusterId: 50, psdcloudId: 9, envType: 'dev', envName: 'dev', projectName: 'EN-cloud-cbank', teamId: 't-shared' }
+    ],
+    clusters: [
+      { id: 50, name: '内网混合集群' },
+      { id: 101, name: '阿里云集群' }
+    ],
+    resources: {
+      MySQL: [
+        // Sibling DB on the EXACT SAME masterHost must NOT falsely match when dep.db === 'resource_library'!
+        { clusterId: 50, resourceId: 2140, resourceType: 'MySQL', name: 'en_cw_test', identity: 'en_cw_test', masterHost: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com', teamId: 't-shared' },
+        // Target FAT DB on shared host (with ambiguous env before runtime calibration)
+        { clusterId: 50, resourceId: 3142, resourceType: 'MySQL', name: 'resource_library', identity: 'resource_library', masterHost: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com', slaveHost: 'encloud-test-mysql-ap-5472.ot1.gz.paas.cvtecs.com', teamId: 't-shared' },
+        // Target PRO DB on cluster 101 whose hostname lacks rds.aliyuncs.com (env calibrated to pro by runtime dep!)
+        { clusterId: 101, resourceId: 3680, resourceType: 'MySQL', name: 'resource_library', identity: 'resource_library', masterHost: 'encloud-resource-library-mysql-master-3561.op2.hz.paas.cvtecs.com', teamId: 't-pro' },
+        // Host-only slaveHost match candidate (when dep.db is omitted)
+        { clusterId: 50, resourceId: 9999, resourceType: 'MySQL', name: 'aux_read_db', masterHost: 'aux-master.internal', readHost: 'aux-ro.internal', teamId: 't-shared' }
+      ]
+    }
+  }
+  writeCCloudConfigYaml(dir, cbankLikeConfig)
+
+  const restoreCli = installFakeCCloudCli(logPath, {
+    observeByAppId: {
+      'app-fat-provider': {
+        dependencies: [
+          { callTypeName: 'DUBBO', calleeHost: 'some-dubbo-uid', db: null },
+          { callTypeName: 'REDIS', calleeHost: 'encloud-test-mysql-master-3472.ot1.gz.paas.cvtecs.com', db: 'resource_library' },
+          {
+            callTypeName: 'MYSQL',
+            calleeHost: 'ENCLOUD-TEST-MYSQL-MASTER-3472.OT1.GZ.PAAS.CVTECS.COM:3472',
+            db: 'resource_library',
+            calleeMetadata: { port: 3472, db: 'resource_library', clusterId: 50 }
+          },
+          {
+            callTypeName: 'MYSQL',
+            calleeHost: 'aux-ro.internal',
+            db: ''
+          }
+        ]
+      },
+      'app-pro-provider': {
+        dependencies: [
+          {
+            callTypeName: 'MYSQL',
+            calleeHost: 'encloud-resource-library-mysql-master-3561.op2.hz.paas.cvtecs.com',
+            db: 'resource_library',
+            calleeMetadata: { port: 3561, db: 'resource_library', clusterId: 101 }
+          }
+        ]
+      },
+      'app-cold-api': { dependencies: [] },
+      'app-broken': { fail: true }
+    }
+  })
+
+  try {
+    clearCCloudObserveCache(dir)
+    const first = await discoverCCloudRuntimeDependencies(dir, cbankLikeConfig, { env: 'all', concurrency: 2 })
+    assert.equal(first.queriedApps, 4)
+    assert.equal(first.fromCache, false)
+    assert.equal(first.dependencies.length, 3)
+
+    // Verify psdcloudId was forwarded for app-broken and broken/cold apps did NOT throw!
+    const brokenCall = cliCalls(logPath).find((c) => c.args.includes('app-broken'))
+    assert.ok(brokenCall?.args.includes('--psdcloud-id'))
+
+    // Second call within TTL hits cache with ZERO new CLI calls!
+    const callsBeforeCache = cliCalls(logPath).length
+    const second = await discoverCCloudRuntimeDependencies(dir, cbankLikeConfig, { env: 'all' })
+    assert.equal(second.fromCache, true)
+    assert.equal(cliCalls(logPath).length, callsBeforeCache)
+
+    // Ranking puts resource_library (3142) at #1 non-pro with tier=runtime; sibling en_cw_test is NOT tier=runtime!
+    const grouped = buildCCloudEnvironmentGroups(cbankLikeConfig, 'encloud-cbank', dir, { runtimeDeps: first.dependencies })
+    assert.equal(grouped.recommended[0].item.resourceId, 3142)
+    assert.equal(grouped.recommended[0].tier, 'runtime')
+    assert.equal(grouped.recommended[0].item.env, 'test')
+    assert.equal(grouped.recommended[0].item.envSource, 'runtime')
+    assert.match(grouped.recommended[0].reasons?.[0] ?? '', /运行态依赖 · encloud-courseware-bank-dubbo-provider-test \(fat\) · resource_library/)
+
+    // Sibling en_cw_test on SAME masterHost MUST NOT be matched as runtime!
+    const sibling = [...grouped.recommended, ...grouped.others].find((r) => r.item.resourceId === 2140)
+    assert.notEqual(sibling?.tier, 'runtime')
+
+    // Host-only readHost match works when dep.db is empty
+    const aux = grouped.recommended.find((r) => r.item.resourceId === 9999)
+    assert.equal(aux?.tier, 'runtime')
+
+    // PRO resource_library (3680) calibrated to production=true, env=pro!
+    const proLib = grouped.recommended.find((r) => r.item.resourceId === 3680)
+    assert.equal(proLib?.tier, 'runtime')
+    assert.equal(proLib?.item.env, 'pro')
+    assert.equal(proLib?.item.production, true)
+    assert.equal(proLib?.item.envSource, 'runtime')
+
+    // AbortSignal stops observe cleanly without spawning more calls
+    const ac = new AbortController()
+    ac.abort()
+    clearCCloudObserveCache(dir)
+    const callsBeforeAbort = cliCalls(logPath).length
+    const aborted = await discoverCCloudRuntimeDependencies(dir, cbankLikeConfig, { env: 'non-pro', signal: ac.signal })
+    assert.equal(aborted.dependencies.length, 0)
+    assert.equal(cliCalls(logPath).length, callsBeforeAbort)
+
+    // End-to-end worker test: db.ccloud.config does 0 CLI calls; db.ccloud.observe enriches and caches!
+    const main = await loadBundle()
+    const host = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-obs', branch: 'feat/cbank', displayName: 'cbank', terminals: [] },
+        'workspace.list': {
+          truncated: false,
+          workspaces: [{ id: 'ws-obs', kind: 'worktree', name: 'cbank', project: 'encloud-cbank', path: dir, branch: 'feat/cbank', hostId: 'local' }]
+        },
+        'project.list': { truncated: false, projects: [] }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const cliBeforeConfig = cliCalls(logPath).length
+      const fastCfg = await worker.request('db.ccloud.config', { workspaceId: 'ws-obs', path: dir })
+      assert.equal(cliCalls(logPath).length, cliBeforeConfig)
+      assert.equal(fastCfg.error, undefined)
+
+      const observed = await worker.request('db.ccloud.observe', { workspaceId: 'ws-obs', path: dir, env: 'non-pro' })
+      assert.equal(observed.error, undefined)
+      assert.equal(observed.recommended?.[0].item.name, 'resource_library')
+      assert.equal(observed.recommended?.[0].tier, 'runtime')
+      assert.ok((observed.observeMeta?.matchedCount ?? 0) >= 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    clearCCloudObserveCache(dir)
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

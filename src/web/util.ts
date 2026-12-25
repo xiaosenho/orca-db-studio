@@ -57,8 +57,10 @@ function matchesCCloudEnvFilter(entry: CCloudRankedResource, envFilter: string):
 function matchesCCloudSearch(entry: CCloudRankedResource, query: string): boolean {
   if (!query) return true
   const { item, reasons } = entry
-  return [item.name, item.identity ?? '', item.masterHost ?? '', item.desc ?? '', item.env, ...(reasons ?? [])]
-    .some((field) => field.toLowerCase().includes(query))
+  return [
+    item.name, item.identity ?? '', item.masterHost ?? '', item.slaveHost ?? '', item.readHost ?? '',
+    item.desc ?? '', item.env, ...(reasons ?? [])
+  ].some((field) => field.toLowerCase().includes(query))
 }
 
 /**

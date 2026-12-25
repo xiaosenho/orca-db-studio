@@ -16,6 +16,7 @@ export type CCloudApp = {
   appId?: string
   appName?: string
   clusterId?: number
+  psdcloudId?: number
   envType?: string
   envName?: string
   displayName?: string
@@ -42,6 +43,8 @@ export type CCloudConfigResource = {
   name?: string
   identity?: string
   masterHost?: string
+  slaveHost?: string
+  readHost?: string
   psdcloudId?: number
   teamId?: string
   desc?: string
@@ -55,8 +58,20 @@ export type CCloudRepoConfig = {
   resources?: Record<string, CCloudConfigResource[]>
 }
 
-export type CCloudEnvSource = 'name' | 'host' | 'cluster' | 'unknown'
-export type CCloudMatchTier = 'L0' | 'L1' | 'L2' | 'L3' | 'other'
+export type CCloudEnvSource = 'runtime' | 'name' | 'host' | 'cluster' | 'unknown'
+export type CCloudMatchTier = 'runtime' | 'L0' | 'L1' | 'L2' | 'L3' | 'other'
+
+export type CCloudRuntimeDependency = {
+  appId: string
+  appName: string
+  clusterId: number
+  env: string
+  envName?: string
+  callTypeName: string
+  calleeHost: string
+  db?: string
+  port?: number
+}
 
 export type CCloudResourceCandidate = {
   clusterId: number
@@ -64,6 +79,8 @@ export type CCloudResourceCandidate = {
   resourceType: string
   name: string
   masterHost: string
+  slaveHost?: string
+  readHost?: string
   /** Normalized environment: pro / uat / test / dev / stress / unknown. */
   env: string
   /** Where the resource environment was inferred from. */
@@ -143,10 +160,16 @@ export type CCloudConfigResponse = {
   projectDatabases?: CCloudRankedResource[]
   /** Other visible resources in the selected environment. */
   otherResources?: CCloudRankedResource[]
-  /** Unified ranked recommendations across all environments (L0~L3). */
+  /** Unified ranked recommendations across all environments (runtime + L0~L3). */
   recommended?: CCloudRankedResource[]
   /** Remaining team/cluster visible SQL resources across all environments. */
   others?: CCloudRankedResource[]
+  /** APM runtime dependency discovery metadata when observe ran. */
+  observeMeta?: {
+    queriedApps: number
+    matchedCount: number
+    fromCache: boolean
+  }
   error?: string
 }
 
@@ -472,6 +495,10 @@ declare module 'orca' {
     }
     'db.ccloud.config': {
       input: { workspaceId?: string; path?: string; refresh?: boolean } | undefined
+      output: CCloudConfigResponse
+    }
+    'db.ccloud.observe': {
+      input: { workspaceId?: string; path?: string; env?: string; refresh?: boolean } | undefined
       output: CCloudConfigResponse
     }
     'db.ccloud.init': {

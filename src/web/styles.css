@@ -174,6 +174,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
   background: transparent; border: 0; color: var(--orca-muted-foreground); border-radius: 4px;
 }
 .row-btn:hover { background: var(--orca-background); color: var(--orca-foreground); }
+.row-btn.danger-btn:hover { background: #dc26261a; color: var(--orca-destructive); }
 .table-row .ddl-btn { width: auto; flex: 0 0 auto; padding: 0 5px; font-size: var(--db-font-sm); border: 1px solid var(--orca-border); border-radius: 4px; color: var(--orca-foreground); }
 .schema-row { color: var(--orca-muted-foreground); }
 .table-row { padding-left: 14px; }
@@ -579,6 +580,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .ccloud-pill.env-dev { background: #16a34a22; color: #16a34a; }
 .ccloud-pill.env-uat { background: #d9770622; color: #d97706; }
 .ccloud-pill.env-pro { background: #dc262622; color: #dc2626; }
+.ccloud-pill.tier-runtime { background: #0596692b; color: #059669; font-weight: 600; }
 .ccloud-pill.tier-L0, .ccloud-pill.tier-L1, .ccloud-pill.tier-L3 { background: #16a34a22; color: #16a34a; }
 .ccloud-pill.tier-L2 { background: #2563eb1c; color: #2563eb; }
 

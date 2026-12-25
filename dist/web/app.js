@@ -22659,7 +22659,16 @@ function matchesCCloudEnvFilter(entry, envFilter) {
 function matchesCCloudSearch(entry, query) {
   if (!query) return true;
   const { item, reasons } = entry;
-  return [item.name, item.identity ?? "", item.masterHost ?? "", item.desc ?? "", item.env, ...reasons ?? []].some((field) => field.toLowerCase().includes(query));
+  return [
+    item.name,
+    item.identity ?? "",
+    item.masterHost ?? "",
+    item.slaveHost ?? "",
+    item.readHost ?? "",
+    item.desc ?? "",
+    item.env,
+    ...reasons ?? []
+  ].some((field) => field.toLowerCase().includes(query));
 }
 function ccloudTieredResources(config2, envFilter, projectName = "", appNames = [], filter = "") {
   if (!config2) return { recommended: [], others: [], totalInEnv: 0 };
@@ -23087,7 +23096,7 @@ function buildConnectionInput(draft, ccloudConfig = null) {
       production: Boolean(resource.production || env === "pro"),
       ...draft.group.trim() ? { group: draft.group } : { group: `CCloud \xB7 ${env}` },
       host: resource.masterHost,
-      database: resource.name,
+      database: resource.identity?.trim() || resource.name,
       ccloud: {
         repoPath: ccloudConfig.path,
         clusterId: resource.clusterId,
@@ -23602,7 +23611,7 @@ async function loadSchemaForConnection(connectionId, schema) {
         if (tab.schema === answer.activeSchema) {
           tab.tables = [...answer.tables];
           const handle = editors.get(tab.id);
-          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType);
+          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType);
         }
       } else {
         const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
@@ -23641,7 +23650,7 @@ function syncDiscoveredColumns(connectionId, schema, table, columns) {
       if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns };
       else tab.tables.push({ schema, name: table, kind: "table", columns });
       const handle = editors.get(tab.id);
-      if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType);
+      if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType);
     } else if (tab.kind === "table" && tab.schema === schema && tab.table === table) {
       tab.columns = columns;
     }
@@ -23654,6 +23663,50 @@ async function loadPinnedDatabases() {
   } catch {
   }
 }
+function updateCCloudObserveStatus(dialog) {
+  const el = document.getElementById("ccloud-observe-status");
+  if (!el) return;
+  if (dialog.ccloudObserving) {
+    el.textContent = " \xB7 \u6B63\u5728\u67E5\u8BE2\u8FD0\u884C\u6001\u4F9D\u8D56\u2026";
+  } else if (dialog.ccloudObserveNote) {
+    el.textContent = ` \xB7 ${dialog.ccloudObserveNote}`;
+  } else {
+    el.textContent = "";
+  }
+}
+async function loadCCloudObserveForProject(dialog, project, token, env, refresh = false) {
+  dialog.ccloudObserving = true;
+  dialog.ccloudObserveNote = void 0;
+  updateCCloudObserveStatus(dialog);
+  try {
+    const enriched = await request("db.ccloud.observe", {
+      workspaceId: project.id,
+      path: project.path,
+      env,
+      ...refresh ? { refresh: true } : {}
+    });
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== project.id) return;
+    dialog.ccloudObserving = false;
+    if (!enriched.error) {
+      dialog.ccloudConfig = enriched;
+      const meta2 = enriched.observeMeta;
+      if (meta2 && meta2.matchedCount > 0) {
+        dialog.ccloudObserveNote = `\u8FD0\u884C\u6001\u4F9D\u8D56\u7CBE\u51C6\u547D\u4E2D ${meta2.matchedCount} \u4E2A\u5E93`;
+      } else if (meta2 && meta2.queriedApps > 0) {
+        dialog.ccloudObserveNote = "\u8FD0\u884C\u6001\u6682\u65E0\u6D3B\u8DC3 SQL \u4F9D\u8D56\uFF0C\u5DF2\u6309\u672C\u5730\u914D\u7F6E/\u540D\u79F0\u6392\u5E8F";
+      } else {
+        dialog.ccloudObserveNote = void 0;
+      }
+      renderCCloudDatabaseList(dialog);
+    }
+    updateCCloudObserveStatus(dialog);
+  } catch {
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== project.id) return;
+    dialog.ccloudObserving = false;
+    dialog.ccloudObserveNote = void 0;
+    updateCCloudObserveStatus(dialog);
+  }
+}
 async function loadCCloudConfigForProject(dialog, projectId, refresh = false) {
   const token = (dialog.configLoadToken ?? 0) + 1;
   dialog.configLoadToken = token;
@@ -23663,6 +23716,8 @@ async function loadCCloudConfigForProject(dialog, projectId, refresh = false) {
   dialog.draft.ccloudDbFilter = "";
   dialog.draft.ccloudResource = "";
   dialog.ccloudConfig = void 0;
+  dialog.ccloudObserving = false;
+  dialog.ccloudObserveNote = void 0;
   if (!project) {
     dialog.ccloudLoading = false;
     renderDialog();
@@ -23674,11 +23729,17 @@ async function loadCCloudConfigForProject(dialog, projectId, refresh = false) {
     const config2 = await request("db.ccloud.config", { workspaceId: project.id, path: project.path, ...refresh ? { refresh: true } : {} });
     if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return;
     dialog.ccloudConfig = config2;
+    dialog.ccloudLoading = false;
+    renderDialog();
+    if (!config2.error && config2.resources.length > 0) {
+      void loadCCloudObserveForProject(dialog, project, token, dialog.draft.ccloudEnv || "non-pro", refresh);
+    }
+    return;
   } catch (error) {
     if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return;
     dialog.ccloudConfig = { path: project.path, name: project.name, resources: [], envs: [], error: message(error) };
   } finally {
-    if (state.dialog === dialog && dialog.configLoadToken === token) {
+    if (state.dialog === dialog && dialog.configLoadToken === token && dialog.ccloudLoading) {
       dialog.ccloudLoading = false;
       renderDialog();
     }
@@ -23751,14 +23812,15 @@ async function loadTable(tab, offset = tab.offset) {
   renderPane();
   renderStatus();
 }
-function tablesToNamespace(tables) {
+function tablesToNamespace(tables, conn) {
+  const isCCloudMysql = conn?.engine === "ccloud" && (conn.ccloud?.resourceType ?? "").toLowerCase() !== "postgresql";
   const namespace = {};
   const add = (key, table) => {
     if (key && !(key in namespace)) namespace[key] = table.columns.map((column) => column.name);
   };
   for (const table of tables) {
     add(table.name, table);
-    add(`${table.schema}.${table.name}`, table);
+    if (!isCCloudMysql) add(`${table.schema}.${table.name}`, table);
   }
   return namespace;
 }
@@ -23777,7 +23839,7 @@ async function loadQueryTabContext(tab, schema) {
     persistNow();
     const conn = connectionFor(tab);
     const handle = editors.get(tab.id);
-    if (handle) handle.setContext(conn?.engine ?? "sqlite", tablesToNamespace(tab.tables), conn?.ccloud?.resourceType);
+    if (handle) handle.setContext(conn?.engine ?? "sqlite", tablesToNamespace(tab.tables, conn), conn?.ccloud?.resourceType);
     renderPane();
     renderTabs();
   } catch (error) {
@@ -24502,6 +24564,7 @@ function renderConnection(connection, term) {
         ${connection.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="\u5207\u6362\u7F6E\u9876">${connection.pinned ? "\u2605" : "\u2606"}</button>
         ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
+        <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="\u4ECE\u5217\u8868\u79FB\u9664\u8FDE\u63A5">\xD7</button>
       </div>
       ${open ? bodyHtml : ""}
     </div>`;
@@ -24623,7 +24686,7 @@ function mountEditor(tab) {
   const engine = conn?.engine ?? "sqlite";
   const connSchema = schemaStateFor(tab.connectionId);
   const tables = tab.tables?.length ? tab.tables : tab.schema === connSchema.activeSchema ? connSchema.tables : [];
-  const namespace = tablesToNamespace(tables);
+  const namespace = tablesToNamespace(tables, conn);
   let handle = editors.get(tab.id);
   if (!handle) {
     handle = createEditor(
@@ -24836,6 +24899,11 @@ function ccloudResourceCard(entry, selectedKey) {
   const pills = (reasons ?? []).map(
     (reason) => `<span class="ccloud-pill tier-${attr(tier ?? "other")}">${esc(reason)}</span>`
   ).join("");
+  const subParts = [
+    ...item.identity && item.identity !== item.name ? [`\u5E93: ${item.identity}`] : [],
+    item.masterHost || `cluster:${item.clusterId} #${item.resourceId}`,
+    ...item.desc ? [item.desc] : []
+  ];
   return `
     <button type="button" class="ccloud-card ${selected ? "selected" : ""}"
       data-act="ccloud-select-resource" data-key="${attr(key)}">
@@ -24845,7 +24913,7 @@ function ccloudResourceCard(entry, selectedKey) {
         <span class="ccloud-pill">${esc(item.resourceType)}</span>
         ${item.production ? '<span class="ccloud-pill env-pro">\u751F\u4EA7\u53EA\u8BFB</span>' : ""}
       </div>
-      <div class="ccloud-card-sub">${esc(item.masterHost || `cluster:${item.clusterId} #${item.resourceId}`)}${item.desc ? ` \xB7 ${esc(item.desc)}` : ""}</div>
+      <div class="ccloud-card-sub">${esc(subParts.join(" \xB7 "))}</div>
       ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ""}
     </button>`;
 }
@@ -24916,7 +24984,7 @@ function ccloudDialogFields(dialog) {
     <div class="ccloud-resource-list" id="ccloud-resource-list">
       ${dialog.ccloudLoading ? '<div class="field-note">\u6B63\u5728\u8BFB\u53D6\u672C\u5730 .ccloud.yml\u2026</div>' : ccloudResourceListHtml(d, config2)}
     </div>
-    ${config2 ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config2))}</div>` : ""}
+    ${config2 ? `<div class="field-note"><span id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config2))}</span><span id="ccloud-observe-status">${dialog.ccloudObserving ? " \xB7 \u6B63\u5728\u67E5\u8BE2\u8FD0\u884C\u6001\u4F9D\u8D56\u2026" : dialog.ccloudObserveNote ? ` \xB7 ${esc(dialog.ccloudObserveNote)}` : ""}</span></div>` : ""}
     <div class="ccloud-dialog-actions">
       <button type="button" class="mini-btn" data-act="ccloud-refresh" ${dialog.ccloudLoading ? "disabled" : ""}>
         ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u5237\u65B0 .ccloud.yml"}
@@ -25156,6 +25224,23 @@ function onClick(event) {
         state.dialog = { kind: "connection", id, draft: draftFrom(meta2) };
         renderDialog();
       }
+      break;
+    }
+    case "remove-connection": {
+      const meta2 = state.connections.find((connection) => connection.id === id);
+      if (!meta2) break;
+      state.dialog = {
+        kind: "confirm",
+        title: "\u79FB\u9664\u8FDE\u63A5",
+        message: meta2.engine === "ccloud" ? `\u786E\u5B9A\u5C06 CCloud \u8FDE\u63A5\u300C${meta2.name}\u300D\u4ECE\u5217\u8868\u4E2D\u79FB\u9664\u5417\uFF1F\uFF08\u4E0D\u4F1A\u5F71\u54CD\u8FDC\u7AEF\u6570\u636E\u5E93\u6216 .ccloud.yml\uFF0C\u53EF\u968F\u65F6\u91CD\u65B0\u6DFB\u52A0\uFF09` : `\u786E\u5B9A\u5220\u9664\u8FDE\u63A5\u300C${meta2.name}\u300D\u5417\uFF1F\uFF08\u4FDD\u5B58\u7684\u5BC6\u7801\u4E5F\u4F1A\u4E00\u5E76\u6E05\u9664\uFF09`,
+        confirmText: "\u786E\u8BA4\u79FB\u9664"
+      };
+      confirmAction = () => {
+        state.dialog = null;
+        renderDialog();
+        void deleteConnection(meta2.id);
+      };
+      renderDialog();
       break;
     }
     case "new-query": {
@@ -25497,9 +25582,11 @@ function onClick(event) {
     case "save-connection":
       if (state.dialog?.kind === "connection") void saveConnection(state.dialog);
       break;
-    case "delete-connection":
-      if (state.dialog?.kind === "connection" && state.dialog.id) void deleteConnection(state.dialog.id);
+    case "delete-connection": {
+      const targetId = id || (state.dialog?.kind === "connection" ? state.dialog.id : "");
+      if (targetId) void deleteConnection(targetId);
       break;
+    }
   }
 }
 function emptyResult() {
@@ -25694,6 +25781,10 @@ function onChange(event) {
     } else if (field === "ccloudEnv") {
       dialog.draft.ccloudResource = "";
       renderDialog();
+      const project = dialog.ccloudProjects?.find((item) => item.id === dialog.draft.ccloudProject);
+      if (project && dialog.ccloudConfig && !dialog.ccloudConfig.error && dialog.configLoadToken) {
+        void loadCCloudObserveForProject(dialog, project, dialog.configLoadToken, String(value) || "non-pro");
+      }
     }
   }
 }
@@ -25865,9 +25956,21 @@ async function deleteConnection(id) {
   try {
     await request("db.connections.delete", { id });
     delete state.schemasByConn[id];
+    for (const key of [...state.expanded]) {
+      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`cat:${id}:`) || key.startsWith(`t:${id}:`) || key.startsWith(`tc:${id}:`)) {
+        state.expanded.delete(key);
+      }
+    }
+    for (const key of Object.keys(state.tableDetails)) {
+      if (key.startsWith(`${id}:`)) delete state.tableDetails[key];
+    }
+    for (const key of Object.keys(state.tableDetailsErrors)) {
+      if (key.startsWith(`${id}:`)) delete state.tableDetailsErrors[key];
+    }
+    if (state.selectedTable?.connectionId === id) state.selectedTable = null;
     state.dialog = null;
     await loadConnections();
-    toast("\u8FDE\u63A5\u5DF2\u5220\u9664", "success");
+    toast("\u8FDE\u63A5\u5DF2\u79FB\u9664", "success");
   } catch (error) {
     toast(message(error), "error");
   }

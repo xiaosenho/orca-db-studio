@@ -17,6 +17,7 @@ import type {
   CCloudRankedResource,
   CCloudRepoConfig,
   CCloudResourceCandidate,
+  CCloudRuntimeDependency,
   Cell
 } from './protocol'
 import {
@@ -302,12 +303,17 @@ function cliFailure(error: unknown, stderr: string): QueryError {
   return new QueryError(authHint(`CCloud CLI 执行失败：${message.slice(0, 500) || '未知错误'}`))
 }
 
-export async function runCCloudCli(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
+export async function runCCloudCli(
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs = CLI_TIMEOUT_MS
+): Promise<string> {
   const binary = await resolveCliBinary()
   try {
     const result = await execFileAsync(binary, args, {
       cwd,
-      timeout: CLI_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: CLI_MAX_BUFFER,
       windowsHide: true,
       ...(signal ? { signal } : {})
@@ -434,7 +440,10 @@ export async function ccloudQuery(options: {
     throw new QueryError(authHint(`CCloud CLI 返回了无法识别的响应${detail ? `：${detail}` : '，请检查 CLI 版本与登录状态。'}`))
   }
   if (data.querySuccess !== true) {
-    const message = typeof data.message === 'string' && data.message ? sanitizeErrorMessage(data.message) : 'CCloud 查询失败'
+    const rawMsg = typeof data.message === 'string' && data.message ? sanitizeErrorMessage(data.message) : 'CCloud 查询失败'
+    const message = /禁止跨库查询/.test(rawMsg)
+      ? `${rawMsg}（CCloud 资源已绑定单库，SQL 中请勿加库名前缀如 db.table 或跨库查询，请直接写表名）`
+      : rawMsg
     throw new QueryError(authHint(message))
   }
   const rawResult = typeof data.result === 'string' ? data.result : undefined
@@ -589,6 +598,8 @@ export function mapCCloudConfig(
         resourceType,
         name,
         masterHost: String(resource.masterHost ?? ''),
+        ...(resource.slaveHost ? { slaveHost: String(resource.slaveHost) } : {}),
+        ...(resource.readHost ? { readHost: String(resource.readHost) } : {}),
         env,
         envSource,
         ...(clusterName ? { clusterName } : {}),
@@ -794,6 +805,332 @@ export async function extractRepoTableNames(repoPath: string, maxTables = 30): P
   return [...tables]
 }
 
+// ---------------------------------------------------------------- APM Runtime Dependency Discovery (observe dependencies) ----------------------------------------------------------------
+
+const OBSERVE_TIMEOUT_MS = 15_000
+const OBSERVE_CACHE_TTL_MS = 15 * 60 * 1000
+const OBSERVE_EMPTY_TTL_MS = 3 * 60 * 1000
+const OBSERVE_CONCURRENCY = 3
+const OBSERVE_WINDOW_HOURS = 48
+const OBSERVE_MAX_APPS = 8
+
+const SQL_CALL_TYPES = new Set([
+  'MYSQL', 'MARIADB', 'POSTGRES', 'POSTGRESQL', 'PG', 'POLARDB', 'OCEANBASE', 'TIDB', 'EDGEMYSQL', 'SQL', 'JDBC'
+])
+const NON_SQL_CALL_TYPES = new Set([
+  'REDIS', 'KAFKA', 'ROCKETMQ', 'RABBITMQ', 'MQ', 'MONGO', 'MONGODB', 'ES', 'ELASTICSEARCH',
+  'DUBBO', 'HTTP', 'HTTPS', 'GRPC', 'RPC', 'THRIFT', 'MEMCACHED', 'OSS', 'S3', 'MINIO', 'NACOS', 'ZK', 'ZOOKEEPER'
+])
+
+type ObserveAppCacheEntry = {
+  repoKey: string
+  at: number
+  ttl: number
+  deps: CCloudRuntimeDependency[]
+}
+const observeAppCache = new Map<string, ObserveAppCacheEntry>()
+
+function canonicalRepoKey(repoPath: string): string {
+  const resolved = path.resolve(repoPath)
+  try { return realpathSync(resolved) } catch { return resolved }
+}
+
+function observeAppCacheKey(repoKey: string, clusterId: number, appId: string, psdcloudId?: number): string {
+  return `${repoKey}|${clusterId}|${appId}|${psdcloudId ?? ''}`
+}
+
+export function clearCCloudObserveCache(repoPath?: string): void {
+  if (!repoPath) {
+    observeAppCache.clear()
+    return
+  }
+  const key = canonicalRepoKey(repoPath)
+  for (const [entryKey, entry] of [...observeAppCache.entries()]) {
+    if (entry.repoKey === key) observeAppCache.delete(entryKey)
+  }
+}
+
+/** Returns all fresh cached runtime dependencies for a repository (0 CLI calls). */
+export function getCachedCCloudObserveDeps(repoPath: string, now = Date.now()): CCloudRuntimeDependency[] {
+  const key = canonicalRepoKey(repoPath)
+  const out: CCloudRuntimeDependency[] = []
+  for (const [entryKey, entry] of [...observeAppCache.entries()]) {
+    if (entry.repoKey !== key) continue
+    if (now - entry.at >= entry.ttl) {
+      observeAppCache.delete(entryKey)
+      continue
+    }
+    out.push(...entry.deps)
+  }
+  return out
+}
+
+/** Normalizes a host string by stripping protocol, path, port and lowercasing. */
+export function normalizeHostName(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== 'string') return ''
+  let value = raw.trim().toLowerCase()
+  if (!value) return ''
+  value = value.replace(/^[a-z0-9+.-]+:\/\//, '')
+  const slash = value.indexOf('/')
+  if (slash >= 0) value = value.slice(0, slash)
+  const at = value.lastIndexOf('@')
+  if (at >= 0) value = value.slice(at + 1)
+  // Strip `:port` (IPv4/domain; ignore bare IPv6 without brackets)
+  const colon = value.lastIndexOf(':')
+  if (colon > 0 && /^\d+$/.test(value.slice(colon + 1)) && !value.includes(']')) {
+    value = value.slice(0, colon)
+  }
+  return value.trim()
+}
+
+function appEnvForObserve(app: CCloudApp): string {
+  return normalizeCCloudEnv(app.envType ?? app.envName ?? app.displayName ?? '')
+}
+
+function isCanonicalEnvName(app: CCloudApp): boolean {
+  const raw = (app.envName ?? app.envType ?? '').trim().toLowerCase()
+  return raw === 'fat' || raw === 'test' || raw === 'dev' || raw === 'uat' || raw === 'pro' || raw === 'prod'
+}
+
+function appBackendPriority(appName: string): number {
+  const lower = appName.toLowerCase()
+  if (/(?:provider|dubbo|core|service|server|dao|repo|data)/.test(lower)) return 0
+  if (/(?:consumer|worker|schedule|job|task|sync)/.test(lower)) return 1
+  if (/(?:api|bff|gateway|web|admin)/.test(lower)) return 2
+  return 3
+}
+
+/**
+ * Selects up to `maxApps` apps to query via `observe dependencies`, matching the active env filter,
+ * deduplicating secondary sub-envs (e.g. preferring `fat` over `fatone` for the same appName),
+ * and prioritizing backend/data-access services.
+ */
+export function selectAppsForObserve(
+  apps: CCloudApp[],
+  envFilter?: string,
+  maxApps = OBSERVE_MAX_APPS
+): CCloudApp[] {
+  const valid = apps.filter((app) =>
+    typeof app.appId === 'string' && app.appId.trim().length > 0 &&
+    Number.isInteger(Number(app.clusterId)) && Number(app.clusterId) > 0
+  )
+  const filter = (envFilter ?? 'non-pro').trim().toLowerCase()
+  const filtered = valid.filter((app) => {
+    const env = appEnvForObserve(app)
+    if (!filter || filter === 'all') return true
+    if (filter === 'non-pro' || filter === 'auto') return env !== 'pro'
+    return env === filter
+  })
+
+  const scored = filtered.map((app) => {
+    const env = appEnvForObserve(app)
+    const canonical = isCanonicalEnvName(app) ? 0 : 1
+    const envRank = envSortOrder(env)
+    const roleRank = appBackendPriority(app.appName ?? '')
+    return { app, env, canonical, envRank, roleRank }
+  })
+  scored.sort((a, b) =>
+    a.canonical - b.canonical ||
+    a.envRank - b.envRank ||
+    a.roleRank - b.roleRank ||
+    String(a.app.appName ?? '').localeCompare(String(b.app.appName ?? ''))
+  )
+
+  // Prefer one canonical app per (appName, normalizedEnv) before adding sub-env variants.
+  const primaryByEnv = new Map<string, CCloudApp[]>()
+  const secondary: CCloudApp[] = []
+  const seenGroup = new Set<string>()
+  const seenAppId = new Set<string>()
+  for (const entry of scored) {
+    const appId = entry.app.appId!.trim()
+    const idKey = `${entry.app.clusterId}:${appId}`
+    if (seenAppId.has(idKey)) continue
+    seenAppId.add(idKey)
+    const groupKey = `${(entry.app.appName ?? appId).trim().toLowerCase()}|${entry.env}`
+    if (!seenGroup.has(groupKey)) {
+      seenGroup.add(groupKey)
+      const list = primaryByEnv.get(entry.env) ?? []
+      list.push(entry.app)
+      primaryByEnv.set(entry.env, list)
+    } else {
+      secondary.push(entry.app)
+    }
+  }
+  const primary: CCloudApp[] = []
+  const envQueues = [...primaryByEnv.entries()]
+    .sort((a, b) => envSortOrder(a[0]) - envSortOrder(b[0]) || a[0].localeCompare(b[0]))
+    .map(([, list]) => [...list])
+  // Round-robin across environments so `all` / `non-pro` cover every active env (e.g. test + dev + pro) within maxApps.
+  let remaining = true
+  while (remaining) {
+    remaining = false
+    for (const queue of envQueues) {
+      const next = queue.shift()
+      if (next) {
+        primary.push(next)
+        remaining = true
+      }
+    }
+  }
+  return [...primary, ...secondary].slice(0, Math.max(1, maxApps))
+}
+
+function isSqlDependency(callTypeName: string, db: string): boolean {
+  const upper = callTypeName.trim().toUpperCase()
+  if (SQL_CALL_TYPES.has(upper)) return true
+  if (NON_SQL_CALL_TYPES.has(upper)) return false
+  return Boolean(db)
+}
+
+function formatRfc3339Utc(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+/** Fetches APM runtime SQL dependencies for a single app with 15-minute TTL caching and silent error fallback. */
+export async function fetchAppRuntimeDependencies(
+  repoPath: string,
+  app: CCloudApp,
+  options?: { refresh?: boolean; signal?: AbortSignal; now?: number; timeoutMs?: number }
+): Promise<{ deps: CCloudRuntimeDependency[]; fromCache: boolean }> {
+  const appId = app.appId?.trim() ?? ''
+  const clusterId = Number(app.clusterId)
+  if (!appId || !Number.isInteger(clusterId) || clusterId < 1) {
+    return { deps: [], fromCache: true }
+  }
+  const psdcloudId = Number.isInteger(Number(app.psdcloudId)) && Number(app.psdcloudId) > 0
+    ? Number(app.psdcloudId)
+    : undefined
+  const repoKey = canonicalRepoKey(repoPath)
+  const key = observeAppCacheKey(repoKey, clusterId, appId, psdcloudId)
+  const now = options?.now ?? Date.now()
+
+  if (!options?.refresh) {
+    const cached = observeAppCache.get(key)
+    if (cached && now - cached.at < cached.ttl) {
+      return { deps: cached.deps, fromCache: true }
+    }
+  }
+  if (options?.signal?.aborted) {
+    throw new QueryError('运行态依赖查询已取消。')
+  }
+
+  const endTime = formatRfc3339Utc(now)
+  const startTime = formatRfc3339Utc(now - OBSERVE_WINDOW_HOURS * 3600 * 1000)
+  const args = [
+    'observe', 'dependencies',
+    '--cluster-id', String(clusterId),
+    '--app-id', appId,
+    ...(psdcloudId ? ['--psdcloud-id', String(psdcloudId)] : []),
+    '--start-time', startTime,
+    '--end-time', endTime,
+    '--request-timeout', String(Math.max(1, Math.round((options?.timeoutMs ?? OBSERVE_TIMEOUT_MS) / 1000)))
+  ]
+
+  let stdout: string
+  try {
+    stdout = await runCCloudCli(args, repoPath, options?.signal, options?.timeoutMs ?? OBSERVE_TIMEOUT_MS)
+  } catch (error) {
+    if (options?.signal?.aborted) throw error
+    observeAppCache.set(key, { repoKey, at: now, ttl: OBSERVE_EMPTY_TTL_MS, deps: [] })
+    return { deps: [], fromCache: false }
+  }
+
+  const parsed = parseCliJson(stdout) as {
+    data?: {
+      appName?: unknown
+      dependencies?: Array<{
+        callTypeName?: unknown
+        calleeHost?: unknown
+        db?: unknown
+        calleeMetadata?: { host?: unknown; db?: unknown; port?: unknown; clusterId?: unknown } | null
+      }>
+    }
+  } | null
+
+  const rawDeps = Array.isArray(parsed?.data?.dependencies) ? parsed!.data!.dependencies! : []
+  const appName = (typeof parsed?.data?.appName === 'string' && parsed.data.appName.trim())
+    || app.appName?.trim()
+    || appId
+  const env = appEnvForObserve(app)
+  const envName = (app.envName ?? app.envType ?? '').trim() || undefined
+
+  const deps: CCloudRuntimeDependency[] = []
+  const seenDep = new Set<string>()
+  for (const dep of rawDeps) {
+    const callTypeName = typeof dep.callTypeName === 'string' ? dep.callTypeName.trim() : ''
+    const dbRaw = (typeof dep.db === 'string' && dep.db.trim())
+      || (typeof dep.calleeMetadata?.db === 'string' && dep.calleeMetadata.db.trim())
+      || ''
+    if (!isSqlDependency(callTypeName, dbRaw)) continue
+    const hostRaw = (typeof dep.calleeHost === 'string' && dep.calleeHost.trim())
+      || (typeof dep.calleeMetadata?.host === 'string' && dep.calleeMetadata.host.trim())
+      || ''
+    const calleeHost = normalizeHostName(hostRaw)
+    if (!calleeHost) continue
+    const portNum = Number(dep.calleeMetadata?.port)
+    const port = Number.isInteger(portNum) && portNum > 0 ? portNum : undefined
+    const depKey = `${calleeHost}|${dbRaw.toLowerCase()}|${callTypeName.toUpperCase()}`
+    if (seenDep.has(depKey)) continue
+    seenDep.add(depKey)
+    deps.push({
+      appId,
+      appName,
+      clusterId,
+      env,
+      ...(envName ? { envName } : {}),
+      callTypeName: callTypeName || 'SQL',
+      calleeHost,
+      ...(dbRaw ? { db: dbRaw } : {}),
+      ...(port ? { port } : {})
+    })
+  }
+
+  observeAppCache.set(key, {
+    repoKey,
+    at: now,
+    ttl: deps.length > 0 ? OBSERVE_CACHE_TTL_MS : OBSERVE_EMPTY_TTL_MS,
+    deps
+  })
+  if (observeAppCache.size > 400) {
+    const oldest = [...observeAppCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+    if (oldest) observeAppCache.delete(oldest[0])
+  }
+  return { deps, fromCache: false }
+}
+
+/**
+ * Discovers APM runtime SQL dependencies for a repository's `.ccloud.yml` apps with bounded concurrency,
+ * TTL caching, AbortSignal cancellation, and silent fallback on cold/unreachable apps.
+ */
+export async function discoverCCloudRuntimeDependencies(
+  repoPath: string,
+  config: CCloudRepoConfig,
+  options?: { env?: string; refresh?: boolean; signal?: AbortSignal; maxApps?: number; concurrency?: number; now?: number; timeoutMs?: number }
+): Promise<{ dependencies: CCloudRuntimeDependency[]; queriedApps: number; fromCache: boolean }> {
+  const apps = selectAppsForObserve(config.apps ?? [], options?.env, options?.maxApps ?? OBSERVE_MAX_APPS)
+  if (apps.length === 0) {
+    return { dependencies: getCachedCCloudObserveDeps(repoPath, options?.now), queriedApps: 0, fromCache: true }
+  }
+  const concurrency = Math.max(1, Math.min(OBSERVE_CONCURRENCY, options?.concurrency ?? OBSERVE_CONCURRENCY))
+  let nextIdx = 0
+  let anyLiveQuery = false
+
+  const worker = async (): Promise<void> => {
+    while (nextIdx < apps.length) {
+      if (options?.signal?.aborted) return
+      const app = apps[nextIdx++]
+      const res = await fetchAppRuntimeDependencies(repoPath, app, options)
+      if (!res.fromCache) anyLiveQuery = true
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, apps.length) }, () => worker()))
+  return {
+    dependencies: getCachedCCloudObserveDeps(repoPath, options?.now),
+    queriedApps: apps.length,
+    fromCache: !anyLiveQuery
+  }
+}
+
 // ---------------------------------------------------------------- L0/L1/L2 Smart Recognition Engine ----------------------------------------------------------------
 
 const CCLOUD_STOP_TOKENS = new Set([
@@ -848,14 +1185,23 @@ export type RecognitionOptions = {
   history?: CCloudHistoryEntry[]
   configClues?: LocalConfigClue[]
   probedMatches?: Map<string, string[]>
+  runtimeDeps?: CCloudRuntimeDependency[]
 }
 
 function candidateUid(item: Pick<CCloudResourceCandidate, 'clusterId' | 'resourceId' | 'psdcloudId'>): string {
   return `${item.clusterId}:${item.resourceId}:${item.psdcloudId ?? ''}`
 }
 
+function calibrateEnvFromDeps(deps: CCloudRuntimeDependency[]): string | null {
+  const known = deps.map((d) => normalizeCCloudEnv(d.env)).filter((e) => e !== 'unknown')
+  if (known.length === 0) return null
+  if (known.includes('pro')) return 'pro'
+  return known.sort((a, b) => envSortOrder(a) - envSortOrder(b) || a.localeCompare(b))[0] ?? null
+}
+
 /**
- * Builds a project -> environment -> databases mapping using the 4-layer smart recognition pipeline:
+ * Builds a project -> environment -> databases mapping using the 5-layer smart recognition pipeline:
+ * - runtime: APM `observe dependencies` exact calleeHost (+ db) matching & mixed-cluster env calibration
  * - L0: History memory (last used DB for this repo/env)
  * - L1: Local static config clues (exact host/dbName from application*.yml / .env*)
  * - L2: Structured scoring (repoName + apps[].projectName/appName + buildTemplates[].name + resource.desc
@@ -874,7 +1220,48 @@ export function buildCCloudEnvironmentGroups(
   recommended: CCloudRankedResource[]
   others: CCloudRankedResource[]
 } {
-  const candidates = mapCCloudConfig(config, repoPath, projectName)
+  const rawCandidates = mapCCloudConfig(config, repoPath, projectName)
+  const runtimeDeps = options.runtimeDeps ?? []
+
+  // Match runtime APM dependencies first so mixed-cluster env calibration applies before grouping.
+  const runtimeHitsByUid = new Map<string, { deps: CCloudRuntimeDependency[]; exactDbMatch: boolean }>()
+  const candidates: CCloudResourceCandidate[] = rawCandidates.map((item) => {
+    if (runtimeDeps.length === 0) return item
+    const hosts = new Set(
+      [item.masterHost, item.slaveHost, item.readHost].map(normalizeHostName).filter(Boolean)
+    )
+    if (hosts.size === 0) return item
+    const names = new Set(
+      [item.name, item.identity].map((v) => (v ?? '').trim().toLowerCase()).filter(Boolean)
+    )
+    const matched: CCloudRuntimeDependency[] = []
+    let exactDbMatch = false
+    for (const dep of runtimeDeps) {
+      const depHost = normalizeHostName(dep.calleeHost)
+      if (!depHost || !hosts.has(depHost)) continue
+      const depDb = (dep.db ?? '').trim().toLowerCase()
+      if (depDb) {
+        if (!names.has(depDb)) continue
+        exactDbMatch = true
+        matched.push(dep)
+      } else {
+        matched.push(dep)
+      }
+    }
+    if (matched.length === 0) return item
+    runtimeHitsByUid.set(candidateUid(item), { deps: matched, exactDbMatch })
+    const calibratedEnv = calibrateEnvFromDeps(matched)
+    if (calibratedEnv) {
+      return {
+        ...item,
+        env: calibratedEnv,
+        envSource: 'runtime',
+        production: calibratedEnv === 'pro'
+      }
+    }
+    return item
+  })
+
   const apps = config.apps ?? []
   const buildTemplates = config.buildTemplates ?? []
   const appNames = [...new Set(apps.map((app) => app.appName?.trim()).filter((name): name is string => Boolean(name)))]
@@ -919,10 +1306,27 @@ export function buildCCloudEnvironmentGroups(
     let tier: CCloudMatchTier = 'other'
     let score = 0
 
+    // Highest priority: APM runtime dependency exact match
+    const runtimeHit = runtimeHitsByUid.get(uid)
+    if (runtimeHit && runtimeHit.deps.length > 0) {
+      tier = 'runtime'
+      const sameCluster = runtimeHit.deps.some((d) => d.clusterId === item.clusterId)
+      score += (runtimeHit.exactDbMatch ? 900 : 720) + (sameCluster ? 20 : 0)
+      const seenLabels = new Set<string>()
+      for (const dep of runtimeHit.deps) {
+        const envTag = dep.envName || dep.env
+        const label = `运行态依赖 · ${dep.appName}${envTag && envTag !== 'unknown' ? ` (${envTag})` : ''}${dep.db ? ` · ${dep.db}` : ''}`
+        if (seenLabels.has(label)) continue
+        seenLabels.add(label)
+        reasons.push(label)
+        if (seenLabels.size >= 2) break
+      }
+    }
+
     // L0: History memory
     const hist = historyByUid.get(uid)
     if (hist) {
-      tier = 'L0'
+      if (tier === 'other') tier = 'L0'
       score += 500
       reasons.push('上次使用')
     }

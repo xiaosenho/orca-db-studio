@@ -55,6 +55,11 @@ export class CCloudDriver implements DatabaseDriver {
   readonly engine = 'ccloud' as const
   private config: DriverConfig | null = null
   private currentSchema = ''
+  private boundDatabase = ''
+
+  resolvedDatabase(): string | undefined {
+    return this.boundDatabase || undefined
+  }
 
   private isPostgres(): boolean {
     return (this.config?.ccloud?.resourceType ?? '').toLowerCase() === 'postgresql'
@@ -111,6 +116,15 @@ export class CCloudDriver implements DatabaseDriver {
       const col = Math.max(0, resultColumn(result, ['schema_name']))
       return result.rows.map((row) => String(row[col] ?? '').trim()).filter(Boolean)
     }
+    // CCloud MySQL-family resources are pre-bound to one single database; cross-DB queries are rejected.
+    try {
+      const current = await this.run('SELECT DATABASE()')
+      const db = String(current.rows[0]?.[0] ?? '').trim()
+      if (db && !SYSTEM_SCHEMAS.has(db.toLowerCase())) {
+        this.boundDatabase = db
+        return [db]
+      }
+    } catch { /* fall back to SHOW DATABASES if SELECT DATABASE() is unavailable */ }
     const result = await this.run('SHOW DATABASES')
     const column = Math.max(0, resultColumn(result, ['database']))
     return result.rows
@@ -142,39 +156,27 @@ export class CCloudDriver implements DatabaseDriver {
         }))
     }
 
-    let rows: (string | number | boolean | null)[][] = []
+    // CCloud MySQL-family resources are bound to one DB and reject cross-DB queries (and display names
+    // in `.ccloud.yml` such as "EN5主服务" may differ from the real DB name). Always run unqualified
+    // SHOW FULL TABLES / SHOW TABLES and extract the true database name from `Tables_in_<db>`.
+    let result: CCloudQueryResult
     let hasType = false
-    if (target) {
-      let lastError: unknown = null
-      let loaded = false
-      try {
-        const result = await this.run(`SHOW FULL TABLES FROM ${quoteIdent(target, 'mysql')}`)
-        rows = result.rows
-        hasType = resultColumn(result, ['table_type']) >= 0
-        loaded = true
-      } catch (error) {
-        lastError = error
-      }
-      if (!loaded) {
-        try {
-          rows = (await this.run(`SHOW TABLES FROM ${quoteIdent(target, 'mysql')}`)).rows
-          loaded = true
-        } catch (error) {
-          lastError = error
-        }
-      }
-      // Never silently fall back to another database when an explicit schema failed.
-      if (!loaded) {
-        throw lastError instanceof Error ? lastError : new QueryError(`无法读取数据库 ${target} 的表列表。`)
-      }
-    } else {
-      rows = (await this.run('SHOW TABLES')).rows
+    try {
+      result = await this.run('SHOW FULL TABLES')
+      hasType = resultColumn(result, ['table_type']) >= 0
+    } catch {
+      result = await this.run('SHOW TABLES')
     }
+    const headerMatch = /^Tables_in_(.+)$/i.exec(result.columns[0] ?? '')
+    if (headerMatch?.[1]) {
+      this.boundDatabase = headerMatch[1].trim()
+    }
+    const resolvedSchema = this.boundDatabase || target
 
     // Filter rows BEFORE mapping so table_type column stays aligned with table name.
-    const validRows = rows.filter((row) => String(row[0] ?? '').trim().length > 0)
+    const validRows = result.rows.filter((row) => String(row[0] ?? '').trim().length > 0)
     return validRows.map((row) => ({
-      schema: target,
+      schema: resolvedSchema,
       name: String(row[0] ?? '').trim(),
       kind: hasType && /view/i.test(String(row[1] ?? '')) ? 'view' as const : 'table' as const,
       columns: []
@@ -225,10 +227,8 @@ export class CCloudDriver implements DatabaseDriver {
       }).filter((col) => col.name)
     }
 
-    const qualified = schema
-      ? `${quoteIdent(schema, 'mysql')}.${quoteIdent(table, 'mysql')}`
-      : quoteIdent(table, 'mysql')
-    const result = await this.run(`DESCRIBE ${qualified}`)
+    // Never qualify MySQL CCloud DESCRIBE with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
+    const result = await this.run(`DESCRIBE ${quoteIdent(table, 'mysql')}`)
     const fieldIdx = resultColumn(result, ['field'])
     if (fieldIdx < 0) throw new QueryError(`DESCRIBE ${table} 未返回字段信息。`)
     const typeIdx = resultColumn(result, ['type'])
@@ -275,15 +275,54 @@ export class CCloudDriver implements DatabaseDriver {
       })
       return `CREATE TABLE ${quoteIdent(pgSchema, 'postgres')}.${quoteIdent(table, 'postgres')} (\n${lines.join(',\n')}\n);`
     }
-    const raw = await this.run('SHOW CREATE TABLE ' + (
-      schema ? `${quoteIdent(schema, 'mysql')}.${quoteIdent(table, 'mysql')}` : quoteIdent(table, 'mysql')
-    ))
-    const ddlIdx = raw.columns.findIndex((column) => /create (table|view)/i.test(column))
-    const ddl = ddlIdx >= 0 ? String(raw.rows[0]?.[ddlIdx] ?? '') : ''
-    if (isDdlTruncated(ddl)) {
-      throw new QueryError('CCloud CLI 截断了 SHOW CREATE TABLE 输出，无法提供完整 DDL；请使用 DESCRIBE 或只读 SQL 查看表结构。')
+    // Never qualify MySQL CCloud SHOW CREATE TABLE with `schema`.`table` (triggers "禁止跨库查询").
+    const quotedTable = quoteIdent(table, 'mysql')
+    let ddl = ''
+    try {
+      const raw = await this.run(`SHOW CREATE TABLE ${quotedTable}`)
+      const ddlIdx = raw.columns.findIndex((column) => /create (table|view)/i.test(column))
+      ddl = ddlIdx >= 0 ? String(raw.rows[0]?.[ddlIdx] ?? '') : ''
+    } catch {
+      ddl = ''
     }
-    return ddl
+    if (!isDdlTruncated(ddl)) {
+      return ddl
+    }
+    // CCloud CLI truncates wide SHOW CREATE TABLE cells (~65 chars); reconstruct full DDL via DESCRIBE + SHOW INDEX.
+    try {
+      const columns = await this.describeColumns('', table)
+      if (columns.length > 0) {
+        const details = await this.tableDetails('', table).catch(() => ({
+          indexes: [], foreignKeys: [], triggers: [], partitions: []
+        }))
+        const lines = columns.map((column) => {
+          const parts = [`  ${quoteIdent(column.name, 'mysql')} ${column.type || 'text'}`]
+          if (!column.nullable) parts.push('NOT NULL')
+          if (column.defaultValue !== null && column.defaultValue !== undefined) {
+            const def = column.defaultValue
+            parts.push(
+              /^(?:CURRENT_TIMESTAMP(?:\(\d*\))?|NULL)$/i.test(def)
+                ? `DEFAULT ${def}`
+                : `DEFAULT ${sqlString(def, 'mysql')}`
+            )
+          }
+          if (column.autoIncrement) parts.push('AUTO_INCREMENT')
+          return parts.join(' ')
+        })
+        const pkCols = details.indexes.find((idx) => idx.primary)?.columns
+          ?? columns.filter((col) => col.key === 'PK').map((col) => col.name)
+        if (pkCols.length > 0) {
+          lines.push(`  PRIMARY KEY (${pkCols.map((c) => quoteIdent(c, 'mysql')).join(', ')})`)
+        }
+        for (const idx of details.indexes) {
+          if (idx.primary || idx.columns.length === 0) continue
+          const kind = idx.unique ? 'UNIQUE KEY' : 'KEY'
+          lines.push(`  ${kind} ${quoteIdent(idx.name, 'mysql')} (${idx.columns.map((c) => quoteIdent(c, 'mysql')).join(', ')})`)
+        }
+        return `-- 注意：CCloud CLI 截断了 SHOW CREATE TABLE 输出，以下结构由 DESCRIBE 与 SHOW INDEX 还原（不含表注释/外键/存储引擎选项）\nCREATE TABLE ${quotedTable} (\n${lines.join(',\n')}\n);`
+      }
+    } catch { /* fall through to explicit truncation error */ }
+    throw new QueryError('CCloud CLI 截断了 SHOW CREATE TABLE 输出，无法提供完整 DDL；请使用 DESCRIBE 或只读 SQL 查看表结构。')
   }
 
   async tableDetails(schema: string, table: string): Promise<TableDetails> {
@@ -314,10 +353,8 @@ export class CCloudDriver implements DatabaseDriver {
       return { indexes, foreignKeys: [], triggers: [], partitions: [] }
     }
 
-    const qualified = schema
-      ? `${quoteIdent(schema, 'mysql')}.${quoteIdent(table, 'mysql')}`
-      : quoteIdent(table, 'mysql')
-    const result = await this.run(`SHOW INDEX FROM ${qualified}`)
+    // Never qualify MySQL CCloud SHOW INDEX with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
+    const result = await this.run(`SHOW INDEX FROM ${quoteIdent(table, 'mysql')}`)
     const keyIdx = resultColumn(result, ['key_name'])
     const columnIdx = resultColumn(result, ['column_name'])
     const uniqueIdx = resultColumn(result, ['non_unique'])
@@ -351,7 +388,9 @@ export class CCloudDriver implements DatabaseDriver {
   }
 
   tableSelectSql(schema: string, table: string, limit: number, offset: number, options?: TableQueryOptions): string {
-    return buildTableSelectSql(this.dialectEngine(), schema, table, {
+    // CCloud MySQL-family rejects `schema`.`table` with "禁止跨库查询"; keep schema only for PostgreSQL.
+    const effectiveSchema = this.isPostgres() ? schema : ''
+    return buildTableSelectSql(this.dialectEngine(), effectiveSchema, table, {
       limit,
       offset,
       ...(options ?? {}),

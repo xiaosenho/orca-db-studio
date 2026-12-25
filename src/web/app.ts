@@ -91,6 +91,8 @@ type Dialog =
       ccloudConfig?: CCloudConfigResponse
       ccloudProjects?: CCloudProject[]
       ccloudLoading?: boolean
+      ccloudObserving?: boolean
+      ccloudObserveNote?: string
       ccloudProbing?: boolean
       userPickedProject?: boolean
       configLoadToken?: number
@@ -316,7 +318,7 @@ function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigRespon
       production: Boolean(resource.production || env === 'pro'),
       ...(draft.group.trim() ? { group: draft.group } : { group: `CCloud · ${env}` }),
       host: resource.masterHost,
-      database: resource.name,
+      database: resource.identity?.trim() || resource.name,
       ccloud: {
         repoPath: ccloudConfig.path,
         clusterId: resource.clusterId,
@@ -876,7 +878,7 @@ async function loadSchemaForConnection(connectionId: string | null, schema?: str
         if (tab.schema === answer.activeSchema) {
           tab.tables = [...answer.tables]
           const handle = editors.get(tab.id)
-          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType)
+          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
         }
       } else {
         const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table)
@@ -917,7 +919,7 @@ function syncDiscoveredColumns(connectionId: string | null, schema: string, tabl
       if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns }
       else tab.tables.push({ schema, name: table, kind: 'table', columns })
       const handle = editors.get(tab.id)
-      if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType)
+      if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
     } else if (tab.kind === 'table' && tab.schema === schema && tab.table === table) {
       tab.columns = columns
     }
@@ -929,6 +931,58 @@ async function loadPinnedDatabases(): Promise<void> {
     const answer = await request('db.pinnedDatabases.list')
     state.pinnedDatabases = new Set(answer.keys)
   } catch { /* best-effort */ }
+}
+
+function updateCCloudObserveStatus(dialog: Extract<Dialog, { kind: 'connection' }>): void {
+  const el = document.getElementById('ccloud-observe-status')
+  if (!el) return
+  if (dialog.ccloudObserving) {
+    el.textContent = ' · 正在查询运行态依赖…'
+  } else if (dialog.ccloudObserveNote) {
+    el.textContent = ` · ${dialog.ccloudObserveNote}`
+  } else {
+    el.textContent = ''
+  }
+}
+
+async function loadCCloudObserveForProject(
+  dialog: Extract<Dialog, { kind: 'connection' }>,
+  project: CCloudProject,
+  token: number,
+  env: string,
+  refresh = false
+): Promise<void> {
+  dialog.ccloudObserving = true
+  dialog.ccloudObserveNote = undefined
+  updateCCloudObserveStatus(dialog)
+  try {
+    const enriched = await request('db.ccloud.observe', {
+      workspaceId: project.id,
+      path: project.path,
+      env,
+      ...(refresh ? { refresh: true } : {})
+    })
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== project.id) return
+    dialog.ccloudObserving = false
+    if (!enriched.error) {
+      dialog.ccloudConfig = enriched
+      const meta = enriched.observeMeta
+      if (meta && meta.matchedCount > 0) {
+        dialog.ccloudObserveNote = `运行态依赖精准命中 ${meta.matchedCount} 个库`
+      } else if (meta && meta.queriedApps > 0) {
+        dialog.ccloudObserveNote = '运行态暂无活跃 SQL 依赖，已按本地配置/名称排序'
+      } else {
+        dialog.ccloudObserveNote = undefined
+      }
+      renderCCloudDatabaseList(dialog)
+    }
+    updateCCloudObserveStatus(dialog)
+  } catch {
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== project.id) return
+    dialog.ccloudObserving = false
+    dialog.ccloudObserveNote = undefined
+    updateCCloudObserveStatus(dialog)
+  }
 }
 
 async function loadCCloudConfigForProject(
@@ -944,6 +998,8 @@ async function loadCCloudConfigForProject(
   dialog.draft.ccloudDbFilter = ''
   dialog.draft.ccloudResource = ''
   dialog.ccloudConfig = undefined
+  dialog.ccloudObserving = false
+  dialog.ccloudObserveNote = undefined
   if (!project) {
     dialog.ccloudLoading = false
     renderDialog()
@@ -955,12 +1011,19 @@ async function loadCCloudConfigForProject(
     const config = await request('db.ccloud.config', { workspaceId: project.id, path: project.path, ...(refresh ? { refresh: true } : {}) })
     if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return
     dialog.ccloudConfig = config
+    dialog.ccloudLoading = false
+    renderDialog()
+    // Non-blocking background APM runtime dependency enrichment (silently falls back to L0~L3 on cold env).
+    if (!config.error && config.resources.length > 0) {
+      void loadCCloudObserveForProject(dialog, project, token, dialog.draft.ccloudEnv || 'non-pro', refresh)
+    }
+    return
   } catch (error) {
     if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return
     dialog.ccloudConfig = { path: project.path, name: project.name, resources: [], envs: [], error: message(error) }
   } finally {
     // Only clear loading flag if this request is still the latest one for this dialog.
-    if (state.dialog === dialog && dialog.configLoadToken === token) {
+    if (state.dialog === dialog && dialog.configLoadToken === token && dialog.ccloudLoading) {
       dialog.ccloudLoading = false
       renderDialog()
     }
@@ -1042,14 +1105,15 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
   renderStatus()
 }
 
-function tablesToNamespace(tables: TableInfo[]): Record<string, string[]> {
+function tablesToNamespace(tables: TableInfo[], conn?: ConnectionMeta | null): Record<string, string[]> {
+  const isCCloudMysql = conn?.engine === 'ccloud' && (conn.ccloud?.resourceType ?? '').toLowerCase() !== 'postgresql'
   const namespace: Record<string, string[]> = {}
   const add = (key: string, table: TableInfo) => {
     if (key && !(key in namespace)) namespace[key] = table.columns.map((column) => column.name)
   }
   for (const table of tables) {
     add(table.name, table)
-    add(`${table.schema}.${table.name}`, table)
+    if (!isCCloudMysql) add(`${table.schema}.${table.name}`, table)
   }
   return namespace
 }
@@ -1068,7 +1132,7 @@ async function loadQueryTabContext(tab: QueryTab, schema?: string): Promise<void
     persistNow()
     const conn = connectionFor(tab)
     const handle = editors.get(tab.id)
-    if (handle) handle.setContext(conn?.engine ?? 'sqlite', tablesToNamespace(tab.tables), conn?.ccloud?.resourceType)
+    if (handle) handle.setContext(conn?.engine ?? 'sqlite', tablesToNamespace(tab.tables, conn), conn?.ccloud?.resourceType)
     renderPane()
     renderTabs()
   } catch (error) {
@@ -1803,6 +1867,7 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
         ${connection.production ? '<span class="badge prod">生产</span>' : ''}
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="切换置顶">${connection.pinned ? '★' : '☆'}</button>
         ${connection.engine === 'ccloud' ? '' : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>`}
+        <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="从列表移除连接">×</button>
       </div>
       ${open ? bodyHtml : ''}
     </div>`
@@ -1929,7 +1994,7 @@ function mountEditor(tab: QueryTab): void {
   const engine = conn?.engine ?? 'sqlite'
   const connSchema = schemaStateFor(tab.connectionId)
   const tables = tab.tables?.length ? tab.tables : (tab.schema === connSchema.activeSchema ? connSchema.tables : [])
-  const namespace = tablesToNamespace(tables)
+  const namespace = tablesToNamespace(tables, conn)
   let handle = editors.get(tab.id)
   if (!handle) {
     handle = createEditor(host, tab.sql, engine,
@@ -2142,6 +2207,11 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
   const pills = (reasons ?? []).map((reason) =>
     `<span class="ccloud-pill tier-${attr(tier ?? 'other')}">${esc(reason)}</span>`
   ).join('')
+  const subParts = [
+    ...(item.identity && item.identity !== item.name ? [`库: ${item.identity}`] : []),
+    item.masterHost || `cluster:${item.clusterId} #${item.resourceId}`,
+    ...(item.desc ? [item.desc] : [])
+  ]
   return `
     <button type="button" class="ccloud-card ${selected ? 'selected' : ''}"
       data-act="ccloud-select-resource" data-key="${attr(key)}">
@@ -2151,7 +2221,7 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
         <span class="ccloud-pill">${esc(item.resourceType)}</span>
         ${item.production ? '<span class="ccloud-pill env-pro">生产只读</span>' : ''}
       </div>
-      <div class="ccloud-card-sub">${esc(item.masterHost || `cluster:${item.clusterId} #${item.resourceId}`)}${item.desc ? ` · ${esc(item.desc)}` : ''}</div>
+      <div class="ccloud-card-sub">${esc(subParts.join(' · '))}</div>
       ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ''}
     </button>`
 }
@@ -2229,7 +2299,7 @@ function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): st
     <div class="ccloud-resource-list" id="ccloud-resource-list">
       ${dialog.ccloudLoading ? '<div class="field-note">正在读取本地 .ccloud.yml…</div>' : ccloudResourceListHtml(d, config)}
     </div>
-    ${config ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config))}</div>` : ''}
+    ${config ? `<div class="field-note"><span id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config))}</span><span id="ccloud-observe-status">${dialog.ccloudObserving ? ' · 正在查询运行态依赖…' : dialog.ccloudObserveNote ? ` · ${esc(dialog.ccloudObserveNote)}` : ''}</span></div>` : ''}
     <div class="ccloud-dialog-actions">
       <button type="button" class="mini-btn" data-act="ccloud-refresh" ${dialog.ccloudLoading ? 'disabled' : ''}>
         ${dialog.ccloudLoading ? '读取中…' : '刷新 .ccloud.yml'}
@@ -2483,6 +2553,25 @@ function onClick(event: MouseEvent): void {
     case 'edit-connection': {
       const meta = state.connections.find((connection) => connection.id === id)
       if (meta) { state.dialog = { kind: 'connection', id, draft: draftFrom(meta) }; renderDialog() }
+      break
+    }
+    case 'remove-connection': {
+      const meta = state.connections.find((connection) => connection.id === id)
+      if (!meta) break
+      state.dialog = {
+        kind: 'confirm',
+        title: '移除连接',
+        message: meta.engine === 'ccloud'
+          ? `确定将 CCloud 连接「${meta.name}」从列表中移除吗？（不会影响远端数据库或 .ccloud.yml，可随时重新添加）`
+          : `确定删除连接「${meta.name}」吗？（保存的密码也会一并清除）`,
+        confirmText: '确认移除'
+      }
+      confirmAction = () => {
+        state.dialog = null
+        renderDialog()
+        void deleteConnection(meta.id)
+      }
+      renderDialog()
       break
     }
     case 'new-query': {
@@ -2804,9 +2893,11 @@ function onClick(event: MouseEvent): void {
     case 'save-connection':
       if (state.dialog?.kind === 'connection') void saveConnection(state.dialog)
       break
-    case 'delete-connection':
-      if (state.dialog?.kind === 'connection' && state.dialog.id) void deleteConnection(state.dialog.id)
+    case 'delete-connection': {
+      const targetId = id || (state.dialog?.kind === 'connection' ? state.dialog.id : '')
+      if (targetId) void deleteConnection(targetId)
       break
+    }
   }
 }
 
@@ -3013,6 +3104,10 @@ function onChange(event: Event): void {
     } else if (field === 'ccloudEnv') {
       dialog.draft.ccloudResource = ''
       renderDialog()
+      const project = dialog.ccloudProjects?.find((item) => item.id === dialog.draft.ccloudProject)
+      if (project && dialog.ccloudConfig && !dialog.ccloudConfig.error && dialog.configLoadToken) {
+        void loadCCloudObserveForProject(dialog, project, dialog.configLoadToken, String(value) || 'non-pro')
+      }
     }
   }
 }
@@ -3185,9 +3280,22 @@ async function deleteConnection(id: string): Promise<void> {
   try {
     await request('db.connections.delete', { id })
     delete state.schemasByConn[id]
+    for (const key of [...state.expanded]) {
+      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`cat:${id}:`) ||
+          key.startsWith(`t:${id}:`) || key.startsWith(`tc:${id}:`)) {
+        state.expanded.delete(key)
+      }
+    }
+    for (const key of Object.keys(state.tableDetails)) {
+      if (key.startsWith(`${id}:`)) delete state.tableDetails[key]
+    }
+    for (const key of Object.keys(state.tableDetailsErrors)) {
+      if (key.startsWith(`${id}:`)) delete state.tableDetailsErrors[key]
+    }
+    if (state.selectedTable?.connectionId === id) state.selectedTable = null
     state.dialog = null
     await loadConnections()
-    toast('连接已删除', 'success')
+    toast('连接已移除', 'success')
   } catch (error) {
     toast(message(error), 'error')
   }
