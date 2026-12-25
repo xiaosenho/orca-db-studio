@@ -198,6 +198,7 @@ export class PostgresDriver implements DatabaseDriver {
     ])
     const indexes: TableIndexInfo[] = indexResult.rows.map((row) => {
       const columnsMatch = /\(([^)]+)\)/.exec(row.indexdef)
+      const methodMatch = /\bUSING\s+([a-zA-Z0-9_]+)/i.exec(row.indexdef)
       const parsed = (columnsMatch?.[1] ?? '')
         .split(',')
         .map((part) => part.trim().replace(/^[a-zA-Z_][\w]*\./, '').replace(/"/g, ''))
@@ -206,7 +207,8 @@ export class PostgresDriver implements DatabaseDriver {
         name: row.indexname,
         columns: parsed,
         unique: /CREATE\s+UNIQUE\s+INDEX/i.test(row.indexdef),
-        primary: /PRIMARY KEY/i.test(row.indexdef) || /_pkey$/.test(row.indexname)
+        primary: /PRIMARY KEY/i.test(row.indexdef) || /_pkey$/.test(row.indexname),
+        ...(methodMatch?.[1] ? { type: methodMatch[1].toUpperCase() } : {})
       }
     })
     const fks = new Map<string, TableForeignKeyInfo>()

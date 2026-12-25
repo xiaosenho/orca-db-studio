@@ -23,6 +23,7 @@ type ColumnRow = {
   COLUMN_KEY: string
   COLUMN_COMMENT?: string
   COLUMN_DEFAULT?: string | null
+  COLLATION_NAME?: string | null
   EXTRA?: string
 }
 
@@ -86,7 +87,7 @@ export class MysqlDriver implements DatabaseDriver {
     const [columnResult] = await connection.query(
       {
         sql: `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_COMMENT, ` +
-          `COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS ` +
+          `COLUMN_DEFAULT, COLLATION_NAME, EXTRA FROM information_schema.COLUMNS ` +
           `WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION`,
         timeout: MYSQL_QUERY_TIMEOUT_MS
       },
@@ -113,8 +114,9 @@ export class MysqlDriver implements DatabaseDriver {
         name: row.COLUMN_NAME,
         type: row.COLUMN_TYPE,
         nullable: row.IS_NULLABLE === 'YES',
-        key: row.COLUMN_KEY === 'PRI' ? 'PK' : row.COLUMN_KEY === 'UNI' ? 'UNI' : '',
+        key: row.COLUMN_KEY === 'PRI' ? 'PK' : row.COLUMN_KEY === 'UNI' ? 'UNI' : row.COLUMN_KEY === 'MUL' ? 'MUL' : '',
         ...(row.COLUMN_COMMENT ? { comment: row.COLUMN_COMMENT } : {}),
+        ...(row.COLLATION_NAME ? { collation: row.COLLATION_NAME } : {}),
         defaultValue: row.COLUMN_DEFAULT ?? null,
         autoIncrement: /auto_increment/i.test(row.EXTRA ?? '')
       }
@@ -192,7 +194,7 @@ export class MysqlDriver implements DatabaseDriver {
     const connection = this.requireConnection()
     const [indexRows] = await connection.query(
       {
-        sql: `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE FROM information_schema.STATISTICS ` +
+        sql: `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX, SUB_PART, INDEX_TYPE, INDEX_COMMENT FROM information_schema.STATISTICS ` +
           `WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
         timeout: MYSQL_QUERY_TIMEOUT_MS
       },
@@ -202,6 +204,7 @@ export class MysqlDriver implements DatabaseDriver {
     for (const raw of indexRows as unknown as Record<string, unknown>[]) {
       const name = String(raw.INDEX_NAME ?? '')
       if (!name) continue
+      const comment = raw.INDEX_COMMENT ? String(raw.INDEX_COMMENT).trim() : ''
       let entry = indexes.get(name)
       if (!entry) {
         entry = {
@@ -209,13 +212,21 @@ export class MysqlDriver implements DatabaseDriver {
           columns: [],
           unique: Number(raw.NON_UNIQUE ?? 1) === 0,
           primary: name === 'PRIMARY',
-          ...(raw.INDEX_TYPE ? { type: String(raw.INDEX_TYPE) } : {})
+          ...(raw.INDEX_TYPE ? { type: String(raw.INDEX_TYPE) } : {}),
+          ...(comment ? { comment } : {})
         }
         indexes.set(name, entry)
+      } else if (comment && !entry.comment) {
+        entry.comment = comment
       }
       const column = raw.COLUMN_NAME
-      if (column !== null && column !== undefined && !entry.columns.includes(String(column))) {
-        entry.columns.push(String(column))
+      if (column !== null && column !== undefined) {
+        const colName = String(column)
+        if (!entry.columns.includes(colName)) entry.columns.push(colName)
+        const subPart = raw.SUB_PART !== null && raw.SUB_PART !== undefined ? Number(raw.SUB_PART) : Number.NaN
+        if (Number.isFinite(subPart) && subPart > 0) {
+          entry.columnParts = { ...(entry.columnParts ?? {}), [colName]: Math.floor(subPart) }
+        }
       }
     }
     const [fkRows] = await connection.query(

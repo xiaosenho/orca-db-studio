@@ -47,6 +47,15 @@ function respond() {
   let result = table(['ok'], [['1']]);
   if (/^SHOW\\s+FULL\\s+TABLES/i.test(sql)) {
     result = table(['Tables_in_demo_db', 'Table_type'], [['t_orders', 'BASE TABLE'], ['t_items', 'BASE TABLE']]);
+  } else if (/^SHOW\\s+FULL\\s+COLUMNS\\s+FROM\\s+/i.test(sql)) {
+    result = table(
+      ['Field', 'Type', 'Collation', 'Null', 'Key', 'Default', 'Extra', 'Privileges', 'Comment'],
+      [
+        ['id', 'bigint', 'NULL', 'NO', 'PRI', 'NULL', 'auto_increment', 'select', '订单主键ID'],
+        ['title', 'varchar(128)', 'utf8mb4_general_ci', 'YES', 'MUL', 'untitled', '', 'select', '订单标题说明，支持多行展示'],
+        ['c_sn_code', 'varchar(64)', 'utf8mb4_general_ci', 'NO', 'UNI', '', '', 'select', '设备序列号']
+      ]
+    );
   } else if (/^DESCRIBE\\s+/i.test(sql)) {
     result = table(
       ['Field', 'Type', 'Null', 'Key', 'Default', 'Extra'],
@@ -57,8 +66,13 @@ function respond() {
     );
   } else if (/^SHOW\\s+INDEX\\s+FROM/i.test(sql)) {
     result = table(
-      ['Table', 'Non_unique', 'Key_name', 'Seq_in_index', 'Column_name', 'Index_type'],
-      [['t_orders', '0', 'PRIMARY', '1', 'id', 'BTREE']]
+      ['Table', 'Non_unique', 'Key_name', 'Seq_in_index', 'Column_name', 'Sub_part', 'Index_type', 'Index_comment'],
+      [
+        ['t_orders', '0', 'PRIMARY', '1', 'id', 'NULL', 'BTREE', ''],
+        ['t_orders', '1', 'idx_title_sn', '2', 'c_sn_code', '16', 'BTREE', '组合检索索引'],
+        ['t_orders', '1', 'idx_title_sn', '1', 'title', 'NULL', 'BTREE', '组合检索索引'],
+        ['t_orders', '0', 'uk_sn_code', '1', 'c_sn_code', 'NULL', 'BTREE', '序列号唯一']
+      ]
     );
   } else if (/^SHOW\\s+CREATE\\s+TABLE/i.test(sql)) {
     const ddl = ${truncateDdl}
@@ -174,14 +188,14 @@ test('Task 1: CCloud env flags, 5-min TTL caches, lazy DDL fallback guard, paral
     assert.equal(s2.ok, true)
     assert.equal(readCliCalls(logPath).length - beforeRepeatSchema, 0)
 
-    // 2. Cold db.table (no sort/filters) runs DESCRIBE + SELECT * (2 calls, NO SHOW FULL TABLES); repeat db.table runs ONLY SELECT * (1 call)!
+    // 2. Cold db.table (no sort/filters) runs SHOW FULL COLUMNS + SELECT * (2 calls, NO SHOW FULL TABLES); repeat db.table runs ONLY SELECT * (1 call)!
     const beforeTable = readCliCalls(logPath).length
     const t1 = await worker.request('db.table', { connectionId: connId, schema: 'demo_db', table: 't_orders', limit: 50, offset: 0 })
     assert.equal(t1.ok, true)
     const tableSqls = readCliCalls(logPath).slice(beforeTable).map((c) => c.sql)
     assert.equal(tableSqls.length, 2)
     assert.equal(tableSqls.some((s) => /^SHOW\s+FULL\s+TABLES/i.test(s)), false)
-    assert.equal(tableSqls.some((s) => /^DESCRIBE/i.test(s)), true)
+    assert.equal(tableSqls.some((s) => /^SHOW\s+FULL\s+COLUMNS/i.test(s)), true)
     assert.equal(tableSqls.some((s) => /^SELECT\s+\*/i.test(s)), true)
 
     const beforePage2 = readCliCalls(logPath).length
@@ -470,4 +484,459 @@ test('Tasks 2, 4 & 5 UI contracts: sidebar + 新建连接 always visible, tree h
   assert.ok(deleteFnMatch, 'deleteConnection function found')
   assert.equal(/loadConnections\(|loadSchemaForConnection\(/.test(deleteFnMatch![0]), false)
   assert.match(appSrc, /if \(reason === 'delete'\)[\s\S]{0,120}return/)
+})
+
+test('Per-DB workbench isolation: DB A vs DB B open separate git-ignored .dbstudio tabs, disambiguate collisions, and keep state/intents strictly isolated', async () => {
+  const main = await loadBundle()
+  const dbA = createTempSqlite()
+  const dbB = createTempSqlite()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-perdb-'))
+  const opened: Array<{ workspaceId: string; path: string }> = []
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-perdb', branch: 'main', displayName: 'demo', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [{ id: 'ws-perdb', kind: 'folder', name: 'demo', path: dir, branch: null, hostId: 'local' }]
+      },
+      'project.list': { truncated: false, projects: [] },
+      'editor.open': (params: unknown) => {
+        opened.push(params as { workspaceId: string; path: string })
+        return { opened: true }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    // Create two SQLite connections with IDENTICAL display names + a third distinct one, plus check filename disambiguation.
+    const cA = await worker.request('db.connections.save', {
+      connection: { ...fixtureConnection(dbA.path), name: 'orders_db', group: 'Test Group' }
+    })
+    const cB = await worker.request('db.connections.save', {
+      connection: { ...fixtureConnection(dbB.path), name: 'orders_db', group: 'Staging Group' }
+    })
+    assert.equal(cA.ok && cB.ok, true)
+    if (!cA.ok || !cB.ok) return
+
+    const openA = await worker.request('db.openWorkbench', {
+      workspaceId: 'ws-perdb',
+      intent: { kind: 'table', connectionId: cA.connection.id, schema: 'main', table: 'users' }
+    })
+    const openB = await worker.request('db.openWorkbench', {
+      workspaceId: 'ws-perdb',
+      intent: { kind: 'query', connectionId: cB.connection.id, schema: 'main', sql: 'SELECT 42;' }
+    })
+    assert.equal(openA.ok && openB.ok, true)
+    if (!openA.ok || !openB.ok) return
+
+    // Distinct workbenchKeys & distinct human-readable disambiguated .dbstudio files!
+    assert.notEqual(openA.workbenchKey, openB.workbenchKey)
+    assert.notEqual(openA.relativePath, openB.relativePath)
+    assert.match(openA.relativePath, /orders_db \(Test Group\)\.dbstudio$/)
+    assert.match(openB.relativePath, /orders_db \(Staging Group\)\.dbstudio$/)
+
+    // `.orca/db-studio/.gitignore` MUST exist with `*` so user git repos are never polluted!
+    const gitignore = readFileSync(path.join(dir, '.orca', 'db-studio', '.gitignore'), 'utf8')
+    assert.equal(gitignore.trim(), '*')
+
+    // Written v2 `.dbstudio` descriptors contain canonical workbenchKey & connectionId!
+    const docA = JSON.parse(readFileSync(openA.path, 'utf8')) as { version: number; workbenchKey: string; connectionId: string }
+    const docB = JSON.parse(readFileSync(openB.path, 'utf8')) as { version: number; workbenchKey: string; connectionId: string }
+    assert.equal(docA.version, 2)
+    assert.equal(docA.workbenchKey, openA.workbenchKey)
+    assert.equal(docA.connectionId, cA.connection.id)
+    assert.equal(docB.version, 2)
+    assert.equal(docB.workbenchKey, openB.workbenchKey)
+    assert.equal(docB.connectionId, cB.connection.id)
+
+    // Re-opening DB A reuses the EXACT same .dbstudio file!
+    const reopenA = await worker.request('db.openWorkbench', {
+      workspaceId: 'ws-perdb',
+      intent: { kind: 'database', connectionId: cA.connection.id, schema: 'main' }
+    })
+    assert.equal(reopenA.ok, true)
+    if (reopenA.ok) {
+      assert.equal(reopenA.workbenchKey, openA.workbenchKey)
+      assert.equal(reopenA.relativePath, openA.relativePath)
+    }
+
+    // Open intents are strictly isolated by workbenchKey!
+    const intentB = await worker.request('db.takeOpenIntent', { workbenchKey: openB.workbenchKey })
+    assert.ok(intentB)
+    assert.equal(intentB?.kind, 'query')
+    assert.equal(intentB?.workbenchKey, openB.workbenchKey)
+    const intentA = await worker.request('db.takeOpenIntent', { workbenchKey: openA.workbenchKey })
+    assert.ok(intentA)
+    assert.equal(intentA?.kind, 'database')
+    assert.equal(intentA?.workbenchKey, openA.workbenchKey)
+
+    // Save isolated UI states for DB A and DB B — switching back and forth has zero cross-contamination!
+    await worker.request('db.session.save', {
+      workspaceId: 'ws-perdb',
+      workbenchKey: openA.workbenchKey,
+      surface: 'workbench',
+      patch: {
+        activeId: cA.connection.id,
+        activeTabId: 't-a',
+        tabs: [{ id: 't-a', kind: 'query', title: 'DB A SQL', connectionId: cA.connection.id, sql: 'SELECT * FROM users;' }]
+      }
+    })
+    await worker.request('db.session.save', {
+      workspaceId: 'ws-perdb',
+      workbenchKey: openB.workbenchKey,
+      surface: 'workbench',
+      patch: {
+        activeId: cB.connection.id,
+        activeTabId: 't-b',
+        tabs: [{ id: 't-b', kind: 'query', title: 'DB B SQL', connectionId: cB.connection.id, sql: 'SELECT 42;' }]
+      }
+    })
+
+    const hydA = await worker.request('db.session.hydrate', {
+      workspaceId: 'ws-perdb', workbenchKey: openA.workbenchKey, connectionId: cA.connection.id, surface: 'workbench'
+    })
+    const hydB = await worker.request('db.session.hydrate', {
+      workspaceId: 'ws-perdb', workbenchKey: openB.workbenchKey, connectionId: cB.connection.id, surface: 'workbench'
+    })
+    assert.equal(hydA.activeId, cA.connection.id)
+    assert.equal(hydA.ui?.tabs?.[0].sql, 'SELECT * FROM users;')
+    assert.equal(hydB.activeId, cB.connection.id)
+    assert.equal(hydB.ui?.tabs?.[0].sql, 'SELECT 42;')
+
+    // Deleting DB B cleans up DB B without affecting DB A or auto-reloading DB A!
+    await worker.request('db.connections.delete', { id: cB.connection.id })
+    const hydAAfterDel = await worker.request('db.session.hydrate', {
+      workspaceId: 'ws-perdb', workbenchKey: openA.workbenchKey, connectionId: cA.connection.id, surface: 'workbench'
+    })
+    const hydBAfterDel = await worker.request('db.session.hydrate', {
+      workspaceId: 'ws-perdb', workbenchKey: openB.workbenchKey, connectionId: cB.connection.id, surface: 'workbench'
+    })
+    assert.equal(hydAAfterDel.activeId, cA.connection.id)
+    assert.equal(hydAAfterDel.ui?.tabs?.[0].sql, 'SELECT * FROM users;')
+    assert.equal(hydBAfterDel.activeId, null)
+    assert.equal(hydBAfterDel.ui, null)
+
+    // Pure helper checks: multi-schema Postgres & unsafe name sanitization.
+    const workbenchFileNameFor = main.workbenchFileNameFor as typeof import('./worker').workbenchFileNameFor
+    const pgConn = { id: 'pg-1', engine: 'postgres' as const, name: 'Core PG', readOnly: false }
+    const pgPub = workbenchFileNameFor(pgConn, 'public', [pgConn], {})
+    const pgBill = workbenchFileNameFor(pgConn, 'billing', [pgConn], { [pgPub.workbenchKey]: pgPub.fileName })
+    assert.notEqual(pgPub.workbenchKey, pgBill.workbenchKey)
+    assert.equal(pgPub.fileName, 'Core PG (public).dbstudio')
+    assert.equal(pgBill.fileName, 'billing.dbstudio')
+
+    const unsafeConn = { id: 'u-1', engine: 'sqlite' as const, name: '../prod:db?*\\bad', readOnly: true }
+    const unsafeFile = workbenchFileNameFor(unsafeConn, 'main', [unsafeConn], {})
+    assert.equal(unsafeFile.fileName.includes('..'), false)
+    assert.equal(unsafeFile.fileName.includes('/'), false)
+    assert.equal(unsafeFile.fileName.includes('\\'), false)
+    assert.match(unsafeFile.fileName, /\.dbstudio$/)
+  } finally {
+    await worker.deactivate()
+    dbA.cleanup()
+    dbB.cleanup()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Page-switch round-trip with abrupt teardown (NO pagehide, NO db.session.save) AND stale null-result race restores exact rows with 0 CLI queries', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-abrupt-'))
+  const logPath = path.join(dir, 'cli.log')
+  const restoreCli = installInstrumentedCCloudCli(logPath, { truncateDdl: false })
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-abrupt', branch: 'fat', displayName: 'demo', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [{ id: 'ws-abrupt', kind: 'folder', name: 'demo', path: dir, branch: null, hostId: 'local' }]
+      },
+      'project.list': { truncated: false, projects: [] },
+      'editor.open': { opened: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('db.connections.save', {
+      connection: ccloudInput(dir, 'demo_db', 3142),
+      workspaceId: 'ws-abrupt'
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const connId = saved.connection.id
+    const wbKey = `db:${connId}`
+
+    // Simulate opening table `t_orders` and running a SQL query & DDL dialog — then abrupt iframe unmount
+    // WITHOUT firing pagehide or calling db.session.save after db.table/db.query completes!
+    const tRes = await worker.request('db.table', {
+      connectionId: connId,
+      schema: 'demo_db',
+      table: 't_orders',
+      limit: 100,
+      offset: 0,
+      workbenchKey: wbKey,
+      tabId: 'tab-orders'
+    })
+    assert.equal(tRes.ok, true)
+
+    // Simulate a STALE in-flight db.session.save arriving from BEFORE loadTable finished (with result: null)!
+    await worker.request('db.session.save', {
+      workspaceId: 'ws-abrupt',
+      workbenchKey: wbKey,
+      surface: 'workbench',
+      patch: {
+        activeId: connId,
+        activeTabId: 'tab-orders',
+        tabs: [
+          {
+            id: 'tab-orders',
+            kind: 'table',
+            title: 't_orders',
+            connectionId: connId,
+            schema: 'demo_db',
+            table: 't_orders',
+            offset: 0,
+            pageSize: 100,
+            result: null,
+            error: null,
+            sort: [],
+            filters: {}
+          },
+          {
+            id: 'tab-sql',
+            kind: 'query',
+            title: 'Draft Query',
+            connectionId: connId,
+            sql: 'SELECT * FROM t_orders',
+            schema: 'demo_db',
+            result: null,
+            error: null,
+            sort: [],
+            filters: {}
+          }
+        ]
+      }
+    })
+    const qRes = await worker.request('db.query', {
+      connectionId: connId,
+      sql: 'SELECT * FROM t_orders',
+      schema: 'demo_db',
+      workbenchKey: wbKey,
+      tabId: 'tab-sql'
+    })
+    assert.equal(qRes.ok, true)
+    const ddlRes = await worker.request('db.ddl', {
+      connectionId: connId,
+      schema: 'demo_db',
+      table: 't_orders',
+      workbenchKey: wbKey
+    })
+    assert.equal(ddlRes.ok, true)
+
+    // Now simulate remount after switching away & returning: MUST restore exact rows/columns/SQL/DDL with 0 CLI queries!
+    const callsBeforeRemount = readCliCalls(logPath).length
+    const hydrated = await worker.request('db.session.hydrate', {
+      workspaceId: 'ws-abrupt',
+      workbenchKey: wbKey,
+      connectionId: connId,
+      surface: 'workbench'
+    })
+    assert.equal(readCliCalls(logPath).length - callsBeforeRemount, 0)
+    assert.equal(hydrated.hydrated, true)
+    const ordersTab = hydrated.ui?.tabs?.find((t) => t.id === 'tab-orders')
+    const sqlTab = hydrated.ui?.tabs?.find((t) => t.id === 'tab-sql')
+    assert.ok(ordersTab?.result, 'table tab result MUST survive abrupt unmount & stale null save')
+    assert.equal(ordersTab?.result?.rowCount, 2)
+    assert.deepEqual(ordersTab?.result?.columns, ['id', 'title'])
+    assert.ok(sqlTab?.result, 'query tab result MUST survive abrupt unmount')
+    assert.equal(sqlTab?.result?.rowCount, 2)
+    assert.equal(hydrated.ui?.ddlDialog?.table, 't_orders')
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Cold/reaped worker fallback: persisted per-DB workbench metadata restores tabs/pagination/filters/DDL so remount auto-reloads without manual Refresh', async () => {
+  const main = await loadBundle()
+  const db = createTempSqlite()
+  const host = mockHost({ results: {} })
+
+  // Phase 1: Warm worker saves connection and persists per-DB workbench state with table offset/filters/sort + SQL draft + DDL dialog.
+  const worker1 = await mountWorker(main, { host })
+  let connId = ''
+  let wbKey = ''
+  try {
+    const saved = await worker1.request('db.connections.save', {
+      connection: { ...fixtureConnection(db.path), name: 'Cold Test DB' }
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    connId = saved.connection.id
+    wbKey = `db:${connId}`
+
+    await worker1.request('db.workbench.save', {
+      workspaceId: 'ws-cold',
+      workbenchKey: wbKey,
+      file: {
+        version: 2,
+        workbenchKey: wbKey,
+        connectionId: connId,
+        schema: 'main',
+        label: 'Cold Test DB',
+        activeTabId: 'tab-users',
+        rowLimit: 200,
+        ddlDialog: { schema: 'main', table: 'users', connectionId: connId },
+        tabs: [
+          {
+            id: 'tab-users',
+            kind: 'table',
+            title: 'users',
+            connectionId: connId,
+            schema: 'main',
+            table: 'users',
+            offset: 1,
+            pageSize: 2,
+            sort: [{ column: 'id', dir: 'asc' }],
+            filters: { active: '=1' }
+          },
+          {
+            id: 'tab-q',
+            kind: 'query',
+            title: 'Saved SQL',
+            connectionId: connId,
+            sql: 'SELECT name FROM users;',
+            schema: 'main',
+            sort: [],
+            filters: {}
+          }
+        ]
+      }
+    })
+  } finally {
+    // Simulate Orca reaping/restarting the worker completely!
+    await worker1.deactivate()
+  }
+
+  // Phase 2: Fresh cold worker mounts against the SAME persisted storage.
+  const worker2 = await mountWorker(main, { host })
+  try {
+    const hydrated = await worker2.request('db.session.hydrate', {
+      workspaceId: 'ws-cold',
+      workbenchKey: wbKey,
+      connectionId: connId,
+      surface: 'workbench'
+    })
+    assert.equal(hydrated.ui, null, 'worker memory is cold')
+    assert.equal(hydrated.activeId, connId)
+    const persisted = hydrated.workbenchFile as import('./protocol').WorkbenchFileDocument | null
+    assert.ok(persisted && persisted.tabs.length === 2)
+    assert.equal(persisted?.activeTabId, 'tab-users')
+    assert.equal(persisted?.tabs[0].offset, 1)
+    assert.equal(persisted?.tabs[0].pageSize, 2)
+    assert.deepEqual(persisted?.tabs[0].filters, { active: '=1' })
+    assert.equal(persisted?.ddlDialog?.table, 'users')
+
+    // Auto-reload of the persisted table tab succeeds immediately on the cold worker!
+    const reloaded = await worker2.request('db.table', {
+      connectionId: connId,
+      schema: 'main',
+      table: 'users',
+      limit: 2,
+      offset: 1,
+      sort: [{ column: 'id', dir: 'asc' }],
+      filters: [{ column: 'active', op: 'eq', value: '1' }],
+      workbenchKey: wbKey,
+      tabId: 'tab-users'
+    })
+    assert.equal(reloaded.ok, true)
+    if (reloaded.ok) {
+      assert.equal(reloaded.result.rowCount, 1)
+      assert.equal(reloaded.result.rows[0][1], 'Grace')
+    }
+  } finally {
+    await worker2.deactivate()
+    db.cleanup()
+  }
+})
+
+test('Task 3: SHOW FULL COLUMNS parses comments/defaults/collation in 1 CLI call, SHOW INDEX sorts Seq_in_index + Sub_part + Index_comment, and UI layout/popovers are complete & non-clipping', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-meta-'))
+  const logPath = path.join(dir, 'cli.log')
+  const restoreCli = installInstrumentedCCloudCli(logPath, { truncateDdl: false })
+  const host = mockHost({ results: {} })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('db.connections.save', {
+      connection: ccloudInput(dir, 'demo_db', 3142)
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const connId = saved.connection.id
+
+    const beforeMeta = readCliCalls(logPath).length
+    const meta = await worker.request('db.tableMeta', { connectionId: connId, schema: 'demo_db', table: 't_orders' })
+    assert.equal(meta.ok, true)
+    if (!meta.ok) return
+
+    // Exactly 2 CLI calls (SHOW INDEX + SHOW FULL COLUMNS in parallel — 0 extra calls!).
+    const sqls = readCliCalls(logPath).slice(beforeMeta).map((c) => c.sql)
+    assert.equal(sqls.length, 2)
+    assert.equal(sqls.some((s) => /^SHOW\s+FULL\s+COLUMNS/i.test(s)), true)
+    assert.equal(sqls.some((s) => /^SHOW\s+INDEX/i.test(s)), true)
+
+    // Complete column metadata: comment, defaultValue, collation, key, autoIncrement!
+    const cols = meta.details.columns ?? []
+    assert.equal(cols.length, 3)
+    const idCol = cols.find((c) => c.name === 'id')!
+    assert.equal(idCol.key, 'PK')
+    assert.equal(idCol.autoIncrement, true)
+    assert.equal(idCol.comment, '订单主键ID')
+    assert.equal(idCol.defaultValue, null)
+
+    const titleCol = cols.find((c) => c.name === 'title')!
+    assert.equal(titleCol.comment, '订单标题说明，支持多行展示')
+    assert.equal(titleCol.defaultValue, 'untitled')
+    assert.equal(titleCol.collation, 'utf8mb4_general_ci')
+
+    const snCol = cols.find((c) => c.name === 'c_sn_code')!
+    assert.equal(snCol.key, 'UNI')
+    assert.equal(snCol.defaultValue, '')
+    assert.equal(snCol.comment, '设备序列号')
+
+    // Complete index metadata: Seq_in_index ordering (title BEFORE c_sn_code despite reversed input!), Sub_part, Index_type, Index_comment!
+    const composite = meta.details.indexes.find((idx) => idx.name === 'idx_title_sn')!
+    assert.deepEqual(composite.columns, ['title', 'c_sn_code'])
+    assert.deepEqual(composite.columnParts, { c_sn_code: 16 })
+    assert.equal(composite.type, 'BTREE')
+    assert.equal(composite.comment, '组合检索索引')
+    assert.equal(composite.unique, false)
+
+    const uniqueIdx = meta.details.indexes.find((idx) => idx.name === 'uk_sn_code')!
+    assert.equal(uniqueIdx.unique, true)
+    assert.equal(uniqueIdx.comment, '序列号唯一')
+
+    // UI & CSS contracts: no horizontal overflow/clipping, compact inline index layout, complete field+index popovers, non-obscuring positioning, and boot auto-hydration!
+    const appSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8')
+    const mysqlSrc = readFileSync(path.join(process.cwd(), 'src', 'drivers', 'mysql.ts'), 'utf8')
+    assert.match(mysqlSrc, /COLLATION_NAME/)
+    assert.match(mysqlSrc, /SUB_PART,\s*INDEX_TYPE,\s*INDEX_COMMENT/)
+    assert.match(cssSrc, /\.tree\s*\{[^}]*overflow-x:\s*hidden/)
+    assert.match(cssSrc, /\.tree-row\s*\{[^}]*min-width:\s*0/)
+    assert.match(cssSrc, /\.meta-main\s*\{[^}]*min-width:\s*0/)
+    assert.match(cssSrc, /\.tree-tooltip \.tt-val\s*\{[^}]*white-space:\s*pre-wrap/)
+    assert.match(appSrc, /function positionTreeTooltip\(/)
+    assert.match(appSrc, /rect\.bottom \+ 4/)
+    assert.match(appSrc, /\['索引名', d\.idxName/)
+    assert.match(appSrc, /\['包含字段', d\.idxCols/)
+    assert.match(appSrc, /\['排序规则', d\.colCollation\]/)
+    assert.match(appSrc, /ensureOpenTabsHydrated\(\)/)
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

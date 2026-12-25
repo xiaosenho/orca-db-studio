@@ -227,27 +227,45 @@ export class CCloudDriver implements DatabaseDriver {
       }).filter((col) => col.name)
     }
 
-    // Never qualify MySQL CCloud DESCRIBE with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
-    const result = await this.run(`DESCRIBE ${quoteIdent(table, 'mysql')}`)
+    // Never qualify MySQL CCloud SHOW FULL COLUMNS / DESCRIBE with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
+    // Use `SHOW FULL COLUMNS FROM` (same single CLI call as DESCRIBE) so Comment & Collation are populated;
+    // keep backward-compatible parsing for DESCRIBE-shaped rows and fall back to DESCRIBE if needed.
+    const quotedTable = quoteIdent(table, 'mysql')
+    let result: CCloudQueryResult
+    try {
+      result = await this.run(`SHOW FULL COLUMNS FROM ${quotedTable}`)
+      if (resultColumn(result, ['field']) < 0) {
+        result = await this.run(`DESCRIBE ${quotedTable}`)
+      }
+    } catch {
+      result = await this.run(`DESCRIBE ${quotedTable}`)
+    }
     const fieldIdx = resultColumn(result, ['field'])
-    if (fieldIdx < 0) throw new QueryError(`DESCRIBE ${table} 未返回字段信息。`)
+    if (fieldIdx < 0) throw new QueryError(`SHOW FULL COLUMNS ${table} 未返回字段信息。`)
     const typeIdx = resultColumn(result, ['type'])
+    const collationIdx = resultColumn(result, ['collation'])
     const nullIdx = resultColumn(result, ['null'])
     const keyIdx = resultColumn(result, ['key'])
     const defaultIdx = resultColumn(result, ['default'])
     const extraIdx = resultColumn(result, ['extra'])
+    const commentIdx = resultColumn(result, ['comment'])
     const cell = (row: (string | number | boolean | null)[], idx: number): string =>
       idx >= 0 && row[idx] !== null && row[idx] !== undefined ? String(row[idx]) : ''
-    return result.rows.map((row) => ({
-      name: cell(row, fieldIdx),
-      type: cell(row, typeIdx),
-      nullable: cell(row, nullIdx).toUpperCase() === 'YES',
-      key: cell(row, keyIdx).toUpperCase() === 'PRI'
-        ? 'PK'
-        : cell(row, keyIdx).toUpperCase() === 'UNI' ? 'UNI' : '',
-      defaultValue: defaultIdx >= 0 && row[defaultIdx] !== null ? cell(row, defaultIdx) : null,
-      autoIncrement: /auto_increment/i.test(cell(row, extraIdx))
-    })).filter((column) => column.name)
+    return result.rows.map((row) => {
+      const comment = cell(row, commentIdx).trim()
+      const collation = cell(row, collationIdx).trim()
+      const rawKey = cell(row, keyIdx).toUpperCase()
+      return {
+        name: cell(row, fieldIdx),
+        type: cell(row, typeIdx),
+        nullable: cell(row, nullIdx).toUpperCase() === 'YES',
+        key: rawKey === 'PRI' ? 'PK' : rawKey === 'UNI' ? 'UNI' : rawKey === 'MUL' ? 'MUL' : '',
+        ...(comment ? { comment } : {}),
+        ...(collation && collation.toUpperCase() !== 'NULL' ? { collation } : {}),
+        defaultValue: defaultIdx >= 0 && row[defaultIdx] !== null && row[defaultIdx] !== undefined ? cell(row, defaultIdx) : null,
+        autoIncrement: /auto_increment/i.test(cell(row, extraIdx))
+      }
+    }).filter((column) => column.name)
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {
@@ -323,6 +341,7 @@ export class CCloudDriver implements DatabaseDriver {
             )
           }
           if (column.autoIncrement) parts.push('AUTO_INCREMENT')
+          if (column.comment) parts.push(`COMMENT ${sqlString(column.comment, 'mysql')}`)
           return parts.join(' ')
         })
         const pkCols = details.indexes.find((idx) => idx.primary)?.columns
@@ -355,6 +374,7 @@ export class CCloudDriver implements DatabaseDriver {
         const name = String(row[nameIdx] ?? '').trim()
         const def = defIdx >= 0 ? String(row[defIdx] ?? '') : ''
         const colsMatch = /\(([^)]+)\)/.exec(def)
+        const methodMatch = /\bUSING\s+([a-zA-Z0-9_]+)/i.exec(def)
         const columns = (colsMatch?.[1] ?? '')
           .split(',')
           .map((part) => part.trim().replace(/^[a-zA-Z_][\w]*\./, '').replace(/"/g, ''))
@@ -363,7 +383,8 @@ export class CCloudDriver implements DatabaseDriver {
           name,
           columns,
           unique: /CREATE\s+UNIQUE\s+INDEX/i.test(def),
-          primary: /PRIMARY KEY/i.test(def) || /_pkey$/.test(name)
+          primary: /PRIMARY KEY/i.test(def) || /_pkey$/.test(name),
+          ...(methodMatch?.[1] ? { type: methodMatch[1].toUpperCase() } : {})
         }
       }).filter((idx) => idx.name)
       return { indexes, foreignKeys: [], triggers: [], partitions: [] }
@@ -373,30 +394,67 @@ export class CCloudDriver implements DatabaseDriver {
     const result = await this.run(`SHOW INDEX FROM ${quoteIdent(table, 'mysql')}`)
     const keyIdx = resultColumn(result, ['key_name'])
     const columnIdx = resultColumn(result, ['column_name'])
+    const seqIdx = resultColumn(result, ['seq_in_index'])
+    const subPartIdx = resultColumn(result, ['sub_part'])
     const uniqueIdx = resultColumn(result, ['non_unique'])
     const typeIdx = resultColumn(result, ['index_type'])
+    const indexCommentIdx = resultColumn(result, ['index_comment'])
+    const commentIdx = resultColumn(result, ['comment'])
     if (keyIdx < 0 || columnIdx < 0) {
       throw new QueryError(`SHOW INDEX FROM ${table} 未返回索引信息。`)
     }
-    const indexes = new Map<string, TableIndexInfo>()
-    for (const row of result.rows) {
+    type RawIndexGroup = {
+      entry: TableIndexInfo
+      orderedCols: Array<{ seq: number; order: number; name: string; subPart?: number }>
+    }
+    const groups = new Map<string, RawIndexGroup>()
+    result.rows.forEach((row, rowIndex) => {
       const name = String(row[keyIdx] ?? '').trim()
-      if (!name) continue
-      let entry = indexes.get(name)
-      if (!entry) {
-        entry = {
+      if (!name) return
+      let group = groups.get(name)
+      const rawIndexComment = indexCommentIdx >= 0 && row[indexCommentIdx] !== null && row[indexCommentIdx] !== undefined
+        ? String(row[indexCommentIdx]).trim()
+        : ''
+      const rawFallbackComment = commentIdx >= 0 && row[commentIdx] !== null && row[commentIdx] !== undefined
+        ? String(row[commentIdx]).trim()
+        : ''
+      const comment = rawIndexComment || (rawFallbackComment && rawFallbackComment.toLowerCase() !== 'disabled' ? rawFallbackComment : '')
+      if (!group) {
+        const entry: TableIndexInfo = {
           name,
           columns: [],
           unique: uniqueIdx >= 0 && String(row[uniqueIdx] ?? '1').trim() === '0',
           primary: name === 'PRIMARY',
-          ...(typeIdx >= 0 && row[typeIdx] ? { type: String(row[typeIdx]) } : {})
+          ...(typeIdx >= 0 && row[typeIdx] ? { type: String(row[typeIdx]).trim() } : {}),
+          ...(comment ? { comment } : {})
         }
-        indexes.set(name, entry)
+        group = { entry, orderedCols: [] }
+        groups.set(name, group)
+      } else if (comment && !group.entry.comment) {
+        group.entry.comment = comment
       }
       const column = String(row[columnIdx] ?? '').trim()
-      if (column && !entry.columns.includes(column)) entry.columns.push(column)
+      if (!column) return
+      const seqNum = seqIdx >= 0 ? Number(row[seqIdx]) : Number.NaN
+      const seq = Number.isFinite(seqNum) ? seqNum : rowIndex + 1
+      const subPartNum = subPartIdx >= 0 && row[subPartIdx] !== null && row[subPartIdx] !== ''
+        ? Number(row[subPartIdx])
+        : Number.NaN
+      const subPart = Number.isFinite(subPartNum) && subPartNum > 0 ? Math.floor(subPartNum) : undefined
+      group.orderedCols.push({ seq, order: rowIndex, name: column, ...(subPart ? { subPart } : {}) })
+    })
+    const indexes: TableIndexInfo[] = []
+    for (const { entry, orderedCols } of groups.values()) {
+      orderedCols.sort((a, b) => a.seq - b.seq || a.order - b.order)
+      const parts: Record<string, number> = {}
+      for (const col of orderedCols) {
+        if (!entry.columns.includes(col.name)) entry.columns.push(col.name)
+        if (col.subPart) parts[col.name] = col.subPart
+      }
+      if (Object.keys(parts).length > 0) entry.columnParts = parts
+      indexes.push(entry)
     }
-    return { indexes: [...indexes.values()], foreignKeys: [], triggers: [], partitions: [] }
+    return { indexes, foreignKeys: [], triggers: [], partitions: [] }
   }
 
   async schemaObjects(_schema: string): Promise<SchemaObjects> {

@@ -305,7 +305,8 @@ button:disabled {
 }
 .tree {
   flex: 1;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 4px 8px;
 }
 .sidebar-foot {
@@ -391,6 +392,8 @@ button:disabled {
   gap: 5px;
   height: 24px;
   padding: 0 6px;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 4px;
   white-space: nowrap;
   overflow: hidden;
@@ -534,6 +537,8 @@ button:disabled {
   opacity: 0;
   pointer-events: none;
   width: 0;
+  padding: 0;
+  border-width: 0;
   overflow: hidden;
   transition: opacity .12s ease;
 }
@@ -542,6 +547,43 @@ button:disabled {
   opacity: 1;
   pointer-events: auto;
   width: 18px;
+}
+.tree-row:hover .row-actions .row-btn.wb-open-btn,
+.tree-row:focus-within .row-actions .row-btn.wb-open-btn {
+  width: auto;
+  padding: 0 5px;
+  border: 1px solid var(--orca-border);
+}
+.wb-open-btn {
+  font-size: var(--db-font-xs);
+  height: 18px;
+  line-height: 16px;
+  border-radius: 4px;
+  color: var(--orca-foreground);
+}
+.wb-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 320px;
+  padding: 0 8px;
+  background: var(--orca-background);
+  border: 1px solid var(--orca-border);
+  border-radius: var(--orca-radius);
+  font-size: var(--db-font-md);
+  min-width: 0;
+  overflow: hidden;
+}
+.wb-scope-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-scope-missing {
+  color: var(--orca-destructive);
+  border-color: color-mix(in srgb, var(--orca-destructive) 40%, var(--orca-border));
 }
 .pin-star.pinned {
   color: #d97706;
@@ -646,18 +688,52 @@ button:disabled {
 }
 .meta-row {
   padding-left: 6px;
+  gap: 5px;
   color: var(--orca-muted-foreground);
   font-size: var(--db-font-md);
 }
+.meta-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.meta-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--orca-foreground);
+  font-weight: 500;
+}
 .meta-tag {
+  flex: 0 0 auto;
   padding: 0 4px;
+  line-height: 15px;
   border-radius: 3px;
   background: var(--orca-muted);
+  color: var(--orca-muted-foreground);
   font-size: var(--db-font-xs);
 }
+.meta-tag.pk {
+  background: #ea580c22;
+  color: #ea580c;
+  font-weight: 600;
+}
+.meta-tag.uq {
+  background: #dc26261e;
+  color: #dc2626;
+  font-weight: 500;
+}
+.meta-tag.ft {
+  background: #2563eb1e;
+  color: #2563eb;
+}
 .meta-sub {
-  flex: 0 1 auto;
-  max-width: 45%;
+  flex: 1 1 48px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: var(--db-font-sm);
@@ -1709,6 +1785,7 @@ button:disabled {
 }
 .col-name-text {
   font-weight: 600;
+  color: var(--orca-foreground);
 }
 .col-type-text {
   font-size: var(--db-font-sm);
@@ -1718,6 +1795,7 @@ button:disabled {
 .col-notnull {
   flex: 0 0 auto;
   padding: 0 4px;
+  line-height: 15px;
   border-radius: 3px;
   background: #d9770622;
   color: #d97706;
@@ -1729,7 +1807,7 @@ button:disabled {
   font-size: var(--db-font-xs);
 }
 .col-comment-text {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1752,29 +1830,34 @@ button:disabled {
 .tree-tooltip {
   position: fixed;
   z-index: 9999;
-  min-width: 220px;
-  max-width: 320px;
+  min-width: 210px;
+  max-width: min(340px, calc(100vw - 16px));
   padding: 8px 10px;
   background: var(--orca-popover);
   color: var(--orca-popover-foreground);
   border: 1px solid var(--orca-border);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .2);
   font-size: var(--db-font-md);
   pointer-events: none;
 }
 .tree-tooltip .tt-row {
   display: flex;
+  align-items: baseline;
   gap: 10px;
-  line-height: 1.7;
+  line-height: 1.65;
 }
 .tree-tooltip .tt-key {
-  flex: 0 0 48px;
+  flex: 0 0 60px;
   color: var(--orca-muted-foreground);
+  white-space: nowrap;
 }
 .tree-tooltip .tt-val {
   flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .tree-icon {
   display: inline-flex;
