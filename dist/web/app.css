@@ -379,116 +379,6 @@ button:disabled {
   background: #2563eb26;
   color: #2563eb;
 }
-.badge.test {
-  background: #0891b226;
-  color: #0891b2;
-}
-.badge.dev {
-  background: #16a34a26;
-  color: #16a34a;
-}
-.ccloud-section {
-  margin-bottom: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--orca-border);
-}
-.ccloud-head {
-  color: var(--orca-primary);
-}
-.ccloud-controls {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 6px;
-}
-.ccloud-select {
-  flex: 1;
-  min-width: 0;
-  height: 24px;
-  padding: 0 4px;
-  background: var(--orca-background);
-  border: 1px solid var(--orca-input);
-  border-radius: var(--orca-radius);
-  color: var(--orca-foreground);
-  font-size: var(--db-font-sm);
-  outline: none;
-}
-.ccloud-select:focus {
-  border-color: var(--orca-ring);
-}
-.ccloud-env-label {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 8px 2px;
-  color: var(--orca-muted-foreground);
-  font-size: var(--db-font-sm);
-  font-weight: 600;
-}
-.ccloud-env-label.pro {
-  color: #dc2626;
-}
-.ccloud-env-label.test {
-  color: #0891b2;
-}
-.ccloud-env-label.dev {
-  color: #16a34a;
-}
-.ccloud-resource {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  width: 100%;
-  height: 26px;
-  padding: 0 8px;
-  background: transparent;
-  border: 0;
-  color: var(--orca-foreground);
-  text-align: left;
-  font-size: var(--db-font-md);
-  white-space: nowrap;
-  overflow: hidden;
-}
-.ccloud-resource:hover {
-  background: var(--orca-accent);
-}
-.ccloud-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: 50%;
-  background: #16a34a;
-}
-.ccloud-dot.prod {
-  background: #dc2626;
-}
-.ccloud-res-name {
-  flex: 0 1 auto;
-  max-width: 48%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 600;
-}
-.ccloud-res-host {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--orca-muted-foreground);
-  font-size: var(--db-font-sm);
-  font-family: var(--db-font-mono);
-}
-.ccloud-resource .badge {
-  flex: 0 0 auto;
-}
-.ccloud-hint {
-  padding: 5px 8px;
-  color: var(--orca-muted-foreground);
-  font-size: var(--db-font-sm);
-}
-.ccloud-hint.error {
-  color: #dc2626;
-}
 .twisty {
   width: 12px;
   flex: 0 0 12px;
@@ -1325,6 +1215,31 @@ button:disabled {
 .field-row {
   display: flex;
   gap: 9px;
+}
+.field-static {
+  height: 28px;
+  padding: 0 7px;
+  display: flex;
+  align-items: center;
+  background: var(--orca-muted);
+  border: 1px solid var(--orca-input);
+  border-radius: var(--orca-radius);
+  color: var(--orca-muted-foreground);
+  font-size: var(--db-font-sm);
+  font-family: var(--db-font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.field-note {
+  font-size: var(--db-font-sm);
+  color: var(--orca-muted-foreground);
+}
+.ccloud-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 8px;
 }
 .checks {
   display: flex;

@@ -63,13 +63,16 @@ export type CCloudResourceCandidate = {
   repoPath?: string
 }
 
-export type CCloudRepo = {
+/** Config of the single currently opened project, resolved on demand in the connection dialog. */
+export type CCloudConfigResponse = {
   path: string
   name: string
-  /** True for the currently focused workspace's repository. */
-  focused?: boolean
-  config: CCloudRepoConfig
   resources: CCloudResourceCandidate[]
+  /** Normalized environments present among the SQL-capable resources. */
+  envs: string[]
+  /** Environment selected by 'auto' (test -> dev -> other non-pro; never pro). */
+  env?: string
+  error?: string
 }
 
 /** Stored connection metadata. Passwords are NEVER part of this type. */
@@ -333,25 +336,13 @@ declare module 'orca' {
       input: { key: string }
       output: { keys: string[]; pinned: boolean }
     }
-    'db.ccloud.repos': {
-      output: { repos: CCloudRepo[] }
+    'db.ccloud.config': {
+      input: { workspaceId?: string } | undefined
+      output: CCloudConfigResponse
     }
-    'db.ccloud.connect': {
-      input: {
-        repoPath: string
-        clusterId: number
-        resourceId: number
-        psdcloudId?: number
-        resourceType: string
-        name: string
-        env?: string
-        production?: boolean
-      }
-      output: { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
-    }
-    'db.ccloud.refreshRepo': {
-      input: { repoPath: string }
-      output: { ok: true; repos: CCloudRepo[] } | { ok: false; error: string }
+    'db.ccloud.init': {
+      input: { workspaceId?: string } | undefined
+      output: CCloudConfigResponse
     }
   }
 

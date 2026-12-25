@@ -7,7 +7,7 @@ import {
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
-  Cell, CCloudRepo, CCloudResourceCandidate, ColumnInfo, ConnectionMeta, Engine,
+  Cell, CCloudConfigResponse, CCloudResourceCandidate, ColumnInfo, ConnectionMeta, Engine,
   FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SortSpec,
   TableDetails, TableInfo, WorkbenchIntent, WorkbenchOpenIntent
 } from '../protocol'
@@ -23,6 +23,8 @@ type FormDraft = {
   username: string
   password: string
   sqlitePath: string
+  ccloudEnv: string
+  ccloudResource: string
   readOnly: boolean
   pinned: boolean
   production: boolean
@@ -62,7 +64,7 @@ type TableTab = BaseTab & {
 type Tab = QueryTab | TableTab
 
 type Dialog =
-  | { kind: 'connection'; id?: string; draft: FormDraft; notice?: string }
+  | { kind: 'connection'; id?: string; draft: FormDraft; notice?: string; ccloudConfig?: CCloudConfigResponse; ccloudLoading?: boolean }
   | { kind: 'history' }
   | { kind: 'ddl'; schema: string; table: string; text: string; loading: boolean }
   | { kind: 'export'; tabId: string; format: 'csv' | 'json' | 'sql' }
@@ -97,11 +99,6 @@ type State = {
   tableDetailsLoading: Set<string>
   tableDetailsErrors: Record<string, string>
   pinnedDatabases: Set<string>
-  ccloudRepos: CCloudRepo[]
-  ccloudRepoPath: string
-  ccloudExpanded: boolean
-  ccloudLoading: boolean
-  ccloudError: string | null
 }
 
 type WorkbenchFile = {
@@ -123,7 +120,9 @@ type WorkbenchFile = {
 
 const DEFAULT_DRAFT: FormDraft = {
   engine: 'sqlite', name: '', group: '', color: 'accent', host: 'localhost', port: '3306',
-  database: '', username: '', password: '', sqlitePath: '', readOnly: false, pinned: false, production: false
+  database: '', username: '', password: '', sqlitePath: '',
+  ccloudEnv: 'auto', ccloudResource: '',
+  readOnly: false, pinned: false, production: false
 }
 
 const state: State = {
@@ -133,8 +132,7 @@ const state: State = {
   splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, bootLoading: null, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
-  pinnedDatabases: new Set(),
-  ccloudRepos: [], ccloudRepoPath: '', ccloudExpanded: true, ccloudLoading: false, ccloudError: null
+  pinnedDatabases: new Set()
 }
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
@@ -211,6 +209,24 @@ function intentLoadingLabel(intent: WorkbenchOpenIntent): string {
   return '正在初始化工作台…'
 }
 
+function ccloudResourceKey(item: CCloudResourceCandidate): string {
+  return `${item.clusterId}:${item.resourceId}:${item.psdcloudId ?? ''}`
+}
+
+/** 'auto' resolves to the config's default env (test -> dev -> other non-pro; never pro). */
+function ccloudEffectiveEnv(draft: FormDraft, config: CCloudConfigResponse | null): string {
+  return draft.ccloudEnv === 'auto' ? (config?.env ?? 'unknown') : draft.ccloudEnv
+}
+
+function ccloudResourcesForEnv(config: CCloudConfigResponse | null, env: string): CCloudResourceCandidate[] {
+  return (config?.resources ?? []).filter((item) => item.env === env)
+}
+
+function ccloudSelectedResource(draft: FormDraft, config: CCloudConfigResponse | null): CCloudResourceCandidate | null {
+  const candidates = ccloudResourcesForEnv(config, ccloudEffectiveEnv(draft, config))
+  return candidates.find((item) => ccloudResourceKey(item) === draft.ccloudResource) ?? candidates[0] ?? null
+}
+
 function draftFrom(meta: ConnectionMeta): FormDraft {
   return {
     engine: meta.engine,
@@ -223,13 +239,40 @@ function draftFrom(meta: ConnectionMeta): FormDraft {
     username: meta.username ?? '',
     password: '',
     sqlitePath: meta.sqlitePath ?? '',
+    ccloudEnv: meta.ccloud?.env ?? 'auto',
+    ccloudResource: meta.ccloud ? `${meta.ccloud.clusterId}:${meta.ccloud.resourceId}:${meta.ccloud.psdcloudId ?? ''}` : '',
     readOnly: meta.readOnly,
     pinned: meta.pinned === true,
     production: meta.production === true
   }
 }
 
-function buildConnectionInput(draft: FormDraft) {
+function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigResponse | null = null) {
+  if (draft.engine === 'ccloud') {
+    const env = ccloudEffectiveEnv(draft, ccloudConfig)
+    const resource = ccloudSelectedResource(draft, ccloudConfig)
+    if (!ccloudConfig || !resource) throw new Error('请先在当前项目的 .ccloud.yml 中选择一个数据库')
+    return {
+      engine: 'ccloud' as const,
+      name: draft.name.trim() || resource.name,
+      color: env === 'pro' && draft.color === 'accent' ? 'danger' : draft.color,
+      readOnly: true,
+      pinned: draft.pinned,
+      production: env === 'pro',
+      ...(draft.group.trim() ? { group: draft.group } : { group: `CCloud · ${env}` }),
+      host: resource.masterHost,
+      database: resource.name,
+      ccloud: {
+        repoPath: ccloudConfig.path,
+        clusterId: resource.clusterId,
+        resourceId: resource.resourceId,
+        ...(resource.psdcloudId ? { psdcloudId: resource.psdcloudId } : {}),
+        resourceType: resource.resourceType,
+        env,
+        repoName: ccloudConfig.name
+      }
+    }
+  }
   const port = draft.port.trim() === '' ? undefined : Number(draft.port)
   return {
     engine: draft.engine,
@@ -323,11 +366,9 @@ async function boot(): Promise<void> {
     state.bootLoading = null
     orca.on('workspace.changed', ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? ''
-      void loadCCloudRepos()
     })
     await loadPinnedDatabases()
     await loadConnections()
-    void loadCCloudRepos()
     renderAll()
     return
   }
@@ -344,7 +385,6 @@ async function boot(): Promise<void> {
 
   await loadPinnedDatabases()
   await loadConnections()
-  void loadCCloudRepos()
   const editorDocument = orca.document ?? null
   await loadHistory()
 
@@ -657,28 +697,16 @@ async function loadPinnedDatabases(): Promise<void> {
   } catch { /* best-effort */ }
 }
 
-function selectedCCloudRepo(): CCloudRepo | null {
-  if (state.ccloudRepoPath) {
-    return state.ccloudRepos.find((repo) => repo.path === state.ccloudRepoPath) ?? null
-  }
-  return state.ccloudRepos.find((repo) => repo.focused) ?? state.ccloudRepos[0] ?? null
-}
-
-async function loadCCloudRepos(): Promise<void> {
-  state.ccloudLoading = true
-  state.ccloudError = null
-  renderSidebar()
+async function loadCCloudConfigForDialog(dialog: Extract<Dialog, { kind: 'connection' }>): Promise<void> {
+  dialog.ccloudLoading = true
+  renderDialog()
   try {
-    const answer = await request('db.ccloud.repos')
-    state.ccloudRepos = answer.repos ?? []
-    if (state.ccloudRepoPath && !state.ccloudRepos.some((repo) => repo.path === state.ccloudRepoPath)) {
-      state.ccloudRepoPath = ''
-    }
+    dialog.ccloudConfig = await request('db.ccloud.config', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
   } catch (error) {
-    state.ccloudError = message(error)
+    dialog.ccloudConfig = { path: '', name: '', resources: [], envs: [], error: message(error) }
   } finally {
-    state.ccloudLoading = false
-    renderSidebar()
+    dialog.ccloudLoading = false
+    if (state.dialog === dialog) renderDialog()
   }
 }
 
@@ -1115,77 +1143,12 @@ function renderToolbar(): void {
     ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
 }
 
-const CCLOUD_ENV_ORDER = ['pro', 'test', 'dev', 'unknown']
 const CCLOUD_ENV_LABEL: Record<string, string> = {
   pro: '生产 pro', test: '测试 test', dev: '开发 dev', unknown: '其他'
 }
 
-function ccloudSectionHtml(term: string): string {
-  const repo = selectedCCloudRepo()
-  const open = state.ccloudExpanded
-  const resources = (repo?.resources ?? []).filter((item) => !term ||
-    `${item.name} ${item.masterHost} ${item.env} ${item.resourceType} ${item.clusterName ?? ''}`.toLowerCase().includes(term))
-  const groups = new Map<string, CCloudResourceCandidate[]>()
-  for (const item of resources) {
-    const list = groups.get(item.env) ?? []
-    list.push(item)
-    groups.set(item.env, list)
-  }
-  const envRank = (env: string) => {
-    const index = CCLOUD_ENV_ORDER.indexOf(env)
-    return index < 0 ? 99 : index
-  }
-  const ordered = [...groups.entries()].sort((a, b) =>
-    envRank(a[0]) - envRank(b[0]) || a[0].localeCompare(b[0])
-  )
-  const options = [
-    '<option value="">自动：当前仓库</option>',
-    ...state.ccloudRepos.map((item) => `
-      <option value="${attr(item.path)}" ${item.path === state.ccloudRepoPath ? 'selected' : ''}>
-        ${esc(item.name)}${item.focused ? ' · 当前' : ''}
-      </option>`)
-  ].join('')
-  const groupHtml = ordered.map(([env, items]) => `
-    <div class="ccloud-env-label ${esc(env)}">${esc(CCLOUD_ENV_LABEL[env] ?? env)} <span class="count">${items.length}</span></div>
-    ${items.map((item) => `
-      <button class="ccloud-resource" data-act="ccloud-connect"
-        data-path="${attr(repo?.path ?? '')}" data-cluster="${item.clusterId}" data-resource="${item.resourceId}"
-        ${item.psdcloudId ? `data-psd="${item.psdcloudId}"` : ''}
-        data-type="${attr(item.resourceType)}" data-name="${attr(item.name)}"
-        data-env="${attr(item.env)}" data-production="${item.production ? '1' : '0'}"
-        title="${attr([item.name, item.masterHost, item.resourceType, item.clusterName].filter(Boolean).join(' · '))}">
-        <span class="ccloud-dot ${item.production ? 'prod' : ''}"></span>
-        <span class="ccloud-res-name">${esc(item.name)}</span>
-        <span class="ccloud-res-host">${esc(item.masterHost || item.resourceType)}</span>
-        <span class="badge ${item.production ? 'prod' : env === 'test' ? 'test' : 'dev'}">${esc(item.env)}</span>
-        <span class="badge ro">只读</span>
-      </button>`).join('')}
-  `).join('')
-  const body = `
-    <div class="ccloud-controls">
-      <select class="ccloud-select" data-act="ccloud-repo" title="选择本地仓库">${options}</select>
-      <button class="row-btn" data-act="ccloud-refresh" title="从 Git 仓库刷新 .ccloud.yml">↻</button>
-    </div>
-    ${state.ccloudLoading ? '<div class="ccloud-hint">正在发现本地仓库…</div>' : ''}
-    ${state.ccloudError ? `<div class="ccloud-hint error">${esc(state.ccloudError)}</div>` : ''}
-    ${repo
-      ? (groupHtml || '<div class="ccloud-hint">该仓库未配置可查询的 SQL 资源</div>')
-      : '<div class="ccloud-hint">未发现 .ccloud.yml：请打开含 CCloud 配置的本地仓库，或点击 ↻ 刷新</div>'}
-  `
-  return `
-    <div class="ccloud-section">
-      <div class="tree-row group-row ccloud-head" data-act="toggle-ccloud">
-        <span class="twisty">${open ? '▾' : '▸'}</span>
-        <span class="group-name">CCloud 资源</span>
-        <span class="count">${repo?.resources.length ?? 0}</span>
-      </div>
-      ${open ? body : ''}
-    </div>`
-}
-
 function renderSidebar(): void {
   const term = state.search.trim().toLowerCase()
-  const ccloudHtml = ccloudSectionHtml(term)
   const groups = new Map<string, ConnectionMeta[]>()
   const ordered = [...state.connections].sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
@@ -1210,12 +1173,12 @@ function renderSidebar(): void {
         ${open ? connections.map((connection) => renderConnection(connection, term)).join('') : ''}
       </div>`)
   }
-  q('tree').innerHTML = ccloudHtml + (html.length ? html.join('') : `
+  q('tree').innerHTML = html.length ? html.join('') : `
     <div class="tree-empty">
       <div class="tree-empty-icon">▤</div>
       <div>尚无本地连接</div>
       <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
-    </div>`)
+    </div>`
 }
 
 function tableDetailKey(connectionId: string, schema: string, table: string): string {
@@ -1825,12 +1788,53 @@ function renderDialog(): void {
       break
     case 'about':
       body = `<div class="dialog-head"><h3>关于 DB Studio</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
-        <div class="dialog-body"><p>原生 Orca 数据库工作台。支持 SQLite / PostgreSQL / MySQL。</p>
+        <div class="dialog-body"><p>原生 Orca 数据库工作台。支持 SQLite / PostgreSQL / MySQL 与 CCloud CLI（只读）。</p>
           <p>所有数据库访问都经 trusted-worker 完成；密码只保存在 orca.secrets。</p>
           <p class="dialog-note">快捷键：Ctrl/Cmd+Enter 执行，Ctrl/Cmd+T 新建查询，Esc 关闭对话框。</p></div>`
       break
   }
   host.innerHTML = `<div class="dialog-backdrop" data-act="close-dialog"></div><div class="dialog">${body}</div>`
+}
+
+const ENGINE_LABELS: Record<Engine, string> = {
+  sqlite: 'SQLite', postgres: 'PostgreSQL', mysql: 'MySQL', ccloud: 'CCloud CLI（只读）'
+}
+
+function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): string {
+  const d = dialog.draft
+  const config = dialog.ccloudConfig ?? null
+  const env = ccloudEffectiveEnv(d, config)
+  const resources = ccloudResourcesForEnv(config, env)
+  const selected = ccloudSelectedResource(d, config)
+  const envOptions = [
+    `<option value="auto" ${d.ccloudEnv === 'auto' ? 'selected' : ''}>自动（测试环境）</option>`,
+    ...(config?.envs ?? []).map((item) =>
+      `<option value="${attr(item)}" ${d.ccloudEnv === item ? 'selected' : ''}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
+  ].join('')
+  const resourceOptions = resources.map((item) => `
+    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? 'selected' : ''}>
+      ${esc(item.name)}${item.masterHost ? ` · ${esc(item.masterHost)}` : ''}${item.production ? '（生产）' : ''}
+    </option>`).join('')
+  const projectPath = config?.path || '未检测到打开的本地项目'
+  return `
+    <label class="field"><span>当前项目路径（.ccloud.yml）</span>
+      <div class="field-static" title="${attr(projectPath)}">${esc(projectPath)}</div>
+    </label>
+    <div class="field-row">
+      <label class="field"><span>环境</span><select data-field="ccloudEnv">${envOptions}</select></label>
+      <label class="field"><span>数据库</span><select data-field="ccloudResource" ${resources.length ? '' : 'disabled'}>
+        ${resources.length ? resourceOptions : '<option value="">当前环境无可用数据库</option>'}
+      </select></label>
+    </div>
+    <div class="ccloud-dialog-actions">
+      <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? 'disabled' : ''}>
+        ${dialog.ccloudLoading ? '读取中…' : '重新读取 / 初始化 .ccloud.yml'}
+      </button>
+      <span class="field-note">仅读取当前打开项目，凭证来自本地 ccloud-cli</span>
+    </div>
+    ${d.ccloudEnv === 'auto' && config?.env ? `<div class="field-note">自动选择：${esc(CCLOUD_ENV_LABEL[config.env] ?? config.env)}</div>` : ''}
+    ${config?.error ? `<div class="notice-bar bad">${esc(config.error)}</div>` : ''}
+    ${env === 'pro' ? '<div class="notice-bar">生产环境，仅只读查询</div>' : ''}`
 }
 
 function connectionDialog(dialog: Extract<Dialog, { kind: 'connection' }>): string {
@@ -1841,24 +1845,26 @@ function connectionDialog(dialog: Extract<Dialog, { kind: 'connection' }>): stri
   return `<div class="dialog-head"><h3>${dialog.id ? '编辑连接' : '新建连接'}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
     <div class="dialog-body">
       <label class="field"><span>数据库类型</span><select data-field="engine">
-        ${(['sqlite', 'postgres', 'mysql'] as Engine[]).map((engine) => `<option value="${engine}" ${engine === d.engine ? 'selected' : ''}>${engine === 'sqlite' ? 'SQLite' : engine === 'postgres' ? 'PostgreSQL' : 'MySQL'}</option>`).join('')}
+        ${(['sqlite', 'postgres', 'mysql', 'ccloud'] as Engine[]).map((engine) => `<option value="${engine}" ${engine === d.engine ? 'selected' : ''}>${ENGINE_LABELS[engine]}</option>`).join('')}
       </select></label>
-      ${field('name', '名称', 'text', '本地开发库')}
+      ${field('name', '名称', 'text', d.engine === 'ccloud' ? '可选，默认使用数据库名' : '本地开发库')}
       <div class="field-row">
-        ${field('group', '分组', 'text', '可选')}
+        ${field('group', '分组', 'text', d.engine === 'ccloud' ? '可选，默认 CCloud · 环境' : '可选')}
         <label class="field"><span>颜色</span><select data-field="color">
           ${['accent', 'success', 'warning', 'danger', 'neutral'].map((color) => `<option value="${color}" ${color === d.color ? 'selected' : ''}>${color}</option>`).join('')}
         </select></label>
       </div>
-      ${d.engine === 'sqlite'
-        ? field('sqlitePath', 'SQLite 文件路径', 'text', '/path/to/app.db 或 :memory:')
-        : `${field('host', '主机', 'text', 'localhost')}
-           <div class="field-row">${field('port', '端口', 'text', d.engine === 'postgres' ? '5432' : '3306')}${field('database', '数据库', 'text', 'app_db')}</div>
-           <div class="field-row">${field('username', '用户名', 'text', 'postgres')}${field('password', '密码', 'password', '仅保存在 secrets')}</div>`}
+      ${d.engine === 'ccloud'
+        ? ccloudDialogFields(dialog)
+        : d.engine === 'sqlite'
+          ? field('sqlitePath', 'SQLite 文件路径', 'text', '/path/to/app.db 或 :memory:')
+          : `${field('host', '主机', 'text', 'localhost')}
+             <div class="field-row">${field('port', '端口', 'text', d.engine === 'postgres' ? '5432' : '3306')}${field('database', '数据库', 'text', 'app_db')}</div>
+             <div class="field-row">${field('username', '用户名', 'text', 'postgres')}${field('password', '密码', 'password', '仅保存在 secrets')}</div>`}
       <div class="checks">
-        <label><input type="checkbox" data-field="readOnly" ${d.readOnly ? 'checked' : ''}> 只读连接</label>
+        ${d.engine !== 'ccloud' ? `<label><input type="checkbox" data-field="readOnly" ${d.readOnly ? 'checked' : ''}> 只读连接</label>` : ''}
         <label><input type="checkbox" data-field="pinned" ${d.pinned ? 'checked' : ''}> 置顶</label>
-        <label><input type="checkbox" data-field="production" ${d.production ? 'checked' : ''}> 生产保护（写入需确认）</label>
+        ${d.engine !== 'ccloud' ? `<label><input type="checkbox" data-field="production" ${d.production ? 'checked' : ''}> 生产保护（写入需确认）</label>` : ''}
       </div>
       ${dialog.notice ? `<div class="notice-bar ${dialog.notice.startsWith('已连接') ? 'ok' : 'bad'}">${esc(dialog.notice)}</div>` : ''}
       <div class="dialog-actions">
@@ -1938,58 +1944,30 @@ function onClick(event: MouseEvent): void {
       state.sidebarCollapsed = !state.sidebarCollapsed
       applyLayout()
       break
-    case 'toggle-ccloud':
-      state.ccloudExpanded = !state.ccloudExpanded
-      renderSidebar()
-      break
-    case 'ccloud-repo':
-      break
-    case 'ccloud-refresh': {
-      const repo = selectedCCloudRepo()
-      if (!repo) { toast('请先选择一个本地仓库', 'error'); break }
-      state.ccloudLoading = true
-      renderSidebar()
-      void request('db.ccloud.refreshRepo', { repoPath: repo.path })
+    case 'ccloud-init': {
+      if (state.dialog?.kind !== 'connection') break
+      const dialog = state.dialog
+      dialog.ccloudLoading = true
+      dialog.ccloudConfig = undefined
+      renderDialog()
+      void request('db.ccloud.init', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
         .then((answer) => {
-          state.ccloudLoading = false
-          if (!answer.ok) {
-            state.ccloudError = answer.error
-            toast(answer.error, 'error')
-            renderSidebar()
-            return
-          }
-          state.ccloudRepos = answer.repos ?? []
-          state.ccloudError = null
-          toast('已从 Git 仓库刷新 .ccloud.yml', 'info')
-          renderSidebar()
+          if (state.dialog !== dialog) return
+          dialog.ccloudLoading = false
+          dialog.ccloudConfig = answer
+          dialog.draft.ccloudEnv = 'auto'
+          dialog.draft.ccloudResource = ''
+          if (answer.error) toast(answer.error, 'error')
+          else toast('已初始化当前项目的 .ccloud.yml', 'success')
+          renderDialog()
         })
         .catch((error) => {
-          state.ccloudLoading = false
-          state.ccloudError = message(error)
+          if (state.dialog !== dialog) return
+          dialog.ccloudLoading = false
+          dialog.ccloudConfig = { path: '', name: '', resources: [], envs: [], error: message(error) }
           toast(message(error), 'error')
-          renderSidebar()
+          renderDialog()
         })
-      break
-    }
-    case 'ccloud-connect': {
-      const repoPath = element.dataset.path ?? ''
-      const clusterId = Number(element.dataset.cluster)
-      const resourceId = Number(element.dataset.resource)
-      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId)) break
-      void request('db.ccloud.connect', {
-        repoPath,
-        clusterId,
-        resourceId,
-        ...(element.dataset.psd ? { psdcloudId: Number(element.dataset.psd) } : {}),
-        resourceType: element.dataset.type ?? 'MySQL',
-        name: element.dataset.name ?? '',
-        env: element.dataset.env ?? '',
-        production: element.dataset.production === '1'
-      }).then(async (answer) => {
-        if (!answer.ok) { toast(answer.error, 'error'); return }
-        toast(`已连接 ${answer.connection.name}（只读）`, 'info')
-        await loadConnections()
-      }).catch((error) => toast(message(error), 'error'))
       break
     }
     case 'new-connection':
@@ -2338,11 +2316,6 @@ function onChange(event: Event): void {
   const element = event.target
   if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return
   const act = element.dataset.act
-  if (act === 'ccloud-repo') {
-    state.ccloudRepoPath = element.value
-    renderSidebar()
-    return
-  }
   if (act === 'set-connection') {
     setConnection(element.value)
     return
@@ -2417,13 +2390,23 @@ function onChange(event: Event): void {
     }
   }
   if (element.dataset.field && state.dialog?.kind === 'connection') {
+    const dialog = state.dialog
     const field = element.dataset.field as keyof FormDraft
     const value = element instanceof HTMLInputElement && element.type === 'checkbox'
       ? element.checked
       : element.value
-    ;(state.dialog.draft as unknown as Record<string, unknown>)[field] = value
+    ;(dialog.draft as unknown as Record<string, unknown>)[field] = value
     if (field === 'engine') {
-      state.dialog.draft.port = value === 'postgres' ? '5432' : '3306'
+      dialog.draft.port = value === 'postgres' ? '5432' : '3306'
+      if (value === 'ccloud') {
+        dialog.draft.ccloudEnv = 'auto'
+        dialog.draft.ccloudResource = ''
+        dialog.draft.readOnly = true
+        void loadCCloudConfigForDialog(dialog)
+      }
+      renderDialog()
+    } else if (field === 'ccloudEnv') {
+      dialog.draft.ccloudResource = ''
       renderDialog()
     }
   }
@@ -2540,7 +2523,7 @@ async function testConnection(dialog: Extract<Dialog, { kind: 'connection' }>): 
   renderDialog()
   try {
     const answer = await request('db.connections.test', {
-      connection: buildConnectionInput(draft),
+      connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
       ...(draft.password ? { password: draft.password } : {})
     })
     dialog.notice = answer.ok
@@ -2558,7 +2541,7 @@ async function saveConnection(dialog: Extract<Dialog, { kind: 'connection' }>): 
   try {
     const answer = await request('db.connections.save', {
       ...(dialog.id ? { id: dialog.id } : {}),
-      connection: buildConnectionInput(draft),
+      connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
       ...(draft.password ? { password: draft.password } : {})
     })
     if (!answer.ok) { dialog.notice = `保存失败：${answer.error}`; renderDialog(); return }

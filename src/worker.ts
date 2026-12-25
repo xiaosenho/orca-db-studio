@@ -4,12 +4,12 @@ import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
-import { deriveCCloudEnv, discoverCCloudRepos, readCCloudConfig, runCCloudCli } from './ccloud'
+import { ccloudEnvs, mapCCloudConfig, readCCloudConfig, runCCloudCli, selectDefaultCCloudEnv } from './ccloud'
 import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
+  CCloudConfigResponse,
   ConnectionMeta,
-  CCloudRepo,
   DdlResponse,
   EditResponse,
   QueryHistoryEntry,
@@ -153,6 +153,68 @@ async function resolveWorkbenchFile(orca: OrcaWorkerApi, preferredWorkspaceId?: 
   }
   return { workspaceId: workspace.id, path: file, relativePath }
 }
+
+type LocalWorkspaceRow = { id: string; name?: string; project?: string | null; path: string; hostId?: string | null }
+
+/** Resolves the single opened local project; never scans other repos or `.ccloud.yml` files. */
+async function resolveOpenedProject(orca: OrcaWorkerApi, raw?: unknown): Promise<{ path: string; name: string } | null> {
+  let contextId = workspaceIdFromInput(raw)
+  if (!contextId) {
+    try {
+      const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
+      contextId = context?.workspaceId
+    } catch { /* best-effort */ }
+  }
+  let listing: { workspaces?: LocalWorkspaceRow[] } | null = null
+  try {
+    listing = await orca.host.call('workspace.list', undefined) as { workspaces?: LocalWorkspaceRow[] } | null
+  } catch { /* best-effort */ }
+  const local = (listing?.workspaces ?? []).filter((item) =>
+    typeof item.path === 'string' && item.path &&
+    (item.hostId === null || item.hostId === undefined || item.hostId === 'local')
+  )
+  const match = (contextId ? local.find((item) => item.id === contextId) : undefined) ?? local[0]
+  if (!match) return null
+  const resolved = path.resolve(match.path)
+  return { path: resolved, name: match.name?.trim() || match.project?.trim() || path.basename(resolved) }
+}
+
+const CCloudConfigMissing = '当前项目未找到 .ccloud.yml，可在项目根目录运行 ccloud-cli config init'
+
+async function ccloudConfigForOpenedProject(
+  orca: OrcaWorkerApi,
+  raw?: unknown,
+  resolved?: { path: string; name: string } | null
+): Promise<CCloudConfigResponse> {
+  const project = resolved === undefined ? await resolveOpenedProject(orca, raw) : resolved
+  if (!project) {
+    return { path: '', name: '', resources: [], envs: [], error: '未找到当前打开的本地项目，请先在 Orca 打开一个项目或文件夹。' }
+  }
+  const fail = (error?: string): CCloudConfigResponse => ({
+    path: project.path, name: project.name, resources: [], envs: [], ...(error ? { error } : {})
+  })
+  try {
+    await fsp.access(path.join(project.path, '.ccloud.yml'))
+  } catch {
+    return fail(CCloudConfigMissing)
+  }
+  let config
+  try {
+    config = await readCCloudConfig(project.path)
+  } catch (error) {
+    return fail(safeError(error))
+  }
+  if (!config) return fail(CCloudConfigMissing)
+  const resources = mapCCloudConfig(config, project.path, project.name)
+  return {
+    path: project.path,
+    name: project.name,
+    resources,
+    envs: ccloudEnvs(resources),
+    env: selectDefaultCCloudEnv(resources)
+  }
+}
+
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
@@ -592,90 +654,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { keys: next, pinned }
   })
 
-  orca.panels.handle('db.ccloud.repos', async (): Promise<{ repos: CCloudRepo[] }> => {
+  orca.panels.handle('db.ccloud.config', async (input): Promise<CCloudConfigResponse> => {
     await migration
-    return { repos: await discoverCCloudRepos(orca.host) }
+    return ccloudConfigForOpenedProject(orca, input)
   })
 
-  orca.panels.handle('db.ccloud.connect', async (input): Promise<
-    { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
-  > => {
+  // Explicit user action from the connection dialog only; writes `.ccloud.yml` in the opened project.
+  orca.panels.handle('db.ccloud.init', async (input): Promise<CCloudConfigResponse> => {
     await migration
-    try {
-      const repoPath = typeof input.repoPath === 'string' ? path.resolve(input.repoPath) : ''
-      const clusterId = Number(input.clusterId)
-      const resourceId = Number(input.resourceId)
-      const resourceType = typeof input.resourceType === 'string' ? input.resourceType.trim() : ''
-      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId) || !resourceType) {
-        return { ok: false, error: 'CCloud 资源信息不完整，请从仓库资源列表选择。' }
-      }
-      // Enrich with repo metadata when available; credentials always come from the local CLI.
-      let config = null
-      try { config = await readCCloudConfig(repoPath) } catch { /* use caller-supplied metadata */ }
-      const groups = config?.resources
-      const matched = groups && typeof groups === 'object'
-        ? Object.values(groups).flat().find((item) =>
-            Number(item?.clusterId) === clusterId && Number(item?.resourceId) === resourceId)
-        : undefined
-      const name = (typeof input.name === 'string' && input.name.trim())
-        ? input.name.trim()
-        : String(matched?.name ?? matched?.identity ?? `CCloud #${resourceId}`)
-      const derived = config ? deriveCCloudEnv(config, clusterId) : undefined
-      const env = typeof input.env === 'string' && input.env.trim()
-        ? input.env.trim()
-        : (derived?.env ?? 'unknown')
-      const production = input.production === true || derived?.production === true || env === 'pro'
-      const repoName = path.basename(repoPath)
-      const existing = (await store.list()).find((item) =>
-        item.engine === 'ccloud' && item.ccloud &&
-        path.resolve(item.ccloud.repoPath) === repoPath &&
-        item.ccloud.clusterId === clusterId &&
-        item.ccloud.resourceId === resourceId
-      )
-      const connection = {
-        engine: 'ccloud' as const,
-        name,
-        group: `CCloud · ${env}`,
-        color: production ? 'danger' : 'accent',
-        host: matched?.masterHost ? String(matched.masterHost) : undefined,
-        database: name,
-        readOnly: true,
-        production,
-        ccloud: {
-          repoPath,
-          clusterId,
-          resourceId,
-          ...(input.psdcloudId !== undefined && Number.isInteger(Number(input.psdcloudId))
-            ? { psdcloudId: Number(input.psdcloudId) }
-            : {}),
-          resourceType,
-          env,
-          repoName
-        }
-      }
-      const meta = await store.save({ id: existing?.id, connection }, randomUUID)
-      await store.setActive(meta.id)
-      await pool.evict(meta.id)
-      dropTableCache(meta.id)
-      changed(orca, await store.list(), meta.id)
-      return { ok: true, connection: meta }
-    } catch (error) {
-      return { ok: false, error: safeError(error) }
+    const project = await resolveOpenedProject(orca, input)
+    if (!project) {
+      return { path: '', name: '', resources: [], envs: [], error: '未找到当前打开的本地项目，请先在 Orca 打开一个项目或文件夹。' }
     }
-  })
-
-  orca.panels.handle('db.ccloud.refreshRepo', async (input): Promise<
-    { ok: true; repos: CCloudRepo[] } | { ok: false; error: string }
-  > => {
-    await migration
-    const repoPath = typeof input?.repoPath === 'string' ? path.resolve(input.repoPath) : ''
-    if (!repoPath) return { ok: false, error: '请选择一个本地仓库后再刷新。' }
     try {
-      await runCCloudCli(['config', 'init'], repoPath)
-      return { ok: true, repos: await discoverCCloudRepos(orca.host) }
+      await runCCloudCli(['config', 'init'], project.path)
     } catch (error) {
-      return { ok: false, error: safeError(error) }
+      return { path: project.path, name: project.name, resources: [], envs: [], error: safeError(error) }
     }
+    return ccloudConfigForOpenedProject(orca, input, project)
   })
 }
 

@@ -22825,6 +22825,8 @@ var DEFAULT_DRAFT = {
   username: "",
   password: "",
   sqlitePath: "",
+  ccloudEnv: "auto",
+  ccloudResource: "",
   readOnly: false,
   pinned: false,
   production: false
@@ -22853,12 +22855,7 @@ var state = {
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
-  pinnedDatabases: /* @__PURE__ */ new Set(),
-  ccloudRepos: [],
-  ccloudRepoPath: "",
-  ccloudExpanded: true,
-  ccloudLoading: false,
-  ccloudError: null
+  pinnedDatabases: /* @__PURE__ */ new Set()
 };
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
@@ -22920,6 +22917,19 @@ function intentLoadingLabel(intent) {
   if (intent.kind === "ddl") return `\u6B63\u5728\u52A0\u8F7D ${intent.schema}.${intent.table} \u7684 DDL\u2026`;
   return "\u6B63\u5728\u521D\u59CB\u5316\u5DE5\u4F5C\u53F0\u2026";
 }
+function ccloudResourceKey(item) {
+  return `${item.clusterId}:${item.resourceId}:${item.psdcloudId ?? ""}`;
+}
+function ccloudEffectiveEnv(draft, config2) {
+  return draft.ccloudEnv === "auto" ? config2?.env ?? "unknown" : draft.ccloudEnv;
+}
+function ccloudResourcesForEnv(config2, env) {
+  return (config2?.resources ?? []).filter((item) => item.env === env);
+}
+function ccloudSelectedResource(draft, config2) {
+  const candidates = ccloudResourcesForEnv(config2, ccloudEffectiveEnv(draft, config2));
+  return candidates.find((item) => ccloudResourceKey(item) === draft.ccloudResource) ?? candidates[0] ?? null;
+}
 function draftFrom(meta2) {
   return {
     engine: meta2.engine,
@@ -22932,12 +22942,39 @@ function draftFrom(meta2) {
     username: meta2.username ?? "",
     password: "",
     sqlitePath: meta2.sqlitePath ?? "",
+    ccloudEnv: meta2.ccloud?.env ?? "auto",
+    ccloudResource: meta2.ccloud ? `${meta2.ccloud.clusterId}:${meta2.ccloud.resourceId}:${meta2.ccloud.psdcloudId ?? ""}` : "",
     readOnly: meta2.readOnly,
     pinned: meta2.pinned === true,
     production: meta2.production === true
   };
 }
-function buildConnectionInput(draft) {
+function buildConnectionInput(draft, ccloudConfig = null) {
+  if (draft.engine === "ccloud") {
+    const env = ccloudEffectiveEnv(draft, ccloudConfig);
+    const resource = ccloudSelectedResource(draft, ccloudConfig);
+    if (!ccloudConfig || !resource) throw new Error("\u8BF7\u5148\u5728\u5F53\u524D\u9879\u76EE\u7684 .ccloud.yml \u4E2D\u9009\u62E9\u4E00\u4E2A\u6570\u636E\u5E93");
+    return {
+      engine: "ccloud",
+      name: draft.name.trim() || resource.name,
+      color: env === "pro" && draft.color === "accent" ? "danger" : draft.color,
+      readOnly: true,
+      pinned: draft.pinned,
+      production: env === "pro",
+      ...draft.group.trim() ? { group: draft.group } : { group: `CCloud \xB7 ${env}` },
+      host: resource.masterHost,
+      database: resource.name,
+      ccloud: {
+        repoPath: ccloudConfig.path,
+        clusterId: resource.clusterId,
+        resourceId: resource.resourceId,
+        ...resource.psdcloudId ? { psdcloudId: resource.psdcloudId } : {},
+        resourceType: resource.resourceType,
+        env,
+        repoName: ccloudConfig.name
+      }
+    };
+  }
   const port = draft.port.trim() === "" ? void 0 : Number(draft.port);
   return {
     engine: draft.engine,
@@ -23018,11 +23055,9 @@ async function boot() {
     state.bootLoading = null;
     orca.on("workspace.changed", ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? "";
-      void loadCCloudRepos();
     });
     await loadPinnedDatabases();
     await loadConnections();
-    void loadCCloudRepos();
     renderAll();
     return;
   }
@@ -23037,7 +23072,6 @@ async function boot() {
   }
   await loadPinnedDatabases();
   await loadConnections();
-  void loadCCloudRepos();
   const editorDocument = orca.document ?? null;
   await loadHistory();
   let savedFile = null;
@@ -23322,27 +23356,16 @@ async function loadPinnedDatabases() {
   } catch {
   }
 }
-function selectedCCloudRepo() {
-  if (state.ccloudRepoPath) {
-    return state.ccloudRepos.find((repo) => repo.path === state.ccloudRepoPath) ?? null;
-  }
-  return state.ccloudRepos.find((repo) => repo.focused) ?? state.ccloudRepos[0] ?? null;
-}
-async function loadCCloudRepos() {
-  state.ccloudLoading = true;
-  state.ccloudError = null;
-  renderSidebar();
+async function loadCCloudConfigForDialog(dialog) {
+  dialog.ccloudLoading = true;
+  renderDialog();
   try {
-    const answer = await request("db.ccloud.repos");
-    state.ccloudRepos = answer.repos ?? [];
-    if (state.ccloudRepoPath && !state.ccloudRepos.some((repo) => repo.path === state.ccloudRepoPath)) {
-      state.ccloudRepoPath = "";
-    }
+    dialog.ccloudConfig = await request("db.ccloud.config", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
   } catch (error) {
-    state.ccloudError = message(error);
+    dialog.ccloudConfig = { path: "", name: "", resources: [], envs: [], error: message(error) };
   } finally {
-    state.ccloudLoading = false;
-    renderSidebar();
+    dialog.ccloudLoading = false;
+    if (state.dialog === dialog) renderDialog();
   }
 }
 async function loadHistory() {
@@ -23798,75 +23821,14 @@ function renderToolbar() {
     ${state.busy ? '<span class="busy-dot" title="\u6B63\u5728\u52A0\u8F7D"></span>' : ""}
     ${active ? `<span class="toolbar-conn ${active.readOnly ? "ro" : ""}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">\u672A\u8FDE\u63A5</span>'}`;
 }
-var CCLOUD_ENV_ORDER = ["pro", "test", "dev", "unknown"];
 var CCLOUD_ENV_LABEL = {
   pro: "\u751F\u4EA7 pro",
   test: "\u6D4B\u8BD5 test",
   dev: "\u5F00\u53D1 dev",
   unknown: "\u5176\u4ED6"
 };
-function ccloudSectionHtml(term) {
-  const repo = selectedCCloudRepo();
-  const open = state.ccloudExpanded;
-  const resources = (repo?.resources ?? []).filter((item) => !term || `${item.name} ${item.masterHost} ${item.env} ${item.resourceType} ${item.clusterName ?? ""}`.toLowerCase().includes(term));
-  const groups = /* @__PURE__ */ new Map();
-  for (const item of resources) {
-    const list = groups.get(item.env) ?? [];
-    list.push(item);
-    groups.set(item.env, list);
-  }
-  const envRank = (env) => {
-    const index = CCLOUD_ENV_ORDER.indexOf(env);
-    return index < 0 ? 99 : index;
-  };
-  const ordered = [...groups.entries()].sort(
-    (a, b) => envRank(a[0]) - envRank(b[0]) || a[0].localeCompare(b[0])
-  );
-  const options = [
-    '<option value="">\u81EA\u52A8\uFF1A\u5F53\u524D\u4ED3\u5E93</option>',
-    ...state.ccloudRepos.map((item) => `
-      <option value="${attr(item.path)}" ${item.path === state.ccloudRepoPath ? "selected" : ""}>
-        ${esc(item.name)}${item.focused ? " \xB7 \u5F53\u524D" : ""}
-      </option>`)
-  ].join("");
-  const groupHtml = ordered.map(([env, items]) => `
-    <div class="ccloud-env-label ${esc(env)}">${esc(CCLOUD_ENV_LABEL[env] ?? env)} <span class="count">${items.length}</span></div>
-    ${items.map((item) => `
-      <button class="ccloud-resource" data-act="ccloud-connect"
-        data-path="${attr(repo?.path ?? "")}" data-cluster="${item.clusterId}" data-resource="${item.resourceId}"
-        ${item.psdcloudId ? `data-psd="${item.psdcloudId}"` : ""}
-        data-type="${attr(item.resourceType)}" data-name="${attr(item.name)}"
-        data-env="${attr(item.env)}" data-production="${item.production ? "1" : "0"}"
-        title="${attr([item.name, item.masterHost, item.resourceType, item.clusterName].filter(Boolean).join(" \xB7 "))}">
-        <span class="ccloud-dot ${item.production ? "prod" : ""}"></span>
-        <span class="ccloud-res-name">${esc(item.name)}</span>
-        <span class="ccloud-res-host">${esc(item.masterHost || item.resourceType)}</span>
-        <span class="badge ${item.production ? "prod" : env === "test" ? "test" : "dev"}">${esc(item.env)}</span>
-        <span class="badge ro">\u53EA\u8BFB</span>
-      </button>`).join("")}
-  `).join("");
-  const body = `
-    <div class="ccloud-controls">
-      <select class="ccloud-select" data-act="ccloud-repo" title="\u9009\u62E9\u672C\u5730\u4ED3\u5E93">${options}</select>
-      <button class="row-btn" data-act="ccloud-refresh" title="\u4ECE Git \u4ED3\u5E93\u5237\u65B0 .ccloud.yml">\u21BB</button>
-    </div>
-    ${state.ccloudLoading ? '<div class="ccloud-hint">\u6B63\u5728\u53D1\u73B0\u672C\u5730\u4ED3\u5E93\u2026</div>' : ""}
-    ${state.ccloudError ? `<div class="ccloud-hint error">${esc(state.ccloudError)}</div>` : ""}
-    ${repo ? groupHtml || '<div class="ccloud-hint">\u8BE5\u4ED3\u5E93\u672A\u914D\u7F6E\u53EF\u67E5\u8BE2\u7684 SQL \u8D44\u6E90</div>' : '<div class="ccloud-hint">\u672A\u53D1\u73B0 .ccloud.yml\uFF1A\u8BF7\u6253\u5F00\u542B CCloud \u914D\u7F6E\u7684\u672C\u5730\u4ED3\u5E93\uFF0C\u6216\u70B9\u51FB \u21BB \u5237\u65B0</div>'}
-  `;
-  return `
-    <div class="ccloud-section">
-      <div class="tree-row group-row ccloud-head" data-act="toggle-ccloud">
-        <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
-        <span class="group-name">CCloud \u8D44\u6E90</span>
-        <span class="count">${repo?.resources.length ?? 0}</span>
-      </div>
-      ${open ? body : ""}
-    </div>`;
-}
 function renderSidebar() {
   const term = state.search.trim().toLowerCase();
-  const ccloudHtml = ccloudSectionHtml(term);
   const groups = /* @__PURE__ */ new Map();
   const ordered = [...state.connections].sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
@@ -23891,12 +23853,12 @@ function renderSidebar() {
         ${open ? connections.map((connection) => renderConnection(connection, term)).join("") : ""}
       </div>`);
   }
-  q("tree").innerHTML = ccloudHtml + (html.length ? html.join("") : `
+  q("tree").innerHTML = html.length ? html.join("") : `
     <div class="tree-empty">
       <div class="tree-empty-icon">\u25A4</div>
       <div>\u5C1A\u65E0\u672C\u5730\u8FDE\u63A5</div>
       <button class="mini-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
-    </div>`);
+    </div>`;
 }
 function tableDetailKey(connectionId, schema, table) {
   return `${connectionId}:${schema}:${table}`;
@@ -24474,12 +24436,53 @@ function renderDialog() {
       break;
     case "about":
       body = `<div class="dialog-head"><h3>\u5173\u4E8E DB Studio</h3><button class="icon-btn" data-act="close-dialog">\xD7</button></div>
-        <div class="dialog-body"><p>\u539F\u751F Orca \u6570\u636E\u5E93\u5DE5\u4F5C\u53F0\u3002\u652F\u6301 SQLite / PostgreSQL / MySQL\u3002</p>
+        <div class="dialog-body"><p>\u539F\u751F Orca \u6570\u636E\u5E93\u5DE5\u4F5C\u53F0\u3002\u652F\u6301 SQLite / PostgreSQL / MySQL \u4E0E CCloud CLI\uFF08\u53EA\u8BFB\uFF09\u3002</p>
           <p>\u6240\u6709\u6570\u636E\u5E93\u8BBF\u95EE\u90FD\u7ECF trusted-worker \u5B8C\u6210\uFF1B\u5BC6\u7801\u53EA\u4FDD\u5B58\u5728 orca.secrets\u3002</p>
           <p class="dialog-note">\u5FEB\u6377\u952E\uFF1ACtrl/Cmd+Enter \u6267\u884C\uFF0CCtrl/Cmd+T \u65B0\u5EFA\u67E5\u8BE2\uFF0CEsc \u5173\u95ED\u5BF9\u8BDD\u6846\u3002</p></div>`;
       break;
   }
   host.innerHTML = `<div class="dialog-backdrop" data-act="close-dialog"></div><div class="dialog">${body}</div>`;
+}
+var ENGINE_LABELS = {
+  sqlite: "SQLite",
+  postgres: "PostgreSQL",
+  mysql: "MySQL",
+  ccloud: "CCloud CLI\uFF08\u53EA\u8BFB\uFF09"
+};
+function ccloudDialogFields(dialog) {
+  const d = dialog.draft;
+  const config2 = dialog.ccloudConfig ?? null;
+  const env = ccloudEffectiveEnv(d, config2);
+  const resources = ccloudResourcesForEnv(config2, env);
+  const selected = ccloudSelectedResource(d, config2);
+  const envOptions = [
+    `<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6D4B\u8BD5\u73AF\u5883\uFF09</option>`,
+    ...(config2?.envs ?? []).map((item) => `<option value="${attr(item)}" ${d.ccloudEnv === item ? "selected" : ""}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
+  ].join("");
+  const resourceOptions = resources.map((item) => `
+    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? "selected" : ""}>
+      ${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
+    </option>`).join("");
+  const projectPath = config2?.path || "\u672A\u68C0\u6D4B\u5230\u6253\u5F00\u7684\u672C\u5730\u9879\u76EE";
+  return `
+    <label class="field"><span>\u5F53\u524D\u9879\u76EE\u8DEF\u5F84\uFF08.ccloud.yml\uFF09</span>
+      <div class="field-static" title="${attr(projectPath)}">${esc(projectPath)}</div>
+    </label>
+    <div class="field-row">
+      <label class="field"><span>\u73AF\u5883</span><select data-field="ccloudEnv">${envOptions}</select></label>
+      <label class="field"><span>\u6570\u636E\u5E93</span><select data-field="ccloudResource" ${resources.length ? "" : "disabled"}>
+        ${resources.length ? resourceOptions : '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>'}
+      </select></label>
+    </div>
+    <div class="ccloud-dialog-actions">
+      <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? "disabled" : ""}>
+        ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u91CD\u65B0\u8BFB\u53D6 / \u521D\u59CB\u5316 .ccloud.yml"}
+      </button>
+      <span class="field-note">\u4EC5\u8BFB\u53D6\u5F53\u524D\u6253\u5F00\u9879\u76EE\uFF0C\u51ED\u8BC1\u6765\u81EA\u672C\u5730 ccloud-cli</span>
+    </div>
+    ${d.ccloudEnv === "auto" && config2?.env ? `<div class="field-note">\u81EA\u52A8\u9009\u62E9\uFF1A${esc(CCLOUD_ENV_LABEL[config2.env] ?? config2.env)}</div>` : ""}
+    ${config2?.error ? `<div class="notice-bar bad">${esc(config2.error)}</div>` : ""}
+    ${env === "pro" ? '<div class="notice-bar">\u751F\u4EA7\u73AF\u5883\uFF0C\u4EC5\u53EA\u8BFB\u67E5\u8BE2</div>' : ""}`;
 }
 function connectionDialog(dialog) {
   const d = dialog.draft;
@@ -24489,22 +24492,22 @@ function connectionDialog(dialog) {
   return `<div class="dialog-head"><h3>${dialog.id ? "\u7F16\u8F91\u8FDE\u63A5" : "\u65B0\u5EFA\u8FDE\u63A5"}</h3><button class="icon-btn" data-act="close-dialog">\xD7</button></div>
     <div class="dialog-body">
       <label class="field"><span>\u6570\u636E\u5E93\u7C7B\u578B</span><select data-field="engine">
-        ${["sqlite", "postgres", "mysql"].map((engine) => `<option value="${engine}" ${engine === d.engine ? "selected" : ""}>${engine === "sqlite" ? "SQLite" : engine === "postgres" ? "PostgreSQL" : "MySQL"}</option>`).join("")}
+        ${["sqlite", "postgres", "mysql", "ccloud"].map((engine) => `<option value="${engine}" ${engine === d.engine ? "selected" : ""}>${ENGINE_LABELS[engine]}</option>`).join("")}
       </select></label>
-      ${field("name", "\u540D\u79F0", "text", "\u672C\u5730\u5F00\u53D1\u5E93")}
+      ${field("name", "\u540D\u79F0", "text", d.engine === "ccloud" ? "\u53EF\u9009\uFF0C\u9ED8\u8BA4\u4F7F\u7528\u6570\u636E\u5E93\u540D" : "\u672C\u5730\u5F00\u53D1\u5E93")}
       <div class="field-row">
-        ${field("group", "\u5206\u7EC4", "text", "\u53EF\u9009")}
+        ${field("group", "\u5206\u7EC4", "text", d.engine === "ccloud" ? "\u53EF\u9009\uFF0C\u9ED8\u8BA4 CCloud \xB7 \u73AF\u5883" : "\u53EF\u9009")}
         <label class="field"><span>\u989C\u8272</span><select data-field="color">
           ${["accent", "success", "warning", "danger", "neutral"].map((color) => `<option value="${color}" ${color === d.color ? "selected" : ""}>${color}</option>`).join("")}
         </select></label>
       </div>
-      ${d.engine === "sqlite" ? field("sqlitePath", "SQLite \u6587\u4EF6\u8DEF\u5F84", "text", "/path/to/app.db \u6216 :memory:") : `${field("host", "\u4E3B\u673A", "text", "localhost")}
-           <div class="field-row">${field("port", "\u7AEF\u53E3", "text", d.engine === "postgres" ? "5432" : "3306")}${field("database", "\u6570\u636E\u5E93", "text", "app_db")}</div>
-           <div class="field-row">${field("username", "\u7528\u6237\u540D", "text", "postgres")}${field("password", "\u5BC6\u7801", "password", "\u4EC5\u4FDD\u5B58\u5728 secrets")}</div>`}
+      ${d.engine === "ccloud" ? ccloudDialogFields(dialog) : d.engine === "sqlite" ? field("sqlitePath", "SQLite \u6587\u4EF6\u8DEF\u5F84", "text", "/path/to/app.db \u6216 :memory:") : `${field("host", "\u4E3B\u673A", "text", "localhost")}
+             <div class="field-row">${field("port", "\u7AEF\u53E3", "text", d.engine === "postgres" ? "5432" : "3306")}${field("database", "\u6570\u636E\u5E93", "text", "app_db")}</div>
+             <div class="field-row">${field("username", "\u7528\u6237\u540D", "text", "postgres")}${field("password", "\u5BC6\u7801", "password", "\u4EC5\u4FDD\u5B58\u5728 secrets")}</div>`}
       <div class="checks">
-        <label><input type="checkbox" data-field="readOnly" ${d.readOnly ? "checked" : ""}> \u53EA\u8BFB\u8FDE\u63A5</label>
+        ${d.engine !== "ccloud" ? `<label><input type="checkbox" data-field="readOnly" ${d.readOnly ? "checked" : ""}> \u53EA\u8BFB\u8FDE\u63A5</label>` : ""}
         <label><input type="checkbox" data-field="pinned" ${d.pinned ? "checked" : ""}> \u7F6E\u9876</label>
-        <label><input type="checkbox" data-field="production" ${d.production ? "checked" : ""}> \u751F\u4EA7\u4FDD\u62A4\uFF08\u5199\u5165\u9700\u786E\u8BA4\uFF09</label>
+        ${d.engine !== "ccloud" ? `<label><input type="checkbox" data-field="production" ${d.production ? "checked" : ""}> \u751F\u4EA7\u4FDD\u62A4\uFF08\u5199\u5165\u9700\u786E\u8BA4\uFF09</label>` : ""}
       </div>
       ${dialog.notice ? `<div class="notice-bar ${dialog.notice.startsWith("\u5DF2\u8FDE\u63A5") ? "ok" : "bad"}">${esc(dialog.notice)}</div>` : ""}
       <div class="dialog-actions">
@@ -24578,62 +24581,28 @@ function onClick(event) {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       applyLayout();
       break;
-    case "toggle-ccloud":
-      state.ccloudExpanded = !state.ccloudExpanded;
-      renderSidebar();
-      break;
-    case "ccloud-repo":
-      break;
-    case "ccloud-refresh": {
-      const repo = selectedCCloudRepo();
-      if (!repo) {
-        toast("\u8BF7\u5148\u9009\u62E9\u4E00\u4E2A\u672C\u5730\u4ED3\u5E93", "error");
-        break;
-      }
-      state.ccloudLoading = true;
-      renderSidebar();
-      void request("db.ccloud.refreshRepo", { repoPath: repo.path }).then((answer) => {
-        state.ccloudLoading = false;
-        if (!answer.ok) {
-          state.ccloudError = answer.error;
-          toast(answer.error, "error");
-          renderSidebar();
-          return;
-        }
-        state.ccloudRepos = answer.repos ?? [];
-        state.ccloudError = null;
-        toast("\u5DF2\u4ECE Git \u4ED3\u5E93\u5237\u65B0 .ccloud.yml", "info");
-        renderSidebar();
+    case "ccloud-init": {
+      if (state.dialog?.kind !== "connection") break;
+      const dialog = state.dialog;
+      dialog.ccloudLoading = true;
+      dialog.ccloudConfig = void 0;
+      renderDialog();
+      void request("db.ccloud.init", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0).then((answer) => {
+        if (state.dialog !== dialog) return;
+        dialog.ccloudLoading = false;
+        dialog.ccloudConfig = answer;
+        dialog.draft.ccloudEnv = "auto";
+        dialog.draft.ccloudResource = "";
+        if (answer.error) toast(answer.error, "error");
+        else toast("\u5DF2\u521D\u59CB\u5316\u5F53\u524D\u9879\u76EE\u7684 .ccloud.yml", "success");
+        renderDialog();
       }).catch((error) => {
-        state.ccloudLoading = false;
-        state.ccloudError = message(error);
+        if (state.dialog !== dialog) return;
+        dialog.ccloudLoading = false;
+        dialog.ccloudConfig = { path: "", name: "", resources: [], envs: [], error: message(error) };
         toast(message(error), "error");
-        renderSidebar();
+        renderDialog();
       });
-      break;
-    }
-    case "ccloud-connect": {
-      const repoPath = element.dataset.path ?? "";
-      const clusterId = Number(element.dataset.cluster);
-      const resourceId = Number(element.dataset.resource);
-      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId)) break;
-      void request("db.ccloud.connect", {
-        repoPath,
-        clusterId,
-        resourceId,
-        ...element.dataset.psd ? { psdcloudId: Number(element.dataset.psd) } : {},
-        resourceType: element.dataset.type ?? "MySQL",
-        name: element.dataset.name ?? "",
-        env: element.dataset.env ?? "",
-        production: element.dataset.production === "1"
-      }).then(async (answer) => {
-        if (!answer.ok) {
-          toast(answer.error, "error");
-          return;
-        }
-        toast(`\u5DF2\u8FDE\u63A5 ${answer.connection.name}\uFF08\u53EA\u8BFB\uFF09`, "info");
-        await loadConnections();
-      }).catch((error) => toast(message(error), "error"));
       break;
     }
     case "new-connection":
@@ -25007,11 +24976,6 @@ function onChange(event) {
   const element = event.target;
   if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return;
   const act = element.dataset.act;
-  if (act === "ccloud-repo") {
-    state.ccloudRepoPath = element.value;
-    renderSidebar();
-    return;
-  }
   if (act === "set-connection") {
     setConnection(element.value);
     return;
@@ -25089,11 +25053,21 @@ function onChange(event) {
     }
   }
   if (element.dataset.field && state.dialog?.kind === "connection") {
+    const dialog = state.dialog;
     const field = element.dataset.field;
     const value = element instanceof HTMLInputElement && element.type === "checkbox" ? element.checked : element.value;
-    state.dialog.draft[field] = value;
+    dialog.draft[field] = value;
     if (field === "engine") {
-      state.dialog.draft.port = value === "postgres" ? "5432" : "3306";
+      dialog.draft.port = value === "postgres" ? "5432" : "3306";
+      if (value === "ccloud") {
+        dialog.draft.ccloudEnv = "auto";
+        dialog.draft.ccloudResource = "";
+        dialog.draft.readOnly = true;
+        void loadCCloudConfigForDialog(dialog);
+      }
+      renderDialog();
+    } else if (field === "ccloudEnv") {
+      dialog.draft.ccloudResource = "";
       renderDialog();
     }
   }
@@ -25211,7 +25185,7 @@ async function testConnection(dialog) {
   renderDialog();
   try {
     const answer = await request("db.connections.test", {
-      connection: buildConnectionInput(draft),
+      connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
       ...draft.password ? { password: draft.password } : {}
     });
     dialog.notice = answer.ok ? `\u5DF2\u8FDE\u63A5\u6210\u529F\uFF08${answer.durationMs} ms\uFF09` : `\u8FDE\u63A5\u5931\u8D25\uFF1A${answer.error ?? "\u672A\u77E5\u9519\u8BEF"}`;
@@ -25226,7 +25200,7 @@ async function saveConnection(dialog) {
   try {
     const answer = await request("db.connections.save", {
       ...dialog.id ? { id: dialog.id } : {},
-      connection: buildConnectionInput(draft),
+      connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
       ...draft.password ? { password: draft.password } : {}
     });
     if (!answer.ok) {

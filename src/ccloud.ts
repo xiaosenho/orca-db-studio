@@ -1,4 +1,4 @@
-// CCloud CLI integration: read-only quick queries and repo-driven `.ccloud.yml` discovery.
+// CCloud CLI integration: read-only quick queries and single-project `.ccloud.yml` config.
 // All CLI calls use execFile with an argument array, never a shell string.
 import { execFile } from 'node:child_process'
 import { constants as fsConstants, promises as fsp } from 'node:fs'
@@ -9,7 +9,6 @@ import type {
   CCloudApp,
   CCloudCluster,
   CCloudConfigResource,
-  CCloudRepo,
   CCloudRepoConfig,
   CCloudResourceCandidate,
   Cell
@@ -24,10 +23,6 @@ const BACKEND_ROW_CAP = 1000
 /** SQL-capable resource types eligible for quick query. */
 export const CCLOUD_SQL_TYPES = new Set(['MySQL', 'EdgeMySQL', 'Oceanbase', 'PolarDB', 'PostgreSQL'])
 const READ_KEYWORDS = new Set(['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH'])
-
-export type CCloudHostCalls = {
-  call(name: string, params?: unknown): Promise<unknown>
-}
 
 export type AsciiTable = { columns: string[]; rows: Cell[][] }
 
@@ -261,65 +256,21 @@ export function mapCCloudConfig(
   )
 }
 
-/** Discovers local workspaces and projects that contain a `.ccloud.yml` config. */
-export async function discoverCCloudRepos(host: CCloudHostCalls): Promise<CCloudRepo[]> {
-  const paths: { path: string; name: string; focused: boolean }[] = []
-  const add = (rawPath: unknown, rawName: unknown, focused = false) => {
-    if (typeof rawPath !== 'string' || !rawPath) return
-    const resolved = path.resolve(rawPath)
-    if (resolved.includes(`${path.sep}node_modules${path.sep}`)) return
-    const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : path.basename(resolved)
-    const existing = paths.find((item) => item.path === resolved)
-    if (existing) {
-      if (focused) existing.focused = true
-      return
-    }
-    paths.push({ path: resolved, name, focused })
-  }
-  let focusedId: string | undefined
-  try {
-    const context = await host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
-    focusedId = context?.workspaceId
-  } catch { /* best-effort */ }
-  try {
-    const listing = await host.call('workspace.list', undefined) as {
-      workspaces?: { id: string; name: string; project?: string | null; path: string; hostId: string | null }[]
-    } | null
-    for (const workspace of listing?.workspaces ?? []) {
-      if (workspace.hostId !== null && workspace.hostId !== 'local') continue
-      add(workspace.path, workspace.name ?? workspace.project, Boolean(focusedId && workspace.id === focusedId))
-    }
-  } catch { /* best-effort */ }
-  try {
-    const listing = await host.call('project.list', undefined) as {
-      projects?: { id: string; name: string; path: string; hostId: string | null }[]
-    } | null
-    for (const project of listing?.projects ?? []) {
-      if (project.hostId !== null && project.hostId !== 'local') continue
-      add(project.path, project.name)
-    }
-  } catch { /* best-effort */ }
-  paths.sort((a, b) => Number(b.focused) - Number(a.focused) || a.name.localeCompare(b.name))
-  const candidates: { item: typeof paths[number]; config: CCloudRepoConfig }[] = []
-  let cursor = 0
-  const workers = Array.from({ length: Math.min(6, paths.length) }, async () => {
-    while (cursor < paths.length) {
-      const item = paths[cursor++]
-      try {
-        await fsp.access(path.join(item.path, '.ccloud.yml'))
-        const config = await readCCloudConfig(item.path)
-        if (config) candidates.push({ item, config })
-      } catch { /* ignore repos with missing CLI / invalid config */ }
-    }
+/** Normalized environments that have SQL-capable resources, in display order. */
+export function ccloudEnvs(resources: CCloudResourceCandidate[]): string[] {
+  const found = new Set(resources.map((item) => normalizeCCloudEnv(item.env)))
+  const order = ['pro', 'test', 'dev', 'unknown']
+  return [...found].sort((a, b) => {
+    const ai = order.indexOf(a)
+    const bi = order.indexOf(b)
+    return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi) || a.localeCompare(b)
   })
-  await Promise.all(workers)
-  return candidates
-    .sort((a, b) => paths.indexOf(a.item) - paths.indexOf(b.item))
-    .map(({ item, config }) => ({
-      path: item.path,
-      name: item.name,
-      ...(item.focused ? { focused: true } : {}),
-      config,
-      resources: mapCCloudConfig(config, item.path, item.name)
-    }))
+}
+
+/** 'auto' resolves to test (fat/test/qa), then dev, then any non-pro env; never pro. */
+export function selectDefaultCCloudEnv(resources: CCloudResourceCandidate[]): string {
+  const envs = ccloudEnvs(resources)
+  if (envs.includes('test')) return 'test'
+  if (envs.includes('dev')) return 'dev'
+  return envs.find((env) => env !== 'pro') ?? 'unknown'
 }

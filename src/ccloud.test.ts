@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   assertCCloudReadOnlyStatement,
+  ccloudEnvs,
   deriveCCloudEnv,
   mapCCloudConfig,
-  parseAsciiTable
+  parseAsciiTable,
+  selectDefaultCCloudEnv
 } from './ccloud'
 import { validateConnectionInput } from './connections'
 import { CCloudDriver } from './drivers/ccloud'
@@ -155,27 +157,74 @@ test('CCloudDriver builds read-only paged table SQL with filter and sort', () =>
   )
 })
 
-test('worker discovers repos from focused workspace, connects read-only and dedupes', async () => {
+test('ccloudEnvs and selectDefaultCCloudEnv resolve auto to test, then dev, never pro', () => {
+  const candidates = mapCCloudConfig(sampleConfig, '/repos/demo', 'demo')
+  assert.deepEqual(ccloudEnvs(candidates), ['pro', 'test', 'dev'])
+  assert.equal(selectDefaultCCloudEnv(candidates), 'test')
+  assert.equal(selectDefaultCCloudEnv(candidates.filter((c) => c.env !== 'test')), 'dev')
+  assert.equal(selectDefaultCCloudEnv(candidates.filter((c) => c.env !== 'test' && c.env !== 'dev')), 'unknown')
+  assert.equal(selectDefaultCCloudEnv(candidates.filter((c) => c.env === 'pro')), 'unknown')
+  assert.equal(selectDefaultCCloudEnv([]), 'unknown')
+})
+
+function writeCCloudYaml(dir: string, envs: string[]): void {
+  const apps = envs.map((env, index) => `  - clusterId: ${50 + index}\n    envType: ${env}`).join('\n')
+  const clusters = envs.map((env, index) => `  - id: ${50 + index}\n    name: ${env}-cluster`).join('\n')
+  const resources = envs.map((env, index) =>
+    `    - clusterId: ${50 + index}\n      resourceId: ${3395 + index}\n      resourceType: MySQL\n      name: demo_${env}\n      masterHost: ${env}.mysql`
+  ).join('\n')
+  writeFileSync(path.join(dir, '.ccloud.yml'), [
+    'version: 1', 'apps:', apps, 'clusters:', clusters, 'resources:', '  MySQL:', resources, ''
+  ].join('\n'), 'utf8')
+}
+
+test('db.ccloud.config reads only the opened project, returns auto test env and saves a normal read-only connection', async () => {
   const main = await loadBundle()
   const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-ccloud-'))
-  const configYaml = [
+  const otherDir = mkdtempSync(path.join(tmpdir(), 'db-studio-ccloud-other-'))
+  writeFileSync(path.join(dir, '.ccloud.yml'), [
     'version: 1',
     'apps:',
     '  - clusterId: 50',
+    '    envType: fat',
+    '  - clusterId: 51',
     '    envType: dev',
+    '  - clusterId: 101',
+    '    envType: pro',
     'clusters:',
     '  - id: 50',
+    '    name: IT测试集群',
+    '  - id: 51',
     '    name: 内网集群',
+    '  - id: 101',
+    '    name: 阿里云新集群',
     'resources:',
     '  MySQL:',
     '    - clusterId: 50',
     '      resourceId: 3395',
     '      resourceType: MySQL',
+    '      name: demo_fat',
+    '      masterHost: fat.mysql',
+    '    - clusterId: 51',
+    '      resourceId: 4400',
+    '      resourceType: MySQL',
     '      name: demo_dev',
     '      masterHost: dev.mysql',
+    '    - clusterId: 101',
+    '      resourceId: 8801',
+    '      resourceType: MySQL',
+    '      name: demo_pro',
+    '      masterHost: pro.mysql',
+    '      psdcloudId: 77',
+    '  Redis:',
+    '    - clusterId: 50',
+    '      resourceId: 9001',
+    '      resourceType: Redis',
+    '      name: demo_cache',
+    '      masterHost: redis.internal',
     ''
-  ].join('\n')
-  writeFileSync(path.join(dir, '.ccloud.yml'), configYaml, 'utf8')
+  ].join('\n'))
+  writeCCloudYaml(otherDir, ['dev'])
   const host = mockHost({
     results: {
       'workspace.readContext': { workspaceId: 'ws-focus', branch: 'main', displayName: 'demo', terminals: [] },
@@ -183,50 +232,99 @@ test('worker discovers repos from focused workspace, connects read-only and dedu
         truncated: false,
         workspaces: [
           { id: 'ws-focus', kind: 'worktree', name: 'demo', path: dir, branch: 'main', hostId: 'local' },
+          { id: 'ws-other', kind: 'worktree', name: 'other', path: otherDir, branch: 'main', hostId: null },
           { id: 'ws-remote', kind: 'worktree', name: 'remote', path: '/tmp/remote', branch: 'main', hostId: 'ssh:srv' }
         ]
-      },
-      'project.list': { truncated: false, projects: [{ id: 'p1', name: 'demo', kind: 'git', path: dir, hostId: 'local' }] }
+      }
     }
   })
   const worker = await mountWorker(main, { host })
   try {
-    const discovered = await worker.request('db.ccloud.repos')
-    assert.equal(discovered.repos.length, 1)
-    assert.equal(discovered.repos[0].path, path.resolve(dir))
-    assert.equal(discovered.repos[0].focused, true)
-    assert.equal(discovered.repos[0].resources.length, 1)
-    assert.equal(discovered.repos[0].resources[0].name, 'demo_dev')
-    assert.equal(discovered.repos[0].resources[0].env, 'dev')
+    const config = await worker.request('db.ccloud.config', { workspaceId: 'ws-focus' })
+    assert.equal(config.path, path.resolve(dir))
+    assert.equal(config.name, 'demo')
+    assert.equal(config.error, undefined)
+    assert.equal(config.env, 'test')
+    assert.deepEqual(config.envs, ['pro', 'test', 'dev'])
+    assert.deepEqual(config.resources.map((c) => [c.name, c.env, c.production]), [
+      ['demo_pro', 'pro', true],
+      ['demo_fat', 'test', false],
+      ['demo_dev', 'dev', false]
+    ])
+    assert.equal(config.resources[1].resourceType, 'MySQL')
+    assert.equal(config.resources[0].psdcloudId, 77)
+    assert.equal(config.resources.some((c) => c.resourceType === 'Redis'), false)
+    // Only the focused local project's config was read; no project.list / global scan.
+    assert.equal(host.callsOf('project.list').length, 0)
+    assert.equal(host.callsOf('workspace.list').length, 1)
 
-    const connected = await worker.request('db.ccloud.connect', {
-      repoPath: dir, clusterId: 50, resourceId: 3395, resourceType: 'MySQL',
-      name: 'demo_dev', env: 'dev'
+    const testResource = config.resources.find((c) => c.env === config.env)!
+    const saved = await worker.request('db.connections.save', {
+      connection: {
+        engine: 'ccloud',
+        name: testResource.name,
+        group: 'CCloud · test',
+        color: 'accent',
+        readOnly: true,
+        host: testResource.masterHost,
+        database: testResource.name,
+        ccloud: {
+          repoPath: config.path,
+          clusterId: testResource.clusterId,
+          resourceId: testResource.resourceId,
+          resourceType: testResource.resourceType,
+          env: config.env,
+          repoName: config.name
+        }
+      }
     })
-    assert.equal(connected.ok, true)
-    if (!connected.ok) return
-    assert.equal(connected.connection.engine, 'ccloud')
-    assert.equal(connected.connection.readOnly, true)
-    assert.equal('password' in connected.connection, false)
-    assert.equal(connected.connection.ccloud?.clusterId, 50)
-    const list = await worker.request('db.connections.list')
-    assert.equal(list.activeId, connected.connection.id)
-    assert.equal(list.connections.length, 1)
-
-    const again = await worker.request('db.ccloud.connect', {
-      repoPath: dir, clusterId: 50, resourceId: 3395, resourceType: 'MySQL',
-      name: 'demo_dev', env: 'dev'
-    })
-    assert.equal(again.ok, true)
-    if (again.ok) assert.equal(again.connection.id, connected.connection.id)
-    assert.deepEqual((await worker.request('db.connections.list')).connections.length, 1)
+    assert.equal(saved.ok, true)
+    if (saved.ok) {
+      assert.equal(saved.connection.engine, 'ccloud')
+      assert.equal(saved.connection.readOnly, true)
+      assert.equal('password' in saved.connection, false)
+      assert.equal(saved.connection.ccloud?.env, 'test')
+      assert.equal(saved.connection.ccloud?.clusterId, 50)
+      assert.equal(saved.connection.ccloud?.resourceId, 3395)
+      const list = await worker.request('db.connections.list')
+      assert.equal(list.activeId, saved.connection.id)
+    }
 
     const rejected = await worker.request('db.query', { sql: 'DELETE FROM t_area_room' })
     assert.equal(rejected.ok, false)
     if (!rejected.ok) assert.match(rejected.error, /Read-only/i)
+
+    // Missing .ccloud.yml reports the explicit init hint.
+    const emptyDir = mkdtempSync(path.join(tmpdir(), 'db-studio-ccloud-empty-'))
+    host.respond('workspace.readContext', { workspaceId: 'ws-empty', branch: 'main', displayName: 'empty', terminals: [] })
+    host.respond('workspace.list', {
+      truncated: false,
+      workspaces: [
+        { id: 'ws-focus', kind: 'worktree', name: 'demo', path: dir, branch: 'main', hostId: 'local' },
+        { id: 'ws-other', kind: 'worktree', name: 'other', path: otherDir, branch: 'main', hostId: null },
+        { id: 'ws-empty', kind: 'worktree', name: 'empty', path: emptyDir, branch: 'main', hostId: 'local' }
+      ]
+    })
+    const missing = await worker.request('db.ccloud.config', { workspaceId: 'ws-empty' })
+    assert.equal(missing.path, path.resolve(emptyDir))
+    assert.deepEqual(missing.resources, [])
+    assert.deepEqual(missing.envs, [])
+    assert.match(missing.error ?? '', /\.ccloud\.yml/)
+    rmSync(emptyDir, { recursive: true, force: true })
+
+    // Auto falls back to dev when no test resources exist.
+    writeCCloudYaml(otherDir, ['dev', 'pro'])
+    host.respond('workspace.readContext', { workspaceId: 'ws-other', branch: 'main', displayName: 'other', terminals: [] })
+    const devOnly = await worker.request('db.ccloud.config', { workspaceId: 'ws-other' })
+    assert.equal(devOnly.path, path.resolve(otherDir))
+    assert.equal(devOnly.env, 'dev')
+    assert.deepEqual(devOnly.envs, ['pro', 'dev'])
+
     assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
   } finally {
     await worker.deactivate()
     rmSync(dir, { recursive: true, force: true })
+    rmSync(otherDir, { recursive: true, force: true })
   }
 })
