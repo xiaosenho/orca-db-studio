@@ -1,0 +1,51 @@
+src/protocol.ts
+  a1547589b787fb8d 13-33,36-48,465-466,689-691
+src/drivers/ccloud.ts
+  a1547589b787fb8d 22-94,409-410
+src/worker.ts
+  a1547589b787fb8d 4,7,18,30,38,899,1291-1293,1555,1889-1894,1910,1918,1927,1932,1934-1941,2465-2613
+dist/worker.mjs
+  a1547589b787fb8d 2-3,8,11-12,2888,2988,2990-2991,2993,3000-3001,3003,3005-3008,3010,3012-3013,3015-3022,3025,3029-3030,3033-3034
+dist/web/app.css
+  a1547589b787fb8d 1545-1546,1553,1555-1563
+src/web/styles.css
+  a1547589b787fb8d 518,520-524
+src/connections.ts
+  a1547589b787fb8d 2-19,68-70,75-184,225-230,276
+src/ccloud.ts
+  a1547589b787fb8d 560
+dist/web/app.js
+  a1547589b787fb8d 22971-23056,23511,23517,23534-23565,23680,23682,23685-23694,23702,23705-23711,23768,23770-23788,23801,23810-23811,23935-23937,23959,24087,24090,24093,25574
+src/ccloud-handoff-ddl.test.ts
+  a1547589b787fb8d 1-563
+src/web/app.ts
+  a1547589b787fb8d 10,627,633,651-691,816-817,819,822-831,840,843-849,909-910,914,916-934,949,958-960,1099-1100,1126,1263,1265-1266,1268-1273,2831
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "846e2dda4707fec3578e2fa48d0e640abf9402dc",
+  "prompts": {
+    "a1547589b787fb8d": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "b8f53f1c-40d0-4b1b-aa2e-2ae36f57615c",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 1329,
+      "total_deletions": 79,
+      "accepted_lines": 1325,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/c79a0f56138cdeb9063bd12ad656941cf3ea796b604aec78ecc5f79dd972e473",
+      "token_usage": {
+        "input_tokens": 24354,
+        "output_tokens": 64724,
+        "cache_read_tokens": 4367552,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
