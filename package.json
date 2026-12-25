@@ -1,6 +1,6 @@
 {
   "name": "db-studio-plugin",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Native Orca DB Studio plugin: MySQL, PostgreSQL, SQLite and repo-driven read-only CCloud quick query",
   "scripts": {
