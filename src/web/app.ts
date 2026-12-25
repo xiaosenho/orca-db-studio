@@ -7,6 +7,7 @@ import {
   defaultCCloudProjectId, esc, mergeColumnInfoLists, parseFilter, request, saveFile, shapeResult, toast, uid, toCsv,
   toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
+import { extractCCloudHandoffFromDocument } from '../connections'
 import type {
   CachedTabSnapshot, Cell, CCloudConfigResponse, CCloudProject, CCloudRankedResource, CCloudResourceCandidate, ColumnInfo, ConnectionMeta,
   Engine, FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SessionHydrateResponse, SortSpec,
@@ -623,13 +624,13 @@ async function readWorkspaceId(): Promise<string> {
   return ''
 }
 
-async function readEditorDocumentFile(): Promise<WorkbenchFile | null> {
+async function readEditorDocumentRaw(): Promise<Record<string, unknown> | null> {
   const editorDocument = orca.document ?? null
   if (!editorDocument || typeof editorDocument.get !== 'function') return null
   try {
     const doc = await editorDocument.get()
     if (doc.content.kind === 'text') {
-      return safeParse(doc.content.text)
+      return safeParseRaw(doc.content.text)
     }
   } catch { /* no document content */ }
   return null
@@ -645,6 +646,47 @@ function scopeFromWorkbenchFile(doc: WorkbenchFile | null): WorkbenchScope | nul
     label: typeof doc.label === 'string' && doc.label.trim() ? doc.label.trim() : (doc.schema || doc.connectionId),
     ...(doc.engine ? { engine: doc.engine } : {})
   }
+}
+
+async function resolveDocumentWorkbenchScope(
+  rawDoc: Record<string, unknown> | null
+): Promise<{
+  scope: WorkbenchScope | null
+  doc: WorkbenchFile
+  handoffError?: string
+  fromHandoff?: boolean
+}> {
+  const extracted = extractCCloudHandoffFromDocument(rawDoc)
+  if (extracted.present) {
+    if (!extracted.ok) {
+      return { scope: null, doc: emptyFile(), handoffError: extracted.error, fromHandoff: true }
+    }
+    try {
+      const answer = await request('db.ccloud.handoff', {
+        handoff: extracted.handoff,
+        ...(extracted.dbKey ? { dbKey: extracted.dbKey } : {}),
+        ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {})
+      })
+      if (!answer.ok) {
+        return { scope: null, doc: emptyFile(), handoffError: answer.error, fromHandoff: true }
+      }
+      return {
+        scope: {
+          workbenchKey: answer.workbenchKey,
+          connectionId: answer.connection.id,
+          schema: answer.schema,
+          label: answer.label,
+          engine: answer.connection.engine
+        },
+        doc: normalizeWorkbench(rawDoc),
+        fromHandoff: true
+      }
+    } catch (error) {
+      return { scope: null, doc: emptyFile(), handoffError: message(error), fromHandoff: true }
+    }
+  }
+  const normalized = normalizeWorkbench(rawDoc)
+  return { scope: scopeFromWorkbenchFile(normalized), doc: normalized }
 }
 
 /** Guarantees no open table tab is ever left blank ("无数据") after warm or cold remount. */
@@ -771,13 +813,22 @@ async function boot(): Promise<void> {
   applyLayout()
 
   // Resolve frameWorkspaceId AND customEditor document identity BEFORE hydrating or subscribing
-  // so every per-DB .dbstudio tab hydrates its exact isolated database immediately on mount/remount!
-  const [wsId, initialDoc] = await Promise.all([
+  // so every per-DB .dbstudio tab (including CCloud Hub handoffs) hydrates its exact isolated database immediately!
+  const [wsId, initialRawDoc] = await Promise.all([
     readWorkspaceId(),
-    IS_NAVIGATOR ? Promise.resolve(null) : readEditorDocumentFile()
+    IS_NAVIGATOR ? Promise.resolve(null) : readEditorDocumentRaw()
   ])
   frameWorkspaceId = wsId
-  workbenchScope = IS_NAVIGATOR ? null : scopeFromWorkbenchFile(initialDoc)
+  let initialDoc: WorkbenchFile | null = null
+  let initialHandoffError: string | undefined
+  if (!IS_NAVIGATOR) {
+    const resolvedDoc = await resolveDocumentWorkbenchScope(initialRawDoc)
+    workbenchScope = resolvedDoc.scope
+    initialDoc = resolvedDoc.doc
+    initialHandoffError = resolvedDoc.handoffError
+  } else {
+    workbenchScope = null
+  }
 
   orca.on('theme', () => {
     void syncOrcaTypography()
@@ -786,8 +837,16 @@ async function boot(): Promise<void> {
   })
   orca.plugin.on('db.changed', ({ connections, activeId, reason }) => {
     const prevActive = state.activeId
+    const prevIds = new Set(state.connections.map((c) => c.id))
     state.connections = connections
     const ids = new Set(connections.map((c) => c.id))
+    if (reason === 'save') {
+      for (const conn of connections) {
+        if (!prevIds.has(conn.id)) {
+          state.expanded.add(`g:${conn.group || '默认分组'}`)
+        }
+      }
+    }
     // Prune schema/detail caches for deleted connections.
     for (const key of Object.keys(state.schemasByConn)) {
       if (!ids.has(key)) delete state.schemasByConn[key]
@@ -847,15 +906,32 @@ async function boot(): Promise<void> {
     })
   } catch { /* older host or capability unavailable */ }
 
-  // If Orca reuses an editor frame for a different .dbstudio document, follow cleanly; ignore same-key replays!
+  // If Orca reuses an editor frame for a different .dbstudio document (or replays a CCloud handoff),
+  // follow cleanly while preserving open tabs/drafts/results on idempotent same-DB handoffs!
   if (!IS_NAVIGATOR && orca.document && typeof orca.document.onDidChange === 'function') {
     orca.document.onDidChange((doc) => {
       if (!uiReady || doc.content.kind !== 'text') return
-      const nextDoc = safeParse(doc.content.text)
-      const nextScope = scopeFromWorkbenchFile(nextDoc)
-      const nextKey = nextScope?.workbenchKey ?? (frameWorkspaceId ? `legacy:${frameWorkspaceId}` : 'legacy:default')
-      if (nextKey === activeWorkbenchKey()) return
+      const nextRaw = safeParseRaw(doc.content.text)
       void (async () => {
+        const resolvedNext = await resolveDocumentWorkbenchScope(nextRaw)
+        if (resolvedNext.handoffError) {
+          toast(resolvedNext.handoffError, 'error')
+          return
+        }
+        const nextDoc = resolvedNext.doc
+        const nextScope = resolvedNext.scope
+        const nextKey = nextScope?.workbenchKey ?? (frameWorkspaceId ? `legacy:${frameWorkspaceId}` : 'legacy:default')
+        if (nextKey === activeWorkbenchKey()) {
+          if (resolvedNext.fromHandoff && nextScope) {
+            workbenchScope = nextScope
+            state.activeId = nextScope.connectionId
+            if (!state.schemasByConn[nextScope.connectionId]?.schemas.length) {
+              void loadSchemaForConnection(nextScope.connectionId, nextScope.schema || undefined)
+            }
+            renderAll()
+          }
+          return
+        }
         await flushSessionSave()
         await flushWorkbenchSave()
         workbenchScope = nextScope
@@ -870,6 +946,7 @@ async function boot(): Promise<void> {
           ? (rehydrated.connections.some((c) => c.id === workbenchScope!.connectionId) ? workbenchScope.connectionId : null)
           : rehydrated.activeId
         applyHydratedSchemasAndDetails(rehydrated)
+        ensureDefaultExpandedForConnection(state.activeId)
         if (rehydrated.ui?.tabs && rehydrated.ui.tabs.length > 0) {
           applyCachedTabs(rehydrated.ui.tabs, rehydrated.ui.activeTabId)
           state.dialog = rehydrated.ui.ddlDialog ? { kind: 'ddl', ...rehydrated.ui.ddlDialog, loading: false } : null
@@ -877,6 +954,9 @@ async function boot(): Promise<void> {
           const savedFile = rehydrated.workbenchFile ? normalizeWorkbench(rehydrated.workbenchFile) : nextDoc
           applyWorkbenchFile(savedFile)
           if (state.tabs.length === 0) newQuery()
+        }
+        if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+          void loadSchemaForConnection(state.activeId, workbenchScope?.schema || undefined)
         }
         ensureOpenTabsHydrated()
         renderAll()
@@ -1016,6 +1096,9 @@ async function boot(): Promise<void> {
     if (hydrated.ui!.ddlDialog && !bootIntent) {
       state.dialog = { kind: 'ddl', ...hydrated.ui!.ddlDialog, loading: false }
     }
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId, workbenchScope?.schema || undefined)
+    }
     // Safety net: if any table tab was interrupted mid-load before switching away, auto-load it (never show blank "无数据").
     ensureOpenTabsHydrated()
   } else {
@@ -1040,6 +1123,7 @@ async function boot(): Promise<void> {
   uiReady = true
   state.bootLoading = null
   state.busy = false
+  if (initialHandoffError) toast(initialHandoffError, 'error')
   if (bootIntent) await applyOpenIntent(bootIntent)
   for (const intent of queuedIntents.splice(0)) {
     await applyOpenIntent(intent)
@@ -1176,12 +1260,17 @@ function emptyFile(): WorkbenchFile {
   return { version: 1, tabs: [], activeTabId: null }
 }
 
-function safeParse(text: string): WorkbenchFile {
+function safeParseRaw(text: string): Record<string, unknown> | null {
   try {
-    const value = JSON.parse(text) as WorkbenchFile
-    if (value && Array.isArray(value.tabs)) return value
+    const value: unknown = JSON.parse(text)
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
   } catch { /* a fresh .dbstudio file may be empty */ }
-  return emptyFile()
+  return null
+}
+
+function safeParse(text: string): WorkbenchFile {
+  const raw = safeParseRaw(text)
+  return normalizeWorkbench(raw)
 }
 
 function normalizeWorkbench(value: unknown): WorkbenchFile {
@@ -2739,7 +2828,7 @@ function renderDialog(): void {
         <button class="mini-btn" data-act="refresh-ddl" ${dialog.loading ? 'disabled' : ''}>刷新</button>
         <button class="mini-btn" data-act="copy-ddl">复制</button>
         <button class="icon-btn" data-act="close-dialog">×</button></div>
-        <div class="dialog-body"><pre class="code-block">${dialog.loading ? '加载中…' : esc(dialog.text)}</pre></div>`
+        <div class="dialog-body"><pre class="code-block ddl-code">${dialog.loading ? '加载中…' : esc(dialog.text)}</pre></div>`
       break
     case 'export':
       body = `<div class="dialog-head"><h3>导出结果</h3><button class="icon-btn" data-act="close-dialog">×</button></div>

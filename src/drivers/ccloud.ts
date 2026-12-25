@@ -19,6 +19,79 @@ function resultColumn(result: CCloudQueryResult, names: string[]): number {
   return result.columns.findIndex((column) => names.includes(column.toLowerCase()))
 }
 
+/**
+ * Unescapes structural literal `\r\n`, `\n`, `\r`, and `\t` returned by `ccloud-cli` inside
+ * `SHOW CREATE TABLE` cells into real newlines and clean 2-space indentation, while strictly
+ * preserving content inside SQL quotes (`'...'`, `"..."`, `` `...` ``) so string comments remain valid SQL.
+ */
+export function normalizeCCloudDdl(ddl: string): string {
+  if (!ddl) return ''
+  let out = ''
+  let quote: string | null = null
+  for (let i = 0; i < ddl.length; i++) {
+    const ch = ddl[i]
+    if (quote) {
+      out += ch
+      if (ch === '\\' && quote !== '`' && i + 1 < ddl.length) {
+        out += ddl[i + 1]
+        i++
+        continue
+      }
+      if (ch === quote) {
+        if (ddl[i + 1] === quote) {
+          out += ddl[i + 1]
+          i++
+          continue
+        }
+        quote = null
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (ch === '\\') {
+      const next = ddl[i + 1]
+      if (next === 'r' && ddl[i + 2] === '\\' && ddl[i + 3] === 'n') {
+        out += '\n'
+        i += 3
+        if (ddl[i + 1] === ' ' && ddl[i + 2] && ddl[i + 2] !== ' ' && ddl[i + 2] !== '\t' && ddl[i + 2] !== ')') {
+          out += '  '
+          i += 1
+        }
+        continue
+      }
+      if (next === 'n' || next === 'r') {
+        out += '\n'
+        i += 1
+        if (ddl[i + 1] === ' ' && ddl[i + 2] && ddl[i + 2] !== ' ' && ddl[i + 2] !== '\t' && ddl[i + 2] !== ')') {
+          out += '  '
+          i += 1
+        }
+        continue
+      }
+      if (next === 't') {
+        out += '  '
+        i += 1
+        continue
+      }
+    }
+    if (ch === '\r') {
+      out += '\n'
+      if (ddl[i + 1] === '\n') i++
+      continue
+    }
+    if (ch === '\t') {
+      out += '  '
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 /** Detects genuine CLI truncation markers (`...` / `…`) or unbalanced parentheses in CREATE TABLE output. */
 export function isDdlTruncated(ddl: string): boolean {
   const trimmed = ddl.trim()
@@ -333,7 +406,8 @@ export class CCloudDriver implements DatabaseDriver {
     try {
       const raw = await this.run(`SHOW CREATE TABLE ${quotedTable}`)
       const ddlIdx = raw.columns.findIndex((column) => /create (table|view)/i.test(column))
-      ddl = ddlIdx >= 0 ? String(raw.rows[0]?.[ddlIdx] ?? '') : ''
+      const rawDdl = ddlIdx >= 0 ? String(raw.rows[0]?.[ddlIdx] ?? '') : ''
+      ddl = normalizeCCloudDdl(rawDdl)
     } catch {
       ddl = ''
     }

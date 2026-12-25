@@ -10,7 +10,41 @@ export type CCloudConnectionInfo = {
   resourceType: string
   env?: string
   repoName?: string
+  appName?: string
+  instanceId?: string
 }
+
+export type CCloudHandoffResourceType = 'MySQL' | 'PolarDB' | 'Oceanbase' | 'EdgeMySQL' | 'PostgreSQL'
+
+/** Shared v2 `.dbstudio` handoff payload written by CCloud Hub (strictly non-secret metadata). */
+export type CCloudHandoff = {
+  version: 1
+  source: 'ccloud-hub'
+  clusterId: number
+  resourceId: number
+  resourceType: CCloudHandoffResourceType
+  database: string
+  name?: string
+  env?: string
+  host?: string
+  port?: number
+  appName?: string
+  instanceId?: string
+  requestedAt?: number
+}
+
+export type CCloudHandoffResponse =
+  | {
+      ok: true
+      connection: ConnectionMeta
+      reused: boolean
+      workbenchKey: string
+      schema: string
+      label: string
+      connections: ConnectionMeta[]
+      activeId: string | null
+    }
+  | { ok: false; error: string }
 
 export type CCloudApp = {
   appId?: string
@@ -428,6 +462,8 @@ export type WorkbenchTabMeta = {
 
 export type WorkbenchFileDocument = {
   version: 1 | 2
+  dbKey?: string
+  ccloudHandoff?: CCloudHandoff
   workbenchKey?: string
   connectionId?: string | null
   schema?: string
@@ -649,6 +685,10 @@ declare module 'orca' {
     'db.ccloud.probe': {
       input: { workspaceId?: string; path?: string; env?: string; maxCandidates?: number } | undefined
       output: CCloudProbeResponse
+    }
+    'db.ccloud.handoff': {
+      input: { handoff: unknown; dbKey?: unknown; workspaceId?: string }
+      output: CCloudHandoffResponse
     }
     'db.workspace.state': {
       input: { workspaceId?: string; refresh?: boolean } | undefined
