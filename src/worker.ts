@@ -183,6 +183,18 @@ async function resolveWorkbenchFile(orca: OrcaWorkerApi, preferredWorkspaceId?: 
 }
 
 type LocalWorkspaceRow = { id: string; name?: string; project?: string | null; path: string; hostId?: string | null }
+type LocalProjectRow = { id: string; name?: string; path: string; hostId?: string | null }
+
+async function localProjectRows(orca: OrcaWorkerApi): Promise<LocalProjectRow[]> {
+  try {
+    const listing = await orca.host.call('project.list', undefined) as { projects?: LocalProjectRow[] } | null
+    return (listing?.projects ?? []).filter((item) =>
+      typeof item.path === 'string' && item.path &&
+      (item.hostId === null || item.hostId === undefined || item.hostId === 'local')
+    )
+  } catch { /* best-effort */ }
+  return []
+}
 
 /** Resolves the explicitly chosen or focused local project; never falls back to an arbitrary workspace. */
 async function resolveOpenedProject(orca: OrcaWorkerApi, raw?: unknown): Promise<{ path: string; name: string; id?: string } | null> {
@@ -206,28 +218,54 @@ async function resolveOpenedProject(orca: OrcaWorkerApi, raw?: unknown): Promise
   }
 }
 
-/** Lists local workspaces with `.ccloud.yml` (focused first). No CLI config reads happen here. */
+/** Lists local projects whose `.ccloud.yml` has SQL-capable resources (focused first). Explicit dialog action only. */
 async function ccloudProjectsForDialog(orca: OrcaWorkerApi, raw?: unknown): Promise<{ projects: CCloudProject[] }> {
   const contextId = await focusedWorkspaceId(orca, raw)
   const local = await localWorkspaceRows(orca)
   const focused = contextId ? local.find((item) => item.id === contextId) : undefined
-  const ordered = [...(focused ? [focused] : []), ...local.filter((item) => item !== focused)]
-  const projects: CCloudProject[] = []
+  const orderedWorkspaces = [...(focused ? [focused] : []), ...local.filter((item) => item !== focused)]
+  const candidates = [
+    ...orderedWorkspaces.map((item) => ({
+      id: item.id,
+      name: item.name?.trim() || item.project?.trim() || path.basename(path.resolve(item.path)),
+      path: path.resolve(item.path)
+    })),
+    ...(await localProjectRows(orca)).map((item) => ({
+      id: `project:${item.id}`,
+      name: item.name?.trim() || path.basename(path.resolve(item.path)),
+      path: path.resolve(item.path)
+    }))
+  ]
+  const unique: CCloudProject[] = []
   const seen = new Set<string>()
-  for (const item of ordered) {
-    const resolved = path.resolve(item.path)
-    if (seen.has(resolved)) continue
-    seen.add(resolved)
+  for (const item of candidates) {
+    if (seen.has(item.path)) continue
+    seen.add(item.path)
+    unique.push(item)
+  }
+  const withConfig: CCloudProject[] = []
+  for (const item of unique) {
     try {
-      await fsp.access(path.join(resolved, '.ccloud.yml'))
+      await fsp.access(path.join(item.path, '.ccloud.yml'))
     } catch {
       continue // skip projects without .ccloud.yml
     }
-    projects.push({
-      id: item.id,
-      name: item.name?.trim() || item.project?.trim() || path.basename(resolved),
-      path: resolved
-    })
+    withConfig.push(item)
+  }
+  const projects: CCloudProject[] = []
+  const concurrency = 4
+  for (let i = 0; i < withConfig.length; i += concurrency) {
+    const batch = withConfig.slice(i, i + concurrency)
+    const results = await Promise.all(batch.map(async (item) => {
+      try {
+        const config = await readCCloudConfig(item.path)
+        if (!config) return null
+        return mapCCloudConfig(config, item.path, item.name).length > 0 ? item : null
+      } catch {
+        return null // unreadable or invalid config; never offer an unusable project
+      }
+    }))
+    for (const result of results) if (result) projects.push(result)
   }
   return { projects }
 }
@@ -259,12 +297,16 @@ async function ccloudConfigForOpenedProject(
   }
   if (!config) return fail(CCloudConfigMissing)
   const resources = mapCCloudConfig(config, project.path, project.name)
+  const appNames = [...new Set((config.apps ?? [])
+    .map((app) => app.appName?.trim())
+    .filter((name): name is string => Boolean(name)))]
   return {
     path: project.path,
     name: project.name,
     resources,
     envs: ccloudEnvs(resources),
-    env: selectDefaultCCloudEnv(resources)
+    env: selectDefaultCCloudEnv(resources),
+    ...(appNames.length ? { appNames } : {})
   }
 }
 
@@ -746,7 +788,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { keys: next, pinned }
   })
 
-  // Explicit user action from the connection dialog only; checks `.ccloud.yml` with fs.access without reading configs.
+  // Explicit user action from the connection dialog only; reads `.ccloud.yml` of local projects to keep SQL-capable ones.
   orca.panels.handle('db.ccloud.projects', async (input): Promise<{ projects: CCloudProject[] }> => {
     await migration
     return ccloudProjectsForDialog(orca, input)

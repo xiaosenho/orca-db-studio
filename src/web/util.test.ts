@@ -1,5 +1,8 @@
 import { assert, test } from 'orca/testing'
-import { parseCsv, parseFilter, parseJsonRows, shapeResult, toCsv, toJson, toSqlInserts } from './util'
+import {
+  defaultCCloudProjectId, parseCsv, parseFilter, parseJsonRows, rankCCloudResources,
+  shapeResult, toCsv, toJson, toSqlInserts
+} from './util'
 import type { QueryResult } from '../protocol'
 
 const result: QueryResult = {
@@ -29,6 +32,61 @@ test('shapeResult filters and sorts query results client-side', () => {
 
   const contains = shapeResult(result, [], [{ column: 'name', op: 'contains', value: 'ace' }])
   assert.deepEqual(contains.rows, [[2, 'Grace', null]])
+})
+
+test('defaultCCloudProjectId never auto-selects an arbitrary first project', () => {
+  const projects = [
+    { id: 'ws-sql', name: 'encloud', path: '/repos/encloud' },
+    { id: 'project:proj-sql', name: 'seewo-ifpd-basic-services', path: '/repos/seewo-ifpd-basic-services' }
+  ]
+  assert.equal(defaultCCloudProjectId('ws-sql', projects), 'ws-sql')
+  assert.equal(defaultCCloudProjectId('ws-focus-empty', projects), '')
+  assert.equal(defaultCCloudProjectId('missing-ws', projects), '')
+  assert.equal(defaultCCloudProjectId('', projects), '')
+  assert.equal(defaultCCloudProjectId('ws-sql', []), '')
+})
+
+test('rankCCloudResources filters by name/identity/host and ranks project-related DBs first', () => {
+  const resources = [
+    { name: 'seewo_admin', identity: 'seewo_admin', masterHost: 'mysql-dev-6.paas.cvtecs.com' },
+    { name: 'ai_trouble_shot', identity: 'ai_trouble_shot', masterHost: 'mysql8-dev-6-mysql-master-3497.ot1.gz.paas.cvtecs.com' },
+    { name: 'seewo_earthquake_monitor', identity: 'seewo_earthquake_monitor', masterHost: 'sr-test-mysql-master-2.sr.cvte.cn' },
+    { name: 'seewo_eew_server', identity: 'seewo_eew_server', masterHost: 'sr-test-mysql-master-2.sr.cvte.cn' }
+  ]
+  const ranked = rankCCloudResources(
+    resources,
+    'seewo-earthquake-earlywarning-server',
+    ['eew-admin', 'seewo-eew-server']
+  )
+  assert.deepEqual(ranked.map(({ item, related }) => [item.name, related]), [
+    ['seewo_earthquake_monitor', true],
+    ['seewo_eew_server', true],
+    ['seewo_admin', false],
+    ['ai_trouble_shot', false]
+  ])
+
+  const ifpd = [
+    { name: 'seewo_ifpd_basic_service', identity: 'seewo_ifpd_basic_service', masterHost: 'h1' },
+    { name: 'seewo_admin', identity: 'seewo_admin', masterHost: 'h2' },
+    { name: 'seewo_ifpd_basic_service_uat', identity: 'seewo_ifpd_basic_service_uat', masterHost: 'h3' }
+  ]
+  assert.deepEqual(
+    rankCCloudResources(ifpd, 'seewo-ifpd-basic-services', ['seewo-ifpd-basic-service-web'])
+      .map(({ item, related }) => [item.name, related]),
+    [
+      ['seewo_ifpd_basic_service', true],
+      ['seewo_ifpd_basic_service_uat', true],
+      ['seewo_admin', false]
+    ]
+  )
+
+  const filtered = rankCCloudResources(resources, '', [], 'SR-TEST')
+  assert.deepEqual(filtered.map(({ item }) => item.name), [
+    'seewo_earthquake_monitor', 'seewo_eew_server'
+  ])
+  const byHost = rankCCloudResources(resources, '', [], '3497')
+  assert.deepEqual(byHost.map(({ item }) => item.name), ['ai_trouble_shot'])
+  assert.deepEqual(rankCCloudResources(resources, '', [], 'no-match'), [])
 })
 
 test('export builders and parsers round-trip CSV and JSON', () => {

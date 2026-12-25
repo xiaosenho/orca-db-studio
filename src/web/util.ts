@@ -1,5 +1,48 @@
 // Small helpers for the workbench: escaping, exports, client-side result shaping and host bridge.
-import type { Cell, FilterSpec, QueryResult, SortSpec } from '../protocol'
+import type { CCloudProject, Cell, FilterSpec, QueryResult, SortSpec } from '../protocol'
+
+/** Only default to the focused workspace; never auto-select an arbitrary first CCloud project. */
+export function defaultCCloudProjectId(frameWorkspaceId: string, projects: CCloudProject[]): string {
+  return frameWorkspaceId && projects.some((item) => item.id === frameWorkspaceId) ? frameWorkspaceId : ''
+}
+
+const CCLOUD_STOP_TOKENS = new Set([
+  'seewo', 'server', 'service', 'services', 'app', 'apps', 'api', 'backend', 'admin',
+  'web', 'client', 'system', 'dev', 'test', 'fat', 'pro', 'prod', 'uat',
+  '服务', '系统', '平台', '应用', '管理', '测试', '开发', '生产'
+])
+
+function ccloudNormalize(text: string): string {
+  return text.toLowerCase().replace(/seewo[\s_-]*/g, '').replace(/[^a-z0-9\u4e00-\u9fff]/g, '')
+}
+
+function ccloudTokens(text: string): string[] {
+  return text.toLowerCase()
+    .replace(/seewo[\s_-]*/g, ' ')
+    .split(/[^a-z0-9\u4e00-\u9fff]+/u)
+    .filter((token) => token.length >= ( /[\u4e00-\u9fff]/.test(token) ? 2 : 3 ) && !CCLOUD_STOP_TOKENS.has(token))
+}
+
+/** Filters by DB name/identity/host and ranks project-related resources to the top. */
+export function rankCCloudResources<T extends { name: string; identity?: string; masterHost?: string }>(
+  resources: T[],
+  projectName: string,
+  appNames: string[] = [],
+  filter = ''
+): { item: T; related: boolean }[] {
+  const tokens = [...new Set([projectName, ...appNames].flatMap(ccloudTokens))]
+  const query = filter.trim().toLowerCase()
+  return resources
+    .map((item, index) => {
+      const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ''}`)
+      const score = tokens.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0)
+      return { item, index, related: score > 0, score }
+    })
+    .filter(({ item }) => !query || [item.name, item.identity ?? '', item.masterHost ?? '']
+      .some((field) => field.toLowerCase().includes(query)))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(({ item, related }) => ({ item, related }))
+}
 
 /** Compact filter syntax: `>10`, `<=5`, `=x`, `!=x`, `NULL`, `!NULL`, plain text = contains. */
 export function parseFilter(input: string, column: string): FilterSpec | null {

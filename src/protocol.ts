@@ -75,6 +75,8 @@ export type CCloudConfigResponse = {
   envs: string[]
   /** Environment selected by 'auto' (test -> dev -> other non-pro; never pro). */
   env?: string
+  /** appName values from `.ccloud.yml` apps, used to rank project-related databases. */
+  appNames?: string[]
   error?: string
 }
 

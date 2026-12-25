@@ -1,4 +1,4 @@
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@marijn/find-cluster-break/src/index.js
+// node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -72,7 +72,7 @@ function codePointSize(code) {
   return code < 65536 ? 1 : 2;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/state/dist/index.js
+// node_modules/@codemirror/state/dist/index.js
 var Text = class _Text {
   /**
   Get the line description around the given position.
@@ -3484,7 +3484,7 @@ function findColumn(string2, col, tabSize, strict) {
   return strict === true ? -1 : string2.length;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/style-mod/src/style-mod.js
+// node_modules/style-mod/src/style-mod.js
 var C = "\u037C";
 var COUNT = typeof Symbol == "undefined" ? "__" + C : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -3642,7 +3642,7 @@ var StyleSet = class {
   }
 };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/w3c-keyname/index.js
+// node_modules/w3c-keyname/index.js
 var base = {
   8: "Backspace",
   9: "Tab",
@@ -3748,7 +3748,7 @@ function keyName(event) {
   return name2;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/view/dist/index.js
+// node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : { userAgent: "", vendor: "", platform: "" };
 var doc = typeof document != "undefined" ? document : { documentElement: { style: {} } };
 var ie_edge = /* @__PURE__ */ /Edge\/(\d+)/.exec(nav.userAgent);
@@ -13665,7 +13665,7 @@ function highlightActiveLineGutter() {
   return activeLineGutterHighlighter;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/common/dist/index.js
+// node_modules/@lezer/common/dist/index.js
 var DefaultBufferLength = 1024;
 var nextPropID = 0;
 var Range2 = class {
@@ -15304,7 +15304,7 @@ var StringInput = class {
 };
 var stoppedInner = new NodeProp({ perNode: true });
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/highlight/dist/index.js
+// node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 var Tag = class _Tag {
   /**
@@ -16028,7 +16028,7 @@ var classHighlighter = tagHighlighter([
   { tag: tags.punctuation, class: "tok-punctuation" }
 ]);
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/language/dist/index.js
+// node_modules/@codemirror/language/dist/index.js
 var _a;
 var languageDataProp = /* @__PURE__ */ new NodeProp();
 function defineLanguageFacet(baseData) {
@@ -17252,7 +17252,7 @@ var marks = {
   auto: /* @__PURE__ */ Decoration.mark({ class: "cm-iso", inclusive: true, attributes: { dir: "auto" }, bidiIsolate: null })
 };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/commands/dist/index.js
+// node_modules/@codemirror/commands/dist/index.js
 var toggleComment = (target) => {
   let { state: state2 } = target, line = state2.doc.lineAt(state2.selection.main.from), config2 = getConfig(target.state, line.from);
   return config2.line ? toggleLineComment(target) : config2.block ? toggleBlockCommentByLine(target) : false;
@@ -18347,7 +18347,7 @@ var defaultKeymap = /* @__PURE__ */ [
 ].concat(standardKeymap);
 var indentWithTab = { key: "Tab", run: indentMore, shift: indentLess };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/lr/dist/index.js
+// node_modules/@lezer/lr/dist/index.js
 var Stack = class _Stack {
   /**
   @internal
@@ -20112,7 +20112,7 @@ function getSpecializer(spec) {
   return spec.get;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/autocomplete/dist/index.js
+// node_modules/@codemirror/autocomplete/dist/index.js
 var CompletionContext = class {
   /**
   Create a new completion context. (Mostly useful for testing
@@ -21710,7 +21710,7 @@ var completionKeymap = [
 ];
 var completionKeymapExt = /* @__PURE__ */ Prec.highest(/* @__PURE__ */ keymap.computeN([completionConfig], (state2) => state2.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/lang-sql/dist/index.js
+// node_modules/@codemirror/lang-sql/dist/index.js
 var whitespace = 36;
 var LineComment = 1;
 var BlockComment = 2;
@@ -22606,6 +22606,52 @@ function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchem
 }
 
 // src/web/util.ts
+function defaultCCloudProjectId(frameWorkspaceId2, projects) {
+  return frameWorkspaceId2 && projects.some((item) => item.id === frameWorkspaceId2) ? frameWorkspaceId2 : "";
+}
+var CCLOUD_STOP_TOKENS = /* @__PURE__ */ new Set([
+  "seewo",
+  "server",
+  "service",
+  "services",
+  "app",
+  "apps",
+  "api",
+  "backend",
+  "admin",
+  "web",
+  "client",
+  "system",
+  "dev",
+  "test",
+  "fat",
+  "pro",
+  "prod",
+  "uat",
+  "\u670D\u52A1",
+  "\u7CFB\u7EDF",
+  "\u5E73\u53F0",
+  "\u5E94\u7528",
+  "\u7BA1\u7406",
+  "\u6D4B\u8BD5",
+  "\u5F00\u53D1",
+  "\u751F\u4EA7"
+]);
+function ccloudNormalize(text) {
+  return text.toLowerCase().replace(/seewo[\s_-]*/g, "").replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
+}
+function ccloudTokens(text) {
+  return text.toLowerCase().replace(/seewo[\s_-]*/g, " ").split(/[^a-z0-9\u4e00-\u9fff]+/u).filter((token) => token.length >= (/[\u4e00-\u9fff]/.test(token) ? 2 : 3) && !CCLOUD_STOP_TOKENS.has(token));
+}
+function rankCCloudResources(resources, projectName, appNames = [], filter = "") {
+  const tokens2 = [...new Set([projectName, ...appNames].flatMap(ccloudTokens))];
+  const query = filter.trim().toLowerCase();
+  return resources.map((item, index) => {
+    const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ""}`);
+    const score2 = tokens2.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0);
+    return { item, index, related: score2 > 0, score: score2 };
+  }).filter(({ item }) => !query || [item.name, item.identity ?? "", item.masterHost ?? ""].some((field) => field.toLowerCase().includes(query))).sort((a, b) => b.score - a.score || a.index - b.index).map(({ item, related }) => ({ item, related }));
+}
 function parseFilter(input, column) {
   const text = input.trim();
   if (!text) return null;
@@ -22827,6 +22873,7 @@ var DEFAULT_DRAFT = {
   sqlitePath: "",
   ccloudProject: "",
   ccloudEnv: "auto",
+  ccloudDbFilter: "",
   ccloudResource: "",
   readOnly: false,
   pinned: false,
@@ -22924,12 +22971,18 @@ function ccloudResourceKey(item) {
 function ccloudEffectiveEnv(draft, config2) {
   return draft.ccloudEnv === "auto" ? config2?.env ?? "unknown" : draft.ccloudEnv;
 }
-function ccloudResourcesForEnv(config2, env) {
-  return (config2?.resources ?? []).filter((item) => item.env === env);
+function ccloudResourcesForEnv(draft, config2) {
+  const env = ccloudEffectiveEnv(draft, config2);
+  return rankCCloudResources(
+    (config2?.resources ?? []).filter((item) => item.env === env),
+    config2?.name ?? "",
+    config2?.appNames ?? [],
+    draft.ccloudDbFilter
+  );
 }
 function ccloudSelectedResource(draft, config2) {
-  const candidates = ccloudResourcesForEnv(config2, ccloudEffectiveEnv(draft, config2));
-  return candidates.find((item) => ccloudResourceKey(item) === draft.ccloudResource) ?? candidates[0] ?? null;
+  const candidates = ccloudResourcesForEnv(draft, config2);
+  return candidates.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item ?? candidates[0]?.item ?? null;
 }
 function draftFrom(meta2) {
   return {
@@ -22945,6 +22998,7 @@ function draftFrom(meta2) {
     sqlitePath: meta2.sqlitePath ?? "",
     ccloudProject: "",
     ccloudEnv: meta2.ccloud?.env ?? "auto",
+    ccloudDbFilter: "",
     ccloudResource: meta2.ccloud ? `${meta2.ccloud.clusterId}:${meta2.ccloud.resourceId}:${meta2.ccloud.psdcloudId ?? ""}` : "",
     readOnly: meta2.readOnly,
     pinned: meta2.pinned === true,
@@ -23361,7 +23415,8 @@ async function loadPinnedDatabases() {
 async function loadCCloudConfigForProject(dialog, projectId) {
   const project = dialog.ccloudProjects?.find((item) => item.id === projectId);
   dialog.draft.ccloudProject = projectId;
-  dialog.draft.ccloudEnv = "auto";
+  dialog.draft.ccloudEnv = projectId ? "auto" : "";
+  dialog.draft.ccloudDbFilter = "";
   dialog.draft.ccloudResource = "";
   dialog.ccloudConfig = void 0;
   if (!project) {
@@ -23393,8 +23448,7 @@ async function loadCCloudConfigForDialog(dialog) {
     const answer = await request("db.ccloud.projects", scope);
     if (state.dialog !== dialog) return;
     dialog.ccloudProjects = answer.projects;
-    const focused = frameWorkspaceId ? answer.projects.find((item) => item.id === frameWorkspaceId) : answer.projects[0];
-    await loadCCloudConfigForProject(dialog, focused?.id ?? "");
+    await loadCCloudConfigForProject(dialog, defaultCCloudProjectId(frameWorkspaceId, answer.projects));
   } catch (error) {
     dialog.ccloudConfig = { path: "", name: "", resources: [], envs: [], error: message(error) };
   } finally {
@@ -24483,20 +24537,38 @@ var ENGINE_LABELS = {
   mysql: "MySQL",
   ccloud: "CCloud CLI\uFF08\u53EA\u8BFB\uFF09"
 };
+function ccloudDatabaseOptions(draft, config2) {
+  const ranked = ccloudResourcesForEnv(draft, config2);
+  const selected = ccloudSelectedResource(draft, config2);
+  return ranked.length ? ranked.map(({ item, related }) => `
+    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? "selected" : ""}>
+      ${related ? "[\u9879\u76EE\u76F8\u5173] " : ""}${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
+    </option>`).join("") : '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>';
+}
+function ccloudDatabaseCount(draft, config2) {
+  const visible = ccloudResourcesForEnv(draft, config2).length;
+  const total = (config2?.resources ?? []).filter((item) => item.env === ccloudEffectiveEnv(draft, config2)).length;
+  return `\u53EF\u7528\u6570\u636E\u5E93 ${visible} \u4E2A${visible !== total ? `\uFF08\u5171 ${total} \u4E2A\uFF0C\u5DF2\u6309\u5173\u952E\u8BCD\u7B5B\u9009\uFF09` : ""}`;
+}
+function renderCCloudDatabaseOptions(dialog) {
+  const select = document.getElementById("ccloud-db-select");
+  if (!select) return;
+  const config2 = dialog.ccloudConfig ?? null;
+  const visible = ccloudResourcesForEnv(dialog.draft, config2).length;
+  select.innerHTML = ccloudDatabaseOptions(dialog.draft, config2);
+  select.disabled = visible === 0;
+  const count = document.getElementById("ccloud-db-count");
+  if (count) count.textContent = ccloudDatabaseCount(dialog.draft, config2);
+}
 function ccloudDialogFields(dialog) {
   const d = dialog.draft;
   const config2 = dialog.ccloudConfig ?? null;
   const env = ccloudEffectiveEnv(d, config2);
-  const resources = ccloudResourcesForEnv(config2, env);
-  const selected = ccloudSelectedResource(d, config2);
+  const resourceOptions = ccloudDatabaseOptions(d, config2);
   const envOptions = [
-    `<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6D4B\u8BD5\u73AF\u5883\uFF09</option>`,
+    ...config2 ? [`<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6D4B\u8BD5\u73AF\u5883\uFF09</option>`] : ['<option value="">\u8BF7\u9009\u62E9\u73AF\u5883</option>'],
     ...(config2?.envs ?? []).map((item) => `<option value="${attr(item)}" ${d.ccloudEnv === item ? "selected" : ""}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
   ].join("");
-  const resourceOptions = resources.map((item) => `
-    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? "selected" : ""}>
-      ${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
-    </option>`).join("");
   const projects = dialog.ccloudProjects ?? [];
   const projectOptions = [
     '<option value="">\u8BF7\u9009\u62E9\u9879\u76EE</option>',
@@ -24508,11 +24580,16 @@ function ccloudDialogFields(dialog) {
     </label>
     ${config2?.path ? `<div class="field-note" title="${attr(config2.path)}">\u9879\u76EE\u8DEF\u5F84\uFF1A${esc(config2.path)}</div>` : ""}
     <div class="field-row">
-      <label class="field"><span>\u73AF\u5883</span><select data-field="ccloudEnv">${envOptions}</select></label>
-      <label class="field"><span>\u6570\u636E\u5E93</span><select data-field="ccloudResource" ${resources.length ? "" : "disabled"}>
-        ${resources.length ? resourceOptions : '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>'}
-      </select></label>
+      <label class="field"><span>\u73AF\u5883</span><select data-field="ccloudEnv" ${config2 ? "" : "disabled"}>${envOptions}</select></label>
+      <label class="field"><span>\u641C\u7D22\u6570\u636E\u5E93\uFF08\u540D\u79F0 / \u4E3B\u673A\uFF09</span>
+        <input id="ccloud-db-filter" type="text" data-field="ccloudDbFilter" value="${attr(d.ccloudDbFilter)}"
+          placeholder="\u8F93\u5165\u6570\u636E\u5E93\u540D\u6216\u4E3B\u673A" ${config2 ? "" : "disabled"}></label>
     </div>
+    <label class="field"><span>\u6570\u636E\u5E93</span><select id="ccloud-db-select" data-field="ccloudResource" ${config2 ? "" : "disabled"}>
+      ${resourceOptions}
+    </select></label>
+    ${config2 ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config2))}</div>` : ""}
+    ${config2 ? '<div class="field-note">.ccloud.yml \u5217\u51FA\u8BE5\u56E2\u961F\u5728\u6B64\u73AF\u5883\u53EF\u89C1\u7684\u5168\u90E8 SQL \u8D44\u6E90\uFF1B\u9879\u76EE\u76F8\u5173\u9879\u5DF2\u6392\u5728\u524D\u9762\u3002</div>' : ""}
     <div class="ccloud-dialog-actions">
       <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? "disabled" : ""}>
         ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u91CD\u65B0\u8BFB\u53D6 / \u521D\u59CB\u5316 .ccloud.yml"}
@@ -24640,7 +24717,7 @@ function onClick(event) {
         const projects = await request("db.ccloud.projects", scope).then((res) => res.projects).catch(() => dialog.ccloudProjects ?? []);
         if (state.dialog !== dialog) return;
         dialog.ccloudProjects = projects;
-        const match = projects.find((item) => item.id === selected?.id) ?? projects.find((item) => item.path === answer.path) ?? projects[0];
+        const match = projects.find((item) => item.id === selected?.id) ?? projects.find((item) => item.path === answer.path);
         await loadCCloudConfigForProject(dialog, match?.id ?? "");
       }).catch((error) => {
         if (state.dialog !== dialog) return;
@@ -25108,6 +25185,7 @@ function onChange(event) {
       if (value === "ccloud") {
         dialog.draft.ccloudProject = "";
         dialog.draft.ccloudEnv = "auto";
+        dialog.draft.ccloudDbFilter = "";
         dialog.draft.ccloudResource = "";
         dialog.draft.readOnly = true;
         void loadCCloudConfigForDialog(dialog);
@@ -25134,6 +25212,10 @@ function onInput(event) {
       tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab));
       renderPane();
     }
+  } else if (element.dataset.field === "ccloudDbFilter" && state.dialog?.kind === "connection") {
+    state.dialog.draft.ccloudDbFilter = element.value;
+    state.dialog.draft.ccloudResource = "";
+    renderCCloudDatabaseOptions(state.dialog);
   }
 }
 function onKeyDown(event) {

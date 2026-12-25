@@ -168,6 +168,27 @@ test('ccloudEnvs and selectDefaultCCloudEnv resolve auto to test, then dev, neve
   assert.equal(selectDefaultCCloudEnv([]), 'unknown')
 })
 
+const emptyCCloudConfig: CCloudRepoConfig = {
+  version: 1,
+  apps: [],
+  clusters: [{ id: 50, name: '内网集群' }],
+  resources: {}
+}
+
+const redisOnlyCCloudConfig: CCloudRepoConfig = {
+  version: 1,
+  apps: [{ clusterId: 50, envType: 'fat', envName: 'fat' }],
+  clusters: [{ id: 50, name: 'IT测试集群' }],
+  resources: {
+    Redis: [{ clusterId: 50, resourceId: 9001, resourceType: 'Redis', name: 'demo_cache', masterHost: 'redis.internal' }]
+  }
+}
+
+/** Overrides the fake CLI's `config show` answer for a specific directory. */
+function writeCCloudCliConfig(dir: string, config: CCloudRepoConfig): void {
+  writeFileSync(path.join(dir, '.ccloud-cli-config.json'), JSON.stringify(config), 'utf8')
+}
+
 function writeCCloudYaml(dir: string, envs: string[]): void {
   const apps = envs.map((env, index) => `  - clusterId: ${50 + index}\n    envType: ${env}`).join('\n')
   const clusters = envs.map((env, index) => `  - id: ${50 + index}\n    name: ${env}-cluster`).join('\n')
@@ -188,6 +209,7 @@ test('db.ccloud.config reads only the opened project, returns auto test env and 
     'apps:',
     '  - clusterId: 50',
     '    envType: fat',
+    '    appName: seewo-demo-server',
     '  - clusterId: 51',
     '    envType: dev',
     '  - clusterId: 101',
@@ -247,6 +269,7 @@ test('db.ccloud.config reads only the opened project, returns auto test env and 
     assert.equal(config.error, undefined)
     assert.equal(config.env, 'test')
     assert.deepEqual(config.envs, ['pro', 'test', 'dev'])
+    assert.deepEqual(config.appNames, ['seewo-demo-server'])
     assert.deepEqual(config.resources.map((c) => [c.name, c.env, c.production]), [
       ['demo_pro', 'pro', true],
       ['demo_fat', 'test', false],
@@ -350,7 +373,11 @@ function installFakeCCloudCli(logPath: string, config: CCloudRepoConfig): () => 
     "  const line = (cells) => '|' + cells.map((c, i) => ' ' + String(c ?? '').padEnd(widths[i], ' ') + ' ').join('|') + '|';",
     "  return [sep, line(headers), sep, ...rows.map(line), sep].join('\\n');",
     '};',
-    "if (args[0] === 'config' && args[1] === 'show') { process.stdout.write(JSON.stringify(config)); process.exit(0); }",
+    "if (args[0] === 'config' && args[1] === 'show') {",
+    "  const perDir = require('node:path').join(process.cwd(), '.ccloud-cli-config.json');",
+    "  const shown = fs.existsSync(perDir) ? JSON.parse(fs.readFileSync(perDir, 'utf8')) : config;",
+    "  process.stdout.write(JSON.stringify(shown)); process.exit(0);",
+    "}",
     "if (args[0] === 'resource' && args[1] === 'query') {",
     "  const idx = args.indexOf('--raw-command');",
     "  const sql = idx >= 0 ? args[idx + 1] : '';",
@@ -419,6 +446,9 @@ test('resolveOpenedProject never falls back to local[0] when context is empty or
   const wrongDir = mkdtempSync(path.join(tmpdir(), 'db-studio-wrong-'))
   const focusedDir = mkdtempSync(path.join(tmpdir(), 'db-studio-focused-'))
   writeFileSync(path.join(wrongDir, '.ccloud.yml'), 'version: 1\n', 'utf8')
+  writeCCloudCliConfig(wrongDir, emptyCCloudConfig)
+  const logPath = path.join(wrongDir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, emptyCCloudConfig)
   const host = mockHost({
     results: {
       'workspace.readContext': { workspaceId: 'missing-ws', branch: 'main', displayName: 'missing', terminals: [] },
@@ -428,7 +458,8 @@ test('resolveOpenedProject never falls back to local[0] when context is empty or
           { id: 'ws-wrong', kind: 'worktree', name: 'encloud-cbank', path: wrongDir, branch: 'main', hostId: 'local' },
           { id: 'ws-focused', kind: 'worktree', name: 'focused', path: focusedDir, branch: 'main', hostId: null }
         ]
-      }
+      },
+      'project.list': { projects: [], truncated: false }
     }
   })
   const worker = await mountWorker(main, { host })
@@ -443,18 +474,19 @@ test('resolveOpenedProject never falls back to local[0] when context is empty or
     assert.equal(empty.path, '')
     assert.match(empty.error ?? '', /未找到当前打开的本地项目/)
 
+    // Empty `.ccloud.yml` (apps: [], resources: {}) is excluded from the projects list.
     const projects = await worker.request('db.ccloud.projects', undefined)
-    assert.deepEqual(projects.projects.map((item) => item.id), ['ws-wrong'])
-    assert.equal(projects.projects[0].path, path.resolve(wrongDir))
+    assert.deepEqual(projects.projects, [])
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+    restoreCli()
     rmSync(wrongDir, { recursive: true, force: true })
     rmSync(focusedDir, { recursive: true, force: true })
   }
 })
 
-test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccloud.config loads the chosen path only', async () => {
+test('db.ccloud.projects lists focused project first with SQL resources and db.ccloud.config loads the chosen path only', async () => {
   const main = await loadBundle()
   const focusDir = mkdtempSync(path.join(tmpdir(), 'db-studio-focus-'))
   const otherDir = mkdtempSync(path.join(tmpdir(), 'db-studio-other-'))
@@ -463,6 +495,8 @@ test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccl
   writeCCloudYaml(focusDir, ['fat', 'pro'])
   writeCCloudYaml(otherDir, ['dev', 'pro'])
   writeCCloudYaml(outsideDir, ['fat', 'pro'])
+  writeFileSync(path.join(emptyDir, '.ccloud.yml'), 'version: 1\napps: []\nresources: {}\n', 'utf8')
+  writeCCloudCliConfig(emptyDir, emptyCCloudConfig)
   const logPath = path.join(focusDir, 'cli-calls.log')
   const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
   const host = mockHost({
@@ -476,7 +510,8 @@ test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccl
           { id: 'ws-empty', kind: 'worktree', name: 'empty', path: emptyDir, branch: 'main', hostId: 'local' },
           { id: 'ws-remote', kind: 'worktree', name: 'remote', path: '/tmp/remote', branch: 'main', hostId: 'ssh:srv' }
         ]
-      }
+      },
+      'project.list': { projects: [], truncated: false }
     }
   })
   const worker = await mountWorker(main, { host })
@@ -485,16 +520,22 @@ test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccl
     assert.deepEqual(projects.projects.map((item) => item.id), ['ws-focus', 'ws-other'])
     assert.equal(projects.projects[0].path, path.resolve(focusDir))
     assert.equal(projects.projects[1].name, 'other')
-    // Listing projects checks `.ccloud.yml` via fs.access only: no CLI config reads.
-    assert.deepEqual(cliCalls(logPath), [])
+    // Listing projects reads `.ccloud.yml` of each local project with a config, skipping empty ones.
+    const listingCalls = cliCalls(logPath)
+    assert.equal(listingCalls.length, 3)
+    assert.deepEqual(new Set(listingCalls.map((call) => call.cwd)), new Set([
+      realpathSync(focusDir), realpathSync(otherDir), realpathSync(emptyDir)
+    ]))
+    assert.equal(listingCalls.every((call) => call.args.join(' ') === 'config show'), true)
 
+    const before = cliCalls(logPath).length
     const chosen = await worker.request('db.ccloud.config', { workspaceId: 'ws-other', path: otherDir })
     assert.equal(chosen.path, path.resolve(otherDir))
     assert.equal(chosen.name, 'other')
     assert.equal(chosen.env, 'test') // sampleConfig has a fat/test resource; auto never picks pro
     assert.equal(chosen.envs.includes('pro'), true)
     assert.equal(chosen.resources.filter((item) => item.env === chosen.env).length, 1)
-    const calls = cliCalls(logPath)
+    const calls = cliCalls(logPath).slice(before)
     assert.equal(calls.length, 1)
     assert.deepEqual(calls[0].args, ['config', 'show'])
     assert.equal(calls[0].cwd, realpathSync(otherDir))
@@ -502,8 +543,8 @@ test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccl
     // Explicit path outside workspace.list still resolves with its basename.
     const byPath = await worker.request('db.ccloud.config', { path: outsideDir })
     assert.equal(byPath.name, path.basename(outsideDir))
-    assert.equal(cliCalls(logPath).length, 2)
-    assert.equal(cliCalls(logPath)[1].cwd, realpathSync(outsideDir))
+    assert.equal(cliCalls(logPath).length, before + 2)
+    assert.equal(cliCalls(logPath)[before + 1].cwd, realpathSync(outsideDir))
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -512,6 +553,93 @@ test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccl
     rmSync(otherDir, { recursive: true, force: true })
     rmSync(emptyDir, { recursive: true, force: true })
     rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('db.ccloud.projects gathers local project.list paths, dedupes and filters empty or non-SQL configs', async () => {
+  const main = await loadBundle()
+  const focusDir = mkdtempSync(path.join(tmpdir(), 'db-studio-focus-empty-'))
+  const wsSqlDir = mkdtempSync(path.join(tmpdir(), 'db-studio-ws-sql-'))
+  const projSqlDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-sql-'))
+  const projEmptyDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-empty-'))
+  const projRedisDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-redis-'))
+  const projUndefinedHostDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-undef-'))
+  const projRemoteDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-remote-'))
+  const projNoYamlDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-noyaml-'))
+
+  const yaml = 'version: 1\napps: []\nresources: {}\n'
+  for (const dir of [focusDir, wsSqlDir, projSqlDir, projEmptyDir, projRedisDir, projUndefinedHostDir, projRemoteDir, projNoYamlDir]) {
+    writeFileSync(path.join(dir, '.ccloud.yml'), yaml, 'utf8')
+  }
+  rmSync(path.join(projNoYamlDir, '.ccloud.yml'))
+  writeCCloudCliConfig(focusDir, emptyCCloudConfig)
+  writeCCloudCliConfig(wsSqlDir, sampleConfig)
+  writeCCloudCliConfig(projSqlDir, sampleConfig)
+  writeCCloudCliConfig(projEmptyDir, emptyCCloudConfig)
+  writeCCloudCliConfig(projRedisDir, redisOnlyCCloudConfig)
+  writeCCloudCliConfig(projUndefinedHostDir, sampleConfig)
+  writeCCloudCliConfig(projRemoteDir, sampleConfig)
+  writeCCloudCliConfig(projNoYamlDir, sampleConfig)
+
+  const logPath = path.join(wsSqlDir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, emptyCCloudConfig)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-focus', branch: 'main', displayName: 'empty-cbank', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-focus', kind: 'worktree', name: 'encloud-cbank', path: focusDir, branch: 'main', hostId: 'local' },
+          { id: 'ws-sql', kind: 'worktree', name: 'sql-workspace', path: wsSqlDir, branch: 'main', hostId: null }
+        ]
+      },
+      'project.list': {
+        truncated: false,
+        projects: [
+          { id: 'proj-sql', name: 'seewo-ifpd-basic-services', kind: 'git', hostId: 'local', path: projSqlDir },
+          { id: 'proj-dupe', name: 'duplicate-workspace', kind: 'git', hostId: 'local', path: `${wsSqlDir}/.` },
+          { id: 'proj-empty', name: 'zhike', kind: 'git', hostId: 'local', path: projEmptyDir },
+          { id: 'proj-redis', name: 'redis-only', kind: 'git', hostId: 'local', path: projRedisDir },
+          { id: 'proj-undef', name: 'seewo-easygraph', kind: 'git', hostId: null, path: projUndefinedHostDir },
+          { id: 'proj-remote', name: 'remote-repo', kind: 'git', hostId: 'ssh:srv', path: projRemoteDir },
+          { id: 'proj-noyaml', name: 'no-yaml', kind: 'git', hostId: 'local', path: projNoYamlDir }
+        ]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const projects = await worker.request('db.ccloud.projects', { workspaceId: 'ws-focus' })
+    assert.deepEqual(projects.projects.map((item) => item.id), [
+      'ws-sql', 'project:proj-sql', 'project:proj-undef'
+    ])
+    assert.equal(projects.projects[0].name, 'sql-workspace')
+    assert.equal(projects.projects[1].name, 'seewo-ifpd-basic-services')
+    assert.equal(projects.projects[1].path, path.resolve(projSqlDir))
+
+    const calls = cliCalls(logPath)
+    assert.equal(calls.every((call) => call.args.join(' ') === 'config show'), true)
+    const readDirs = new Set(calls.map((call) => call.cwd))
+    assert.equal(readDirs.has(realpathSync(projRemoteDir)), false)
+    assert.equal(readDirs.has(realpathSync(projNoYamlDir)), false)
+    for (const dir of [focusDir, wsSqlDir, projSqlDir, projEmptyDir, projRedisDir, projUndefinedHostDir]) {
+      assert.equal(readDirs.has(realpathSync(dir)), true, `expected config show in ${dir}`)
+    }
+
+    // A project known only via project.list can be opened from the chosen path.
+    const chosen = await worker.request('db.ccloud.config', {
+      workspaceId: projects.projects[1].id, path: projects.projects[1].path
+    })
+    assert.equal(chosen.path, path.resolve(projSqlDir))
+    assert.equal(chosen.name, path.basename(projSqlDir))
+    assert.equal(chosen.env, 'test')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    for (const dir of [focusDir, wsSqlDir, projSqlDir, projEmptyDir, projRedisDir, projUndefinedHostDir, projRemoteDir, projNoYamlDir]) {
+      rmSync(dir, { recursive: true, force: true })
+    }
   }
 })
 

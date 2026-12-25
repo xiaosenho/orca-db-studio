@@ -3,7 +3,7 @@
 import './styles.css'
 import { createEditor, syncOrcaTypography, watchOrcaTypography, type EditorHandle } from './editor'
 import {
-  attr, copyText, esc, parseFilter, request, saveFile, shapeResult, toast, uid,
+  attr, copyText, defaultCCloudProjectId, esc, parseFilter, rankCCloudResources, request, saveFile, shapeResult, toast, uid,
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
@@ -25,6 +25,7 @@ type FormDraft = {
   sqlitePath: string
   ccloudProject: string
   ccloudEnv: string
+  ccloudDbFilter: string
   ccloudResource: string
   readOnly: boolean
   pinned: boolean
@@ -122,7 +123,7 @@ type WorkbenchFile = {
 const DEFAULT_DRAFT: FormDraft = {
   engine: 'sqlite', name: '', group: '', color: 'accent', host: 'localhost', port: '3306',
   database: '', username: '', password: '', sqlitePath: '',
-  ccloudProject: '', ccloudEnv: 'auto', ccloudResource: '',
+  ccloudProject: '', ccloudEnv: 'auto', ccloudDbFilter: '', ccloudResource: '',
   readOnly: false, pinned: false, production: false
 }
 
@@ -219,13 +220,20 @@ function ccloudEffectiveEnv(draft: FormDraft, config: CCloudConfigResponse | nul
   return draft.ccloudEnv === 'auto' ? (config?.env ?? 'unknown') : draft.ccloudEnv
 }
 
-function ccloudResourcesForEnv(config: CCloudConfigResponse | null, env: string): CCloudResourceCandidate[] {
-  return (config?.resources ?? []).filter((item) => item.env === env)
+function ccloudResourcesForEnv(draft: FormDraft, config: CCloudConfigResponse | null) {
+  const env = ccloudEffectiveEnv(draft, config)
+  return rankCCloudResources(
+    (config?.resources ?? []).filter((item) => item.env === env),
+    config?.name ?? '',
+    config?.appNames ?? [],
+    draft.ccloudDbFilter
+  )
 }
 
 function ccloudSelectedResource(draft: FormDraft, config: CCloudConfigResponse | null): CCloudResourceCandidate | null {
-  const candidates = ccloudResourcesForEnv(config, ccloudEffectiveEnv(draft, config))
-  return candidates.find((item) => ccloudResourceKey(item) === draft.ccloudResource) ?? candidates[0] ?? null
+  const candidates = ccloudResourcesForEnv(draft, config)
+  return candidates.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item
+    ?? candidates[0]?.item ?? null
 }
 
 function draftFrom(meta: ConnectionMeta): FormDraft {
@@ -242,6 +250,7 @@ function draftFrom(meta: ConnectionMeta): FormDraft {
     sqlitePath: meta.sqlitePath ?? '',
     ccloudProject: '',
     ccloudEnv: meta.ccloud?.env ?? 'auto',
+    ccloudDbFilter: '',
     ccloudResource: meta.ccloud ? `${meta.ccloud.clusterId}:${meta.ccloud.resourceId}:${meta.ccloud.psdcloudId ?? ''}` : '',
     readOnly: meta.readOnly,
     pinned: meta.pinned === true,
@@ -705,7 +714,8 @@ async function loadCCloudConfigForProject(
 ): Promise<void> {
   const project = dialog.ccloudProjects?.find((item) => item.id === projectId)
   dialog.draft.ccloudProject = projectId
-  dialog.draft.ccloudEnv = 'auto'
+  dialog.draft.ccloudEnv = projectId ? 'auto' : ''
+  dialog.draft.ccloudDbFilter = ''
   dialog.draft.ccloudResource = ''
   dialog.ccloudConfig = undefined
   if (!project) {
@@ -738,11 +748,8 @@ async function loadCCloudConfigForDialog(dialog: Extract<Dialog, { kind: 'connec
     const answer = await request('db.ccloud.projects', scope)
     if (state.dialog !== dialog) return
     dialog.ccloudProjects = answer.projects
-    // Focused workspace is first; default to it only when it has `.ccloud.yml`.
-    const focused = frameWorkspaceId
-      ? answer.projects.find((item) => item.id === frameWorkspaceId)
-      : answer.projects[0]
-    await loadCCloudConfigForProject(dialog, focused?.id ?? '')
+    // Default to the focused workspace only when it has SQL-capable resources; never pick an arbitrary first project.
+    await loadCCloudConfigForProject(dialog, defaultCCloudProjectId(frameWorkspaceId, answer.projects))
   } catch (error) {
     dialog.ccloudConfig = { path: '', name: '', resources: [], envs: [], error: message(error) }
   } finally {
@@ -1841,21 +1848,45 @@ const ENGINE_LABELS: Record<Engine, string> = {
   sqlite: 'SQLite', postgres: 'PostgreSQL', mysql: 'MySQL', ccloud: 'CCloud CLI（只读）'
 }
 
+function ccloudDatabaseOptions(draft: FormDraft, config: CCloudConfigResponse | null): string {
+  const ranked = ccloudResourcesForEnv(draft, config)
+  const selected = ccloudSelectedResource(draft, config)
+  return ranked.length ? ranked.map(({ item, related }) => `
+    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? 'selected' : ''}>
+      ${related ? '[项目相关] ' : ''}${esc(item.name)}${item.masterHost ? ` · ${esc(item.masterHost)}` : ''}${item.production ? '（生产）' : ''}
+    </option>`).join('') : '<option value="">当前环境无可用数据库</option>'
+}
+
+function ccloudDatabaseCount(draft: FormDraft, config: CCloudConfigResponse | null): string {
+  const visible = ccloudResourcesForEnv(draft, config).length
+  const total = (config?.resources ?? []).filter((item) => item.env === ccloudEffectiveEnv(draft, config)).length
+  return `可用数据库 ${visible} 个${visible !== total ? `（共 ${total} 个，已按关键词筛选）` : ''}`
+}
+
+/** Updates the database dropdown and count in place so the search input keeps focus. */
+function renderCCloudDatabaseOptions(dialog: Extract<Dialog, { kind: 'connection' }>): void {
+  const select = document.getElementById('ccloud-db-select') as HTMLSelectElement | null
+  if (!select) return
+  const config = dialog.ccloudConfig ?? null
+  const visible = ccloudResourcesForEnv(dialog.draft, config).length
+  select.innerHTML = ccloudDatabaseOptions(dialog.draft, config)
+  select.disabled = visible === 0
+  const count = document.getElementById('ccloud-db-count')
+  if (count) count.textContent = ccloudDatabaseCount(dialog.draft, config)
+}
+
 function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): string {
   const d = dialog.draft
   const config = dialog.ccloudConfig ?? null
   const env = ccloudEffectiveEnv(d, config)
-  const resources = ccloudResourcesForEnv(config, env)
-  const selected = ccloudSelectedResource(d, config)
+  const resourceOptions = ccloudDatabaseOptions(d, config)
   const envOptions = [
-    `<option value="auto" ${d.ccloudEnv === 'auto' ? 'selected' : ''}>自动（测试环境）</option>`,
+    ...(config
+      ? [`<option value="auto" ${d.ccloudEnv === 'auto' ? 'selected' : ''}>自动（测试环境）</option>`]
+      : ['<option value="">请选择环境</option>']),
     ...(config?.envs ?? []).map((item) =>
       `<option value="${attr(item)}" ${d.ccloudEnv === item ? 'selected' : ''}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
   ].join('')
-  const resourceOptions = resources.map((item) => `
-    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? 'selected' : ''}>
-      ${esc(item.name)}${item.masterHost ? ` · ${esc(item.masterHost)}` : ''}${item.production ? '（生产）' : ''}
-    </option>`).join('')
   const projects = dialog.ccloudProjects ?? []
   const projectOptions = [
     '<option value="">请选择项目</option>',
@@ -1868,11 +1899,16 @@ function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): st
     </label>
     ${config?.path ? `<div class="field-note" title="${attr(config.path)}">项目路径：${esc(config.path)}</div>` : ''}
     <div class="field-row">
-      <label class="field"><span>环境</span><select data-field="ccloudEnv">${envOptions}</select></label>
-      <label class="field"><span>数据库</span><select data-field="ccloudResource" ${resources.length ? '' : 'disabled'}>
-        ${resources.length ? resourceOptions : '<option value="">当前环境无可用数据库</option>'}
-      </select></label>
+      <label class="field"><span>环境</span><select data-field="ccloudEnv" ${config ? '' : 'disabled'}>${envOptions}</select></label>
+      <label class="field"><span>搜索数据库（名称 / 主机）</span>
+        <input id="ccloud-db-filter" type="text" data-field="ccloudDbFilter" value="${attr(d.ccloudDbFilter)}"
+          placeholder="输入数据库名或主机" ${config ? '' : 'disabled'}></label>
     </div>
+    <label class="field"><span>数据库</span><select id="ccloud-db-select" data-field="ccloudResource" ${config ? '' : 'disabled'}>
+      ${resourceOptions}
+    </select></label>
+    ${config ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config))}</div>` : ''}
+    ${config ? '<div class="field-note">.ccloud.yml 列出该团队在此环境可见的全部 SQL 资源；项目相关项已排在前面。</div>' : ''}
     <div class="ccloud-dialog-actions">
       <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? 'disabled' : ''}>
         ${dialog.ccloudLoading ? '读取中…' : '重新读取 / 初始化 .ccloud.yml'}
@@ -2016,7 +2052,6 @@ function onClick(event: MouseEvent): void {
           dialog.ccloudProjects = projects
           const match = projects.find((item) => item.id === selected?.id)
             ?? projects.find((item) => item.path === answer.path)
-            ?? projects[0]
           await loadCCloudConfigForProject(dialog, match?.id ?? '')
         })
         .catch((error) => {
@@ -2459,6 +2494,7 @@ function onChange(event: Event): void {
       if (value === 'ccloud') {
         dialog.draft.ccloudProject = ''
         dialog.draft.ccloudEnv = 'auto'
+        dialog.draft.ccloudDbFilter = ''
         dialog.draft.ccloudResource = ''
         dialog.draft.readOnly = true
         void loadCCloudConfigForDialog(dialog)
@@ -2486,6 +2522,10 @@ function onInput(event: Event): void {
       tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab))
       renderPane()
     }
+  } else if (element.dataset.field === 'ccloudDbFilter' && state.dialog?.kind === 'connection') {
+    state.dialog.draft.ccloudDbFilter = element.value
+    state.dialog.draft.ccloudResource = ''
+    renderCCloudDatabaseOptions(state.dialog)
   }
 }
 
