@@ -125,7 +125,7 @@ export function boundedSql(sql: string, limit: number): string {
 
 export function quoteIdent(name: string, engine: Engine): string {
   if (!name || name.includes('\0')) throw new QueryError('Invalid SQL identifier.')
-  if (engine === 'mysql') return '`' + name.replace(/`/g, '``') + '`'
+  if (engine === 'mysql' || engine === 'ccloud') return '`' + name.replace(/`/g, '``') + '`'
   return '"' + name.replace(/"/g, '""') + '"'
 }
 

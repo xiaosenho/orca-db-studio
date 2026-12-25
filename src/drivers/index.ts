@@ -2,6 +2,7 @@
 // and extend the `Engine` union in src/protocol.ts (plus engine options in the panel).
 import type { Engine } from '../protocol'
 import { QueryError } from '../query'
+import { CCloudDriver } from './ccloud'
 import { MysqlDriver } from './mysql'
 import { PostgresDriver } from './postgres'
 import { SqliteDriver } from './sqlite'
@@ -11,7 +12,8 @@ import type { RawQueryResult } from '../query'
 const registry = new Map<Engine, DriverConstructor>([
   ['sqlite', () => new SqliteDriver()],
   ['postgres', () => new PostgresDriver()],
-  ['mysql', () => new MysqlDriver()]
+  ['mysql', () => new MysqlDriver()],
+  ['ccloud', () => new CCloudDriver()]
 ])
 
 export function registerDriver(engine: Engine, create: DriverConstructor): void {
@@ -52,7 +54,8 @@ type PoolEntry = {
 function configKey(config: DriverConfig): string {
   return JSON.stringify([
     config.engine, config.host ?? '', config.port ?? '', config.database ?? '',
-    config.username ?? '', config.password ?? '', config.sqlitePath ?? '', Boolean(config.readOnly)
+    config.username ?? '', config.password ?? '', config.sqlitePath ?? '', Boolean(config.readOnly),
+    config.ccloud ?? null
   ])
 }
 

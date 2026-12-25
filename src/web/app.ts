@@ -7,9 +7,9 @@ import {
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
-  Cell, ColumnInfo, ConnectionMeta, Engine, FilterSpec, QueryHistoryEntry,
-  QueryResult, RowEdit, SchemaObjects, SortSpec, TableDetails, TableInfo,
-  WorkbenchIntent, WorkbenchOpenIntent
+  Cell, CCloudRepo, CCloudResourceCandidate, ColumnInfo, ConnectionMeta, Engine,
+  FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SortSpec,
+  TableDetails, TableInfo, WorkbenchIntent, WorkbenchOpenIntent
 } from '../protocol'
 
 type FormDraft = {
@@ -97,6 +97,11 @@ type State = {
   tableDetailsLoading: Set<string>
   tableDetailsErrors: Record<string, string>
   pinnedDatabases: Set<string>
+  ccloudRepos: CCloudRepo[]
+  ccloudRepoPath: string
+  ccloudExpanded: boolean
+  ccloudLoading: boolean
+  ccloudError: string | null
 }
 
 type WorkbenchFile = {
@@ -128,7 +133,8 @@ const state: State = {
   splitSidebar: 268, splitPane: 0.42, dialog: null, busy: false, bootLoading: null, editorMode: false, selectedTable: null,
   objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {}, tableDetailsLoading: new Set(), tableDetailsErrors: {},
-  pinnedDatabases: new Set()
+  pinnedDatabases: new Set(),
+  ccloudRepos: [], ccloudRepoPath: '', ccloudExpanded: true, ccloudLoading: false, ccloudError: null
 }
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
@@ -317,9 +323,11 @@ async function boot(): Promise<void> {
     state.bootLoading = null
     orca.on('workspace.changed', ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? ''
+      void loadCCloudRepos()
     })
     await loadPinnedDatabases()
     await loadConnections()
+    void loadCCloudRepos()
     renderAll()
     return
   }
@@ -336,6 +344,7 @@ async function boot(): Promise<void> {
 
   await loadPinnedDatabases()
   await loadConnections()
+  void loadCCloudRepos()
   const editorDocument = orca.document ?? null
   await loadHistory()
 
@@ -646,6 +655,31 @@ async function loadPinnedDatabases(): Promise<void> {
     const answer = await request('db.pinnedDatabases.list')
     state.pinnedDatabases = new Set(answer.keys)
   } catch { /* best-effort */ }
+}
+
+function selectedCCloudRepo(): CCloudRepo | null {
+  if (state.ccloudRepoPath) {
+    return state.ccloudRepos.find((repo) => repo.path === state.ccloudRepoPath) ?? null
+  }
+  return state.ccloudRepos.find((repo) => repo.focused) ?? state.ccloudRepos[0] ?? null
+}
+
+async function loadCCloudRepos(): Promise<void> {
+  state.ccloudLoading = true
+  state.ccloudError = null
+  renderSidebar()
+  try {
+    const answer = await request('db.ccloud.repos')
+    state.ccloudRepos = answer.repos ?? []
+    if (state.ccloudRepoPath && !state.ccloudRepos.some((repo) => repo.path === state.ccloudRepoPath)) {
+      state.ccloudRepoPath = ''
+    }
+  } catch (error) {
+    state.ccloudError = message(error)
+  } finally {
+    state.ccloudLoading = false
+    renderSidebar()
+  }
 }
 
 async function loadHistory(): Promise<void> {
@@ -1081,8 +1115,77 @@ function renderToolbar(): void {
     ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
 }
 
+const CCLOUD_ENV_ORDER = ['pro', 'test', 'dev', 'unknown']
+const CCLOUD_ENV_LABEL: Record<string, string> = {
+  pro: '生产 pro', test: '测试 test', dev: '开发 dev', unknown: '其他'
+}
+
+function ccloudSectionHtml(term: string): string {
+  const repo = selectedCCloudRepo()
+  const open = state.ccloudExpanded
+  const resources = (repo?.resources ?? []).filter((item) => !term ||
+    `${item.name} ${item.masterHost} ${item.env} ${item.resourceType} ${item.clusterName ?? ''}`.toLowerCase().includes(term))
+  const groups = new Map<string, CCloudResourceCandidate[]>()
+  for (const item of resources) {
+    const list = groups.get(item.env) ?? []
+    list.push(item)
+    groups.set(item.env, list)
+  }
+  const envRank = (env: string) => {
+    const index = CCLOUD_ENV_ORDER.indexOf(env)
+    return index < 0 ? 99 : index
+  }
+  const ordered = [...groups.entries()].sort((a, b) =>
+    envRank(a[0]) - envRank(b[0]) || a[0].localeCompare(b[0])
+  )
+  const options = [
+    '<option value="">自动：当前仓库</option>',
+    ...state.ccloudRepos.map((item) => `
+      <option value="${attr(item.path)}" ${item.path === state.ccloudRepoPath ? 'selected' : ''}>
+        ${esc(item.name)}${item.focused ? ' · 当前' : ''}
+      </option>`)
+  ].join('')
+  const groupHtml = ordered.map(([env, items]) => `
+    <div class="ccloud-env-label ${esc(env)}">${esc(CCLOUD_ENV_LABEL[env] ?? env)} <span class="count">${items.length}</span></div>
+    ${items.map((item) => `
+      <button class="ccloud-resource" data-act="ccloud-connect"
+        data-path="${attr(repo?.path ?? '')}" data-cluster="${item.clusterId}" data-resource="${item.resourceId}"
+        ${item.psdcloudId ? `data-psd="${item.psdcloudId}"` : ''}
+        data-type="${attr(item.resourceType)}" data-name="${attr(item.name)}"
+        data-env="${attr(item.env)}" data-production="${item.production ? '1' : '0'}"
+        title="${attr([item.name, item.masterHost, item.resourceType, item.clusterName].filter(Boolean).join(' · '))}">
+        <span class="ccloud-dot ${item.production ? 'prod' : ''}"></span>
+        <span class="ccloud-res-name">${esc(item.name)}</span>
+        <span class="ccloud-res-host">${esc(item.masterHost || item.resourceType)}</span>
+        <span class="badge ${item.production ? 'prod' : env === 'test' ? 'test' : 'dev'}">${esc(item.env)}</span>
+        <span class="badge ro">只读</span>
+      </button>`).join('')}
+  `).join('')
+  const body = `
+    <div class="ccloud-controls">
+      <select class="ccloud-select" data-act="ccloud-repo" title="选择本地仓库">${options}</select>
+      <button class="row-btn" data-act="ccloud-refresh" title="从 Git 仓库刷新 .ccloud.yml">↻</button>
+    </div>
+    ${state.ccloudLoading ? '<div class="ccloud-hint">正在发现本地仓库…</div>' : ''}
+    ${state.ccloudError ? `<div class="ccloud-hint error">${esc(state.ccloudError)}</div>` : ''}
+    ${repo
+      ? (groupHtml || '<div class="ccloud-hint">该仓库未配置可查询的 SQL 资源</div>')
+      : '<div class="ccloud-hint">未发现 .ccloud.yml：请打开含 CCloud 配置的本地仓库，或点击 ↻ 刷新</div>'}
+  `
+  return `
+    <div class="ccloud-section">
+      <div class="tree-row group-row ccloud-head" data-act="toggle-ccloud">
+        <span class="twisty">${open ? '▾' : '▸'}</span>
+        <span class="group-name">CCloud 资源</span>
+        <span class="count">${repo?.resources.length ?? 0}</span>
+      </div>
+      ${open ? body : ''}
+    </div>`
+}
+
 function renderSidebar(): void {
   const term = state.search.trim().toLowerCase()
+  const ccloudHtml = ccloudSectionHtml(term)
   const groups = new Map<string, ConnectionMeta[]>()
   const ordered = [...state.connections].sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
@@ -1107,12 +1210,12 @@ function renderSidebar(): void {
         ${open ? connections.map((connection) => renderConnection(connection, term)).join('') : ''}
       </div>`)
   }
-  q('tree').innerHTML = html.length ? html.join('') : `
+  q('tree').innerHTML = ccloudHtml + (html.length ? html.join('') : `
     <div class="tree-empty">
       <div class="tree-empty-icon">▤</div>
-      <div>尚无连接</div>
+      <div>尚无本地连接</div>
       <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
-    </div>`
+    </div>`)
 }
 
 function tableDetailKey(connectionId: string, schema: string, table: string): string {
@@ -1408,11 +1511,12 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
         <span class="twisty">${open ? '▾' : '▸'}</span>
         ${treeIcon('connection', `node-icon conn-icon c-${connection.color || 'accent'}`)}
         <span class="node-label">${esc(connection.name)}</span>
+        ${connection.engine === 'ccloud' ? '<span class="badge ccloud">CCloud</span>' : ''}
         ${connection.pinned ? '<span class="badge pin">置顶</span>' : ''}
         ${connection.readOnly ? '<span class="badge ro">只读</span>' : ''}
         ${connection.production ? '<span class="badge prod">生产</span>' : ''}
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="切换置顶">${connection.pinned ? '★' : '☆'}</button>
-        <button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>
+        ${connection.engine === 'ccloud' ? '' : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>`}
       </div>
       ${open ? schemaRows : ''}
     </div>`
@@ -1834,6 +1938,60 @@ function onClick(event: MouseEvent): void {
       state.sidebarCollapsed = !state.sidebarCollapsed
       applyLayout()
       break
+    case 'toggle-ccloud':
+      state.ccloudExpanded = !state.ccloudExpanded
+      renderSidebar()
+      break
+    case 'ccloud-repo':
+      break
+    case 'ccloud-refresh': {
+      const repo = selectedCCloudRepo()
+      if (!repo) { toast('请先选择一个本地仓库', 'error'); break }
+      state.ccloudLoading = true
+      renderSidebar()
+      void request('db.ccloud.refreshRepo', { repoPath: repo.path })
+        .then((answer) => {
+          state.ccloudLoading = false
+          if (!answer.ok) {
+            state.ccloudError = answer.error
+            toast(answer.error, 'error')
+            renderSidebar()
+            return
+          }
+          state.ccloudRepos = answer.repos ?? []
+          state.ccloudError = null
+          toast('已从 Git 仓库刷新 .ccloud.yml', 'info')
+          renderSidebar()
+        })
+        .catch((error) => {
+          state.ccloudLoading = false
+          state.ccloudError = message(error)
+          toast(message(error), 'error')
+          renderSidebar()
+        })
+      break
+    }
+    case 'ccloud-connect': {
+      const repoPath = element.dataset.path ?? ''
+      const clusterId = Number(element.dataset.cluster)
+      const resourceId = Number(element.dataset.resource)
+      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId)) break
+      void request('db.ccloud.connect', {
+        repoPath,
+        clusterId,
+        resourceId,
+        ...(element.dataset.psd ? { psdcloudId: Number(element.dataset.psd) } : {}),
+        resourceType: element.dataset.type ?? 'MySQL',
+        name: element.dataset.name ?? '',
+        env: element.dataset.env ?? '',
+        production: element.dataset.production === '1'
+      }).then(async (answer) => {
+        if (!answer.ok) { toast(answer.error, 'error'); return }
+        toast(`已连接 ${answer.connection.name}（只读）`, 'info')
+        await loadConnections()
+      }).catch((error) => toast(message(error), 'error'))
+      break
+    }
     case 'new-connection':
       state.dialog = { kind: 'connection', draft: { ...DEFAULT_DRAFT } }
       renderDialog()
@@ -2180,6 +2338,11 @@ function onChange(event: Event): void {
   const element = event.target
   if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return
   const act = element.dataset.act
+  if (act === 'ccloud-repo') {
+    state.ccloudRepoPath = element.value
+    renderSidebar()
+    return
+  }
   if (act === 'set-connection') {
     setConnection(element.value)
     return

@@ -125,7 +125,7 @@ export class ConnectionStore {
   }
 }
 
-const ENGINES = new Set(['mysql', 'postgres', 'sqlite'])
+const ENGINES = new Set(['mysql', 'postgres', 'sqlite', 'ccloud'])
 
 function isConnectionMeta(value: unknown): value is ConnectionMeta {
   if (!value || typeof value !== 'object') return false

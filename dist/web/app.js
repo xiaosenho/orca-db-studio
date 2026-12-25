@@ -1,4 +1,4 @@
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@marijn/find-cluster-break/src/index.js
+// node_modules/@marijn/find-cluster-break/src/index.js
 var rangeFrom = [];
 var rangeTo = [];
 (() => {
@@ -72,7 +72,7 @@ function codePointSize(code) {
   return code < 65536 ? 1 : 2;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/state/dist/index.js
+// node_modules/@codemirror/state/dist/index.js
 var Text = class _Text {
   /**
   Get the line description around the given position.
@@ -3484,7 +3484,7 @@ function findColumn(string2, col, tabSize, strict) {
   return strict === true ? -1 : string2.length;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/style-mod/src/style-mod.js
+// node_modules/style-mod/src/style-mod.js
 var C = "\u037C";
 var COUNT = typeof Symbol == "undefined" ? "__" + C : Symbol.for(C);
 var SET = typeof Symbol == "undefined" ? "__styleSet" + Math.floor(Math.random() * 1e8) : Symbol("styleSet");
@@ -3642,7 +3642,7 @@ var StyleSet = class {
   }
 };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/w3c-keyname/index.js
+// node_modules/w3c-keyname/index.js
 var base = {
   8: "Backspace",
   9: "Tab",
@@ -3748,7 +3748,7 @@ function keyName(event) {
   return name2;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/view/dist/index.js
+// node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : { userAgent: "", vendor: "", platform: "" };
 var doc = typeof document != "undefined" ? document : { documentElement: { style: {} } };
 var ie_edge = /* @__PURE__ */ /Edge\/(\d+)/.exec(nav.userAgent);
@@ -13665,7 +13665,7 @@ function highlightActiveLineGutter() {
   return activeLineGutterHighlighter;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/common/dist/index.js
+// node_modules/@lezer/common/dist/index.js
 var DefaultBufferLength = 1024;
 var nextPropID = 0;
 var Range2 = class {
@@ -15304,7 +15304,7 @@ var StringInput = class {
 };
 var stoppedInner = new NodeProp({ perNode: true });
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/highlight/dist/index.js
+// node_modules/@lezer/highlight/dist/index.js
 var nextTagID = 0;
 var Tag = class _Tag {
   /**
@@ -16028,7 +16028,7 @@ var classHighlighter = tagHighlighter([
   { tag: tags.punctuation, class: "tok-punctuation" }
 ]);
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/language/dist/index.js
+// node_modules/@codemirror/language/dist/index.js
 var _a;
 var languageDataProp = /* @__PURE__ */ new NodeProp();
 function defineLanguageFacet(baseData) {
@@ -17252,7 +17252,7 @@ var marks = {
   auto: /* @__PURE__ */ Decoration.mark({ class: "cm-iso", inclusive: true, attributes: { dir: "auto" }, bidiIsolate: null })
 };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/commands/dist/index.js
+// node_modules/@codemirror/commands/dist/index.js
 var toggleComment = (target) => {
   let { state: state2 } = target, line = state2.doc.lineAt(state2.selection.main.from), config2 = getConfig(target.state, line.from);
   return config2.line ? toggleLineComment(target) : config2.block ? toggleBlockCommentByLine(target) : false;
@@ -18347,7 +18347,7 @@ var defaultKeymap = /* @__PURE__ */ [
 ].concat(standardKeymap);
 var indentWithTab = { key: "Tab", run: indentMore, shift: indentLess };
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@lezer/lr/dist/index.js
+// node_modules/@lezer/lr/dist/index.js
 var Stack = class _Stack {
   /**
   @internal
@@ -20112,7 +20112,7 @@ function getSpecializer(spec) {
   return spec.get;
 }
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/autocomplete/dist/index.js
+// node_modules/@codemirror/autocomplete/dist/index.js
 var CompletionContext = class {
   /**
   Create a new completion context. (Mostly useful for testing
@@ -21710,7 +21710,7 @@ var completionKeymap = [
 ];
 var completionKeymapExt = /* @__PURE__ */ Prec.highest(/* @__PURE__ */ keymap.computeN([completionConfig], (state2) => state2.facet(completionConfig).defaultKeymap ? [completionKeymap] : []));
 
-// ../../../../IdeaProjects/orca-db-studio/node_modules/@codemirror/lang-sql/dist/index.js
+// node_modules/@codemirror/lang-sql/dist/index.js
 var whitespace = 36;
 var LineComment = 1;
 var BlockComment = 2;
@@ -22853,7 +22853,12 @@ var state = {
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
-  pinnedDatabases: /* @__PURE__ */ new Set()
+  pinnedDatabases: /* @__PURE__ */ new Set(),
+  ccloudRepos: [],
+  ccloudRepoPath: "",
+  ccloudExpanded: true,
+  ccloudLoading: false,
+  ccloudError: null
 };
 var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
@@ -23013,9 +23018,11 @@ async function boot() {
     state.bootLoading = null;
     orca.on("workspace.changed", ({ context }) => {
       frameWorkspaceId = context?.workspaceId ?? "";
+      void loadCCloudRepos();
     });
     await loadPinnedDatabases();
     await loadConnections();
+    void loadCCloudRepos();
     renderAll();
     return;
   }
@@ -23030,6 +23037,7 @@ async function boot() {
   }
   await loadPinnedDatabases();
   await loadConnections();
+  void loadCCloudRepos();
   const editorDocument = orca.document ?? null;
   await loadHistory();
   let savedFile = null;
@@ -23312,6 +23320,29 @@ async function loadPinnedDatabases() {
     const answer = await request("db.pinnedDatabases.list");
     state.pinnedDatabases = new Set(answer.keys);
   } catch {
+  }
+}
+function selectedCCloudRepo() {
+  if (state.ccloudRepoPath) {
+    return state.ccloudRepos.find((repo) => repo.path === state.ccloudRepoPath) ?? null;
+  }
+  return state.ccloudRepos.find((repo) => repo.focused) ?? state.ccloudRepos[0] ?? null;
+}
+async function loadCCloudRepos() {
+  state.ccloudLoading = true;
+  state.ccloudError = null;
+  renderSidebar();
+  try {
+    const answer = await request("db.ccloud.repos");
+    state.ccloudRepos = answer.repos ?? [];
+    if (state.ccloudRepoPath && !state.ccloudRepos.some((repo) => repo.path === state.ccloudRepoPath)) {
+      state.ccloudRepoPath = "";
+    }
+  } catch (error) {
+    state.ccloudError = message(error);
+  } finally {
+    state.ccloudLoading = false;
+    renderSidebar();
   }
 }
 async function loadHistory() {
@@ -23767,8 +23798,75 @@ function renderToolbar() {
     ${state.busy ? '<span class="busy-dot" title="\u6B63\u5728\u52A0\u8F7D"></span>' : ""}
     ${active ? `<span class="toolbar-conn ${active.readOnly ? "ro" : ""}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">\u672A\u8FDE\u63A5</span>'}`;
 }
+var CCLOUD_ENV_ORDER = ["pro", "test", "dev", "unknown"];
+var CCLOUD_ENV_LABEL = {
+  pro: "\u751F\u4EA7 pro",
+  test: "\u6D4B\u8BD5 test",
+  dev: "\u5F00\u53D1 dev",
+  unknown: "\u5176\u4ED6"
+};
+function ccloudSectionHtml(term) {
+  const repo = selectedCCloudRepo();
+  const open = state.ccloudExpanded;
+  const resources = (repo?.resources ?? []).filter((item) => !term || `${item.name} ${item.masterHost} ${item.env} ${item.resourceType} ${item.clusterName ?? ""}`.toLowerCase().includes(term));
+  const groups = /* @__PURE__ */ new Map();
+  for (const item of resources) {
+    const list = groups.get(item.env) ?? [];
+    list.push(item);
+    groups.set(item.env, list);
+  }
+  const envRank = (env) => {
+    const index = CCLOUD_ENV_ORDER.indexOf(env);
+    return index < 0 ? 99 : index;
+  };
+  const ordered = [...groups.entries()].sort(
+    (a, b) => envRank(a[0]) - envRank(b[0]) || a[0].localeCompare(b[0])
+  );
+  const options = [
+    '<option value="">\u81EA\u52A8\uFF1A\u5F53\u524D\u4ED3\u5E93</option>',
+    ...state.ccloudRepos.map((item) => `
+      <option value="${attr(item.path)}" ${item.path === state.ccloudRepoPath ? "selected" : ""}>
+        ${esc(item.name)}${item.focused ? " \xB7 \u5F53\u524D" : ""}
+      </option>`)
+  ].join("");
+  const groupHtml = ordered.map(([env, items]) => `
+    <div class="ccloud-env-label ${esc(env)}">${esc(CCLOUD_ENV_LABEL[env] ?? env)} <span class="count">${items.length}</span></div>
+    ${items.map((item) => `
+      <button class="ccloud-resource" data-act="ccloud-connect"
+        data-path="${attr(repo?.path ?? "")}" data-cluster="${item.clusterId}" data-resource="${item.resourceId}"
+        ${item.psdcloudId ? `data-psd="${item.psdcloudId}"` : ""}
+        data-type="${attr(item.resourceType)}" data-name="${attr(item.name)}"
+        data-env="${attr(item.env)}" data-production="${item.production ? "1" : "0"}"
+        title="${attr([item.name, item.masterHost, item.resourceType, item.clusterName].filter(Boolean).join(" \xB7 "))}">
+        <span class="ccloud-dot ${item.production ? "prod" : ""}"></span>
+        <span class="ccloud-res-name">${esc(item.name)}</span>
+        <span class="ccloud-res-host">${esc(item.masterHost || item.resourceType)}</span>
+        <span class="badge ${item.production ? "prod" : env === "test" ? "test" : "dev"}">${esc(item.env)}</span>
+        <span class="badge ro">\u53EA\u8BFB</span>
+      </button>`).join("")}
+  `).join("");
+  const body = `
+    <div class="ccloud-controls">
+      <select class="ccloud-select" data-act="ccloud-repo" title="\u9009\u62E9\u672C\u5730\u4ED3\u5E93">${options}</select>
+      <button class="row-btn" data-act="ccloud-refresh" title="\u4ECE Git \u4ED3\u5E93\u5237\u65B0 .ccloud.yml">\u21BB</button>
+    </div>
+    ${state.ccloudLoading ? '<div class="ccloud-hint">\u6B63\u5728\u53D1\u73B0\u672C\u5730\u4ED3\u5E93\u2026</div>' : ""}
+    ${state.ccloudError ? `<div class="ccloud-hint error">${esc(state.ccloudError)}</div>` : ""}
+    ${repo ? groupHtml || '<div class="ccloud-hint">\u8BE5\u4ED3\u5E93\u672A\u914D\u7F6E\u53EF\u67E5\u8BE2\u7684 SQL \u8D44\u6E90</div>' : '<div class="ccloud-hint">\u672A\u53D1\u73B0 .ccloud.yml\uFF1A\u8BF7\u6253\u5F00\u542B CCloud \u914D\u7F6E\u7684\u672C\u5730\u4ED3\u5E93\uFF0C\u6216\u70B9\u51FB \u21BB \u5237\u65B0</div>'}
+  `;
+  return `
+    <div class="ccloud-section">
+      <div class="tree-row group-row ccloud-head" data-act="toggle-ccloud">
+        <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
+        <span class="group-name">CCloud \u8D44\u6E90</span>
+        <span class="count">${repo?.resources.length ?? 0}</span>
+      </div>
+      ${open ? body : ""}
+    </div>`;
+}
 function renderSidebar() {
   const term = state.search.trim().toLowerCase();
+  const ccloudHtml = ccloudSectionHtml(term);
   const groups = /* @__PURE__ */ new Map();
   const ordered = [...state.connections].sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
@@ -23793,12 +23891,12 @@ function renderSidebar() {
         ${open ? connections.map((connection) => renderConnection(connection, term)).join("") : ""}
       </div>`);
   }
-  q("tree").innerHTML = html.length ? html.join("") : `
+  q("tree").innerHTML = ccloudHtml + (html.length ? html.join("") : `
     <div class="tree-empty">
       <div class="tree-empty-icon">\u25A4</div>
-      <div>\u5C1A\u65E0\u8FDE\u63A5</div>
+      <div>\u5C1A\u65E0\u672C\u5730\u8FDE\u63A5</div>
       <button class="mini-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
-    </div>`;
+    </div>`);
 }
 function tableDetailKey(connectionId, schema, table) {
   return `${connectionId}:${schema}:${table}`;
@@ -24064,11 +24162,12 @@ function renderConnection(connection, term) {
         <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
         ${treeIcon("connection", `node-icon conn-icon c-${connection.color || "accent"}`)}
         <span class="node-label">${esc(connection.name)}</span>
+        ${connection.engine === "ccloud" ? '<span class="badge ccloud">CCloud</span>' : ""}
         ${connection.pinned ? '<span class="badge pin">\u7F6E\u9876</span>' : ""}
         ${connection.readOnly ? '<span class="badge ro">\u53EA\u8BFB</span>' : ""}
         ${connection.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="\u5207\u6362\u7F6E\u9876">${connection.pinned ? "\u2605" : "\u2606"}</button>
-        <button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>
+        ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
       </div>
       ${open ? schemaRows : ""}
     </div>`;
@@ -24479,6 +24578,64 @@ function onClick(event) {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       applyLayout();
       break;
+    case "toggle-ccloud":
+      state.ccloudExpanded = !state.ccloudExpanded;
+      renderSidebar();
+      break;
+    case "ccloud-repo":
+      break;
+    case "ccloud-refresh": {
+      const repo = selectedCCloudRepo();
+      if (!repo) {
+        toast("\u8BF7\u5148\u9009\u62E9\u4E00\u4E2A\u672C\u5730\u4ED3\u5E93", "error");
+        break;
+      }
+      state.ccloudLoading = true;
+      renderSidebar();
+      void request("db.ccloud.refreshRepo", { repoPath: repo.path }).then((answer) => {
+        state.ccloudLoading = false;
+        if (!answer.ok) {
+          state.ccloudError = answer.error;
+          toast(answer.error, "error");
+          renderSidebar();
+          return;
+        }
+        state.ccloudRepos = answer.repos ?? [];
+        state.ccloudError = null;
+        toast("\u5DF2\u4ECE Git \u4ED3\u5E93\u5237\u65B0 .ccloud.yml", "info");
+        renderSidebar();
+      }).catch((error) => {
+        state.ccloudLoading = false;
+        state.ccloudError = message(error);
+        toast(message(error), "error");
+        renderSidebar();
+      });
+      break;
+    }
+    case "ccloud-connect": {
+      const repoPath = element.dataset.path ?? "";
+      const clusterId = Number(element.dataset.cluster);
+      const resourceId = Number(element.dataset.resource);
+      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId)) break;
+      void request("db.ccloud.connect", {
+        repoPath,
+        clusterId,
+        resourceId,
+        ...element.dataset.psd ? { psdcloudId: Number(element.dataset.psd) } : {},
+        resourceType: element.dataset.type ?? "MySQL",
+        name: element.dataset.name ?? "",
+        env: element.dataset.env ?? "",
+        production: element.dataset.production === "1"
+      }).then(async (answer) => {
+        if (!answer.ok) {
+          toast(answer.error, "error");
+          return;
+        }
+        toast(`\u5DF2\u8FDE\u63A5 ${answer.connection.name}\uFF08\u53EA\u8BFB\uFF09`, "info");
+        await loadConnections();
+      }).catch((error) => toast(message(error), "error"));
+      break;
+    }
     case "new-connection":
       state.dialog = { kind: "connection", draft: { ...DEFAULT_DRAFT } };
       renderDialog();
@@ -24850,6 +25007,11 @@ function onChange(event) {
   const element = event.target;
   if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return;
   const act = element.dataset.act;
+  if (act === "ccloud-repo") {
+    state.ccloudRepoPath = element.value;
+    renderSidebar();
+    return;
+  }
   if (act === "set-connection") {
     setConnection(element.value);
     return;

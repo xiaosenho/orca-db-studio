@@ -1,5 +1,76 @@
 // Shared contract for the DB Studio workbench <-> worker bridge.
-export type Engine = 'mysql' | 'postgres' | 'sqlite'
+export type Engine = 'mysql' | 'postgres' | 'sqlite' | 'ccloud'
+
+/** CCloud quick-query target resolved from a local repository's `.ccloud.yml`. */
+export type CCloudConnectionInfo = {
+  repoPath: string
+  clusterId: number
+  resourceId: number
+  psdcloudId?: number
+  resourceType: string
+  env?: string
+  repoName?: string
+}
+
+export type CCloudApp = {
+  appId?: string
+  appName?: string
+  clusterId?: number
+  envType?: string
+  envName?: string
+  displayName?: string
+  teamId?: string
+}
+
+export type CCloudCluster = {
+  id: number
+  name?: string
+}
+
+export type CCloudConfigResource = {
+  resourceType?: string
+  clusterId?: number
+  resourceId?: number
+  name?: string
+  identity?: string
+  masterHost?: string
+  psdcloudId?: number
+  teamId?: string
+  desc?: string
+}
+
+export type CCloudRepoConfig = {
+  version?: number
+  apps?: CCloudApp[]
+  clusters?: CCloudCluster[]
+  resources?: Record<string, CCloudConfigResource[]>
+}
+
+export type CCloudResourceCandidate = {
+  clusterId: number
+  resourceId: number
+  resourceType: string
+  name: string
+  masterHost: string
+  /** Normalized environment: pro / test / dev / unknown. */
+  env: string
+  /** Cluster name from `.ccloud.yml` clusters, when available. */
+  clusterName?: string
+  psdcloudId?: number
+  production: boolean
+  identity?: string
+  repoName?: string
+  repoPath?: string
+}
+
+export type CCloudRepo = {
+  path: string
+  name: string
+  /** True for the currently focused workspace's repository. */
+  focused?: boolean
+  config: CCloudRepoConfig
+  resources: CCloudResourceCandidate[]
+}
 
 /** Stored connection metadata. Passwords are NEVER part of this type. */
 export type ConnectionMeta = {
@@ -18,6 +89,8 @@ export type ConnectionMeta = {
   pinned?: boolean
   /** Extra guard: grid writes need an explicit acknowledgement. */
   production?: boolean
+  /** Set only for CCloud quick-query connections; never contains credentials. */
+  ccloud?: CCloudConnectionInfo
 }
 
 export type ConnectionInput = Omit<ConnectionMeta, 'id'>
@@ -259,6 +332,26 @@ declare module 'orca' {
     'db.pinnedDatabases.toggle': {
       input: { key: string }
       output: { keys: string[]; pinned: boolean }
+    }
+    'db.ccloud.repos': {
+      output: { repos: CCloudRepo[] }
+    }
+    'db.ccloud.connect': {
+      input: {
+        repoPath: string
+        clusterId: number
+        resourceId: number
+        psdcloudId?: number
+        resourceType: string
+        name: string
+        env?: string
+        production?: boolean
+      }
+      output: { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
+    }
+    'db.ccloud.refreshRepo': {
+      input: { repoPath: string }
+      output: { ok: true; repos: CCloudRepo[] } | { ok: false; error: string }
     }
   }
 

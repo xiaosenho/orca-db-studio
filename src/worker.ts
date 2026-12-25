@@ -4,10 +4,12 @@ import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
+import { deriveCCloudEnv, discoverCCloudRepos, readCCloudConfig, runCCloudCli } from './ccloud'
 import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
   ConnectionMeta,
+  CCloudRepo,
   DdlResponse,
   EditResponse,
   QueryHistoryEntry,
@@ -361,8 +363,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         } catch { /* best-effort */ }
       }
       return await pool.run(config, async (driver) => {
-        // A MySQL connection is bound to one database: show only the chosen database.
-        if (meta.engine === 'mysql' && meta.database) {
+        // MySQL and CCloud connections are bound to one database: show only that database.
+        if ((meta.engine === 'mysql' || meta.engine === 'ccloud') && meta.database) {
           const activeSchema = meta.database
           const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
           const objects = await objectsFor(meta, driver, activeSchema, true)
@@ -588,6 +590,92 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.set(PINNED_DATABASES_KEY, next)
     orca.panels.post('db.pinnedDatabases', { keys: next })
     return { keys: next, pinned }
+  })
+
+  orca.panels.handle('db.ccloud.repos', async (): Promise<{ repos: CCloudRepo[] }> => {
+    await migration
+    return { repos: await discoverCCloudRepos(orca.host) }
+  })
+
+  orca.panels.handle('db.ccloud.connect', async (input): Promise<
+    { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
+  > => {
+    await migration
+    try {
+      const repoPath = typeof input.repoPath === 'string' ? path.resolve(input.repoPath) : ''
+      const clusterId = Number(input.clusterId)
+      const resourceId = Number(input.resourceId)
+      const resourceType = typeof input.resourceType === 'string' ? input.resourceType.trim() : ''
+      if (!repoPath || !Number.isInteger(clusterId) || !Number.isInteger(resourceId) || !resourceType) {
+        return { ok: false, error: 'CCloud 资源信息不完整，请从仓库资源列表选择。' }
+      }
+      // Enrich with repo metadata when available; credentials always come from the local CLI.
+      let config = null
+      try { config = await readCCloudConfig(repoPath) } catch { /* use caller-supplied metadata */ }
+      const groups = config?.resources
+      const matched = groups && typeof groups === 'object'
+        ? Object.values(groups).flat().find((item) =>
+            Number(item?.clusterId) === clusterId && Number(item?.resourceId) === resourceId)
+        : undefined
+      const name = (typeof input.name === 'string' && input.name.trim())
+        ? input.name.trim()
+        : String(matched?.name ?? matched?.identity ?? `CCloud #${resourceId}`)
+      const derived = config ? deriveCCloudEnv(config, clusterId) : undefined
+      const env = typeof input.env === 'string' && input.env.trim()
+        ? input.env.trim()
+        : (derived?.env ?? 'unknown')
+      const production = input.production === true || derived?.production === true || env === 'pro'
+      const repoName = path.basename(repoPath)
+      const existing = (await store.list()).find((item) =>
+        item.engine === 'ccloud' && item.ccloud &&
+        path.resolve(item.ccloud.repoPath) === repoPath &&
+        item.ccloud.clusterId === clusterId &&
+        item.ccloud.resourceId === resourceId
+      )
+      const connection = {
+        engine: 'ccloud' as const,
+        name,
+        group: `CCloud · ${env}`,
+        color: production ? 'danger' : 'accent',
+        host: matched?.masterHost ? String(matched.masterHost) : undefined,
+        database: name,
+        readOnly: true,
+        production,
+        ccloud: {
+          repoPath,
+          clusterId,
+          resourceId,
+          ...(input.psdcloudId !== undefined && Number.isInteger(Number(input.psdcloudId))
+            ? { psdcloudId: Number(input.psdcloudId) }
+            : {}),
+          resourceType,
+          env,
+          repoName
+        }
+      }
+      const meta = await store.save({ id: existing?.id, connection }, randomUUID)
+      await store.setActive(meta.id)
+      await pool.evict(meta.id)
+      dropTableCache(meta.id)
+      changed(orca, await store.list(), meta.id)
+      return { ok: true, connection: meta }
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
+  })
+
+  orca.panels.handle('db.ccloud.refreshRepo', async (input): Promise<
+    { ok: true; repos: CCloudRepo[] } | { ok: false; error: string }
+  > => {
+    await migration
+    const repoPath = typeof input?.repoPath === 'string' ? path.resolve(input.repoPath) : ''
+    if (!repoPath) return { ok: false, error: '请选择一个本地仓库后再刷新。' }
+    try {
+      await runCCloudCli(['config', 'init'], repoPath)
+      return { ok: true, repos: await discoverCCloudRepos(orca.host) }
+    } catch (error) {
+      return { ok: false, error: safeError(error) }
+    }
   })
 }
 
