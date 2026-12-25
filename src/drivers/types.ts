@@ -1,4 +1,4 @@
-import type { FilterSpec, SchemaObjects, SortSpec, TableDetails, TableInfo } from '../protocol'
+import type { ColumnInfo, FilterSpec, SchemaObjects, SortSpec, TableDetails, TableInfo } from '../protocol'
 import type { RawQueryResult } from '../query'
 
 export type DriverConfig = import('../protocol').ConnectionMeta & { password?: string }
@@ -18,6 +18,8 @@ export interface DatabaseDriver {
   connect(config: DriverConfig): Promise<void>
   listSchemas(): Promise<string[]>
   listTables(schema: string): Promise<TableInfo[]>
+  /** Optional lazy column discovery for drivers whose listTables omits columns. */
+  describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
   /** Switches the session's default schema/database for unqualified queries. */
   useSchema(schema: string): Promise<void>
   /** Runs one SQL statement; `rowLimit` caps rows fetched (set truncated when more exist). */

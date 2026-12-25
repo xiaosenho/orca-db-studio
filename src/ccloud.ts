@@ -19,6 +19,25 @@ const execFileAsync = promisify(execFile)
 const CLI_TIMEOUT_MS = 60_000
 const CLI_MAX_BUFFER = 8 * 1024 * 1024
 const BACKEND_ROW_CAP = 1000
+const QUERY_SPACING_MS = 150
+
+/** Single-worker queue with spacing so quick queries never burst the CCloud API. */
+let queryQueue: Promise<void> = Promise.resolve()
+let lastQueryAt = 0
+
+function enqueueQuery<T>(run: () => Promise<T>): Promise<T> {
+  const queued = queryQueue.then(async () => {
+    const wait = QUERY_SPACING_MS - (Date.now() - lastQueryAt)
+    if (lastQueryAt && wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+    try {
+      return await run()
+    } finally {
+      lastQueryAt = Date.now()
+    }
+  })
+  queryQueue = queued.then(() => undefined, () => undefined)
+  return queued
+}
 
 /** SQL-capable resource types eligible for quick query. */
 export const CCLOUD_SQL_TYPES = new Set(['MySQL', 'EdgeMySQL', 'Oceanbase', 'PolarDB', 'PostgreSQL'])
@@ -150,13 +169,13 @@ export async function ccloudQuery(options: {
   sql: string
 }): Promise<CCloudQueryResult> {
   assertCCloudReadOnlyStatement(options.sql)
-  const stdout = await runCCloudCli([
+  const stdout = await enqueueQuery(() => runCCloudCli([
     'resource', 'query',
     '--cluster-id', String(options.clusterId),
     '--resource-id', String(options.resourceId),
     ...(options.psdcloudId ? ['--psdcloud-id', String(options.psdcloudId)] : []),
     '--raw-command', options.sql
-  ], options.repoPath)
+  ], options.repoPath))
   const parsed = parseCliJson(stdout) as { data?: { querySuccess?: unknown; message?: unknown; result?: unknown } } | null
   const data = parsed?.data
   if (!data || typeof data !== 'object') {

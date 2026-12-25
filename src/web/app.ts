@@ -7,7 +7,7 @@ import {
   toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
-  Cell, CCloudConfigResponse, CCloudResourceCandidate, ColumnInfo, ConnectionMeta, Engine,
+  Cell, CCloudConfigResponse, CCloudProject, CCloudResourceCandidate, ColumnInfo, ConnectionMeta, Engine,
   FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SortSpec,
   TableDetails, TableInfo, WorkbenchIntent, WorkbenchOpenIntent
 } from '../protocol'
@@ -23,6 +23,7 @@ type FormDraft = {
   username: string
   password: string
   sqlitePath: string
+  ccloudProject: string
   ccloudEnv: string
   ccloudResource: string
   readOnly: boolean
@@ -64,7 +65,7 @@ type TableTab = BaseTab & {
 type Tab = QueryTab | TableTab
 
 type Dialog =
-  | { kind: 'connection'; id?: string; draft: FormDraft; notice?: string; ccloudConfig?: CCloudConfigResponse; ccloudLoading?: boolean }
+  | { kind: 'connection'; id?: string; draft: FormDraft; notice?: string; ccloudConfig?: CCloudConfigResponse; ccloudProjects?: CCloudProject[]; ccloudLoading?: boolean }
   | { kind: 'history' }
   | { kind: 'ddl'; schema: string; table: string; text: string; loading: boolean }
   | { kind: 'export'; tabId: string; format: 'csv' | 'json' | 'sql' }
@@ -121,7 +122,7 @@ type WorkbenchFile = {
 const DEFAULT_DRAFT: FormDraft = {
   engine: 'sqlite', name: '', group: '', color: 'accent', host: 'localhost', port: '3306',
   database: '', username: '', password: '', sqlitePath: '',
-  ccloudEnv: 'auto', ccloudResource: '',
+  ccloudProject: '', ccloudEnv: 'auto', ccloudResource: '',
   readOnly: false, pinned: false, production: false
 }
 
@@ -239,6 +240,7 @@ function draftFrom(meta: ConnectionMeta): FormDraft {
     username: meta.username ?? '',
     password: '',
     sqlitePath: meta.sqlitePath ?? '',
+    ccloudProject: '',
     ccloudEnv: meta.ccloud?.env ?? 'auto',
     ccloudResource: meta.ccloud ? `${meta.ccloud.clusterId}:${meta.ccloud.resourceId}:${meta.ccloud.psdcloudId ?? ''}` : '',
     readOnly: meta.readOnly,
@@ -251,7 +253,7 @@ function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigRespon
   if (draft.engine === 'ccloud') {
     const env = ccloudEffectiveEnv(draft, ccloudConfig)
     const resource = ccloudSelectedResource(draft, ccloudConfig)
-    if (!ccloudConfig || !resource) throw new Error('请先在当前项目的 .ccloud.yml 中选择一个数据库')
+    if (!ccloudConfig || !resource) throw new Error('请先选择项目，并在其 .ccloud.yml 中选择一个数据库')
     return {
       engine: 'ccloud' as const,
       name: draft.name.trim() || resource.name,
@@ -697,11 +699,50 @@ async function loadPinnedDatabases(): Promise<void> {
   } catch { /* best-effort */ }
 }
 
+async function loadCCloudConfigForProject(
+  dialog: Extract<Dialog, { kind: 'connection' }>,
+  projectId: string
+): Promise<void> {
+  const project = dialog.ccloudProjects?.find((item) => item.id === projectId)
+  dialog.draft.ccloudProject = projectId
+  dialog.draft.ccloudEnv = 'auto'
+  dialog.draft.ccloudResource = ''
+  dialog.ccloudConfig = undefined
+  if (!project) {
+    dialog.ccloudLoading = false
+    renderDialog()
+    return
+  }
+  dialog.ccloudLoading = true
+  renderDialog()
+  try {
+    const config = await request('db.ccloud.config', { workspaceId: project.id, path: project.path })
+    if (state.dialog !== dialog || dialog.draft.ccloudProject !== projectId) return
+    dialog.ccloudConfig = config
+  } catch (error) {
+    if (state.dialog !== dialog || dialog.draft.ccloudProject !== projectId) return
+    dialog.ccloudConfig = { path: project.path, name: project.name, resources: [], envs: [], error: message(error) }
+  } finally {
+    if (state.dialog === dialog) {
+      dialog.ccloudLoading = false
+      renderDialog()
+    }
+  }
+}
+
 async function loadCCloudConfigForDialog(dialog: Extract<Dialog, { kind: 'connection' }>): Promise<void> {
   dialog.ccloudLoading = true
   renderDialog()
   try {
-    dialog.ccloudConfig = await request('db.ccloud.config', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
+    const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined
+    const answer = await request('db.ccloud.projects', scope)
+    if (state.dialog !== dialog) return
+    dialog.ccloudProjects = answer.projects
+    // Focused workspace is first; default to it only when it has `.ccloud.yml`.
+    const focused = frameWorkspaceId
+      ? answer.projects.find((item) => item.id === frameWorkspaceId)
+      : answer.projects[0]
+    await loadCCloudConfigForProject(dialog, focused?.id ?? '')
   } catch (error) {
     dialog.ccloudConfig = { path: '', name: '', resources: [], envs: [], error: message(error) }
   } finally {
@@ -1815,11 +1856,17 @@ function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): st
     <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? 'selected' : ''}>
       ${esc(item.name)}${item.masterHost ? ` · ${esc(item.masterHost)}` : ''}${item.production ? '（生产）' : ''}
     </option>`).join('')
-  const projectPath = config?.path || '未检测到打开的本地项目'
+  const projects = dialog.ccloudProjects ?? []
+  const projectOptions = [
+    '<option value="">请选择项目</option>',
+    ...projects.map((item) =>
+      `<option value="${attr(item.id)}" ${d.ccloudProject === item.id ? 'selected' : ''}>${esc(item.name)} · ${esc(item.path)}</option>`)
+  ].join('')
   return `
-    <label class="field"><span>当前项目路径（.ccloud.yml）</span>
-      <div class="field-static" title="${attr(projectPath)}">${esc(projectPath)}</div>
+    <label class="field"><span>项目</span>
+      <select data-field="ccloudProject" ${dialog.ccloudLoading ? 'disabled' : ''}>${projectOptions}</select>
     </label>
+    ${config?.path ? `<div class="field-note" title="${attr(config.path)}">项目路径：${esc(config.path)}</div>` : ''}
     <div class="field-row">
       <label class="field"><span>环境</span><select data-field="ccloudEnv">${envOptions}</select></label>
       <label class="field"><span>数据库</span><select data-field="ccloudResource" ${resources.length ? '' : 'disabled'}>
@@ -1830,7 +1877,7 @@ function ccloudDialogFields(dialog: Extract<Dialog, { kind: 'connection' }>): st
       <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? 'disabled' : ''}>
         ${dialog.ccloudLoading ? '读取中…' : '重新读取 / 初始化 .ccloud.yml'}
       </button>
-      <span class="field-note">仅读取当前打开项目，凭证来自本地 ccloud-cli</span>
+      <span class="field-note">仅读取所选项目，凭证来自本地 ccloud-cli</span>
     </div>
     ${d.ccloudEnv === 'auto' && config?.env ? `<div class="field-note">自动选择：${esc(CCLOUD_ENV_LABEL[config.env] ?? config.env)}</div>` : ''}
     ${config?.error ? `<div class="notice-bar bad">${esc(config.error)}</div>` : ''}
@@ -1947,19 +1994,30 @@ function onClick(event: MouseEvent): void {
     case 'ccloud-init': {
       if (state.dialog?.kind !== 'connection') break
       const dialog = state.dialog
+      const selected = dialog.ccloudProjects?.find((item) => item.id === dialog.draft.ccloudProject)
+      const target = {
+        ...(selected?.id || frameWorkspaceId ? { workspaceId: selected?.id || frameWorkspaceId } : {}),
+        ...(selected?.path ? { path: selected.path } : {})
+      }
       dialog.ccloudLoading = true
       dialog.ccloudConfig = undefined
       renderDialog()
-      void request('db.ccloud.init', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
-        .then((answer) => {
+      void request('db.ccloud.init', Object.keys(target).length ? target : undefined)
+        .then(async (answer) => {
           if (state.dialog !== dialog) return
           dialog.ccloudLoading = false
-          dialog.ccloudConfig = answer
-          dialog.draft.ccloudEnv = 'auto'
-          dialog.draft.ccloudResource = ''
           if (answer.error) toast(answer.error, 'error')
-          else toast('已初始化当前项目的 .ccloud.yml', 'success')
-          renderDialog()
+          else toast('已初始化 .ccloud.yml', 'success')
+          const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined
+          const projects = await request('db.ccloud.projects', scope)
+            .then((res) => res.projects)
+            .catch(() => dialog.ccloudProjects ?? [])
+          if (state.dialog !== dialog) return
+          dialog.ccloudProjects = projects
+          const match = projects.find((item) => item.id === selected?.id)
+            ?? projects.find((item) => item.path === answer.path)
+            ?? projects[0]
+          await loadCCloudConfigForProject(dialog, match?.id ?? '')
         })
         .catch((error) => {
           if (state.dialog !== dialog) return
@@ -2399,12 +2457,15 @@ function onChange(event: Event): void {
     if (field === 'engine') {
       dialog.draft.port = value === 'postgres' ? '5432' : '3306'
       if (value === 'ccloud') {
+        dialog.draft.ccloudProject = ''
         dialog.draft.ccloudEnv = 'auto'
         dialog.draft.ccloudResource = ''
         dialog.draft.readOnly = true
         void loadCCloudConfigForDialog(dialog)
       }
       renderDialog()
+    } else if (field === 'ccloudProject') {
+      void loadCCloudConfigForProject(dialog, String(value))
     } else if (field === 'ccloudEnv') {
       dialog.draft.ccloudResource = ''
       renderDialog()
@@ -2547,7 +2608,7 @@ async function saveConnection(dialog: Extract<Dialog, { kind: 'connection' }>): 
     if (!answer.ok) { dialog.notice = `保存失败：${answer.error}`; renderDialog(); return }
     state.dialog = null
     await loadConnections()
-    toast('连接已保存', 'success')
+    toast(answer.reused ? `已切换到已有连接：${answer.connection.name}` : '连接已保存', 'success')
   } catch (error) {
     dialog.notice = `保存失败：${message(error)}`
     renderDialog()

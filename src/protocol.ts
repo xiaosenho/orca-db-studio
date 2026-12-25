@@ -63,7 +63,10 @@ export type CCloudResourceCandidate = {
   repoPath?: string
 }
 
-/** Config of the single currently opened project, resolved on demand in the connection dialog. */
+/** Local project with a `.ccloud.yml`, listed only when the connection dialog selects CCloud CLI. */
+export type CCloudProject = { id: string; name: string; path: string }
+
+/** Config of the explicitly chosen project, resolved on demand in the connection dialog. */
 export type CCloudConfigResponse = {
   path: string
   name: string
@@ -260,7 +263,7 @@ declare module 'orca' {
     }
     'db.connections.save': {
       input: { connection: ConnectionInput; id?: string; password?: string; clearPassword?: boolean }
-      output: { ok: true; connection: ConnectionMeta } | { ok: false; error: string }
+      output: { ok: true; connection: ConnectionMeta; reused?: boolean } | { ok: false; error: string }
     }
     'db.connections.delete': {
       input: { id: string }
@@ -336,12 +339,16 @@ declare module 'orca' {
       input: { key: string }
       output: { keys: string[]; pinned: boolean }
     }
-    'db.ccloud.config': {
+    'db.ccloud.projects': {
       input: { workspaceId?: string } | undefined
+      output: { projects: CCloudProject[] }
+    }
+    'db.ccloud.config': {
+      input: { workspaceId?: string; path?: string } | undefined
       output: CCloudConfigResponse
     }
     'db.ccloud.init': {
-      input: { workspaceId?: string } | undefined
+      input: { workspaceId?: string; path?: string } | undefined
       output: CCloudConfigResponse
     }
   }

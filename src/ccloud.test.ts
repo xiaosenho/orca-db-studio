@@ -1,10 +1,11 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   assertCCloudReadOnlyStatement,
   ccloudEnvs,
+  ccloudQuery,
   deriveCCloudEnv,
   mapCCloudConfig,
   parseAsciiTable,
@@ -326,5 +327,307 @@ test('db.ccloud.config reads only the opened project, returns auto test env and 
     await worker.deactivate()
     rmSync(dir, { recursive: true, force: true })
     rmSync(otherDir, { recursive: true, force: true })
+  }
+})
+
+type CliCall = { args: string[]; cwd: string; at: number }
+
+/** Installs a fake `ccloud-cli` via HOME so tests never touch the real CLI or its config. */
+function installFakeCCloudCli(logPath: string, config: CCloudRepoConfig): () => void {
+  const home = mkdtempSync(path.join(tmpdir(), 'db-studio-cli-home-'))
+  const binDir = path.join(home, '.local', 'bin')
+  mkdirSync(binDir, { recursive: true })
+  const script = path.join(binDir, 'ccloud-cli')
+  const lines = [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs');",
+    'const args = process.argv.slice(2);',
+    "fs.appendFileSync(process.env.CCLOUD_CLI_LOG, JSON.stringify({ args, cwd: process.cwd(), at: Date.now() }) + '\\n');",
+    `const config = ${JSON.stringify(config)};`,
+    'const ascii = (headers, rows) => {',
+    "  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => String(r[i] ?? '').length)));",
+    "  const sep = '+' + widths.map((w) => '-'.repeat(w + 2)).join('+') + '+';",
+    "  const line = (cells) => '|' + cells.map((c, i) => ' ' + String(c ?? '').padEnd(widths[i], ' ') + ' ').join('|') + '|';",
+    "  return [sep, line(headers), sep, ...rows.map(line), sep].join('\\n');",
+    '};',
+    "if (args[0] === 'config' && args[1] === 'show') { process.stdout.write(JSON.stringify(config)); process.exit(0); }",
+    "if (args[0] === 'resource' && args[1] === 'query') {",
+    "  const idx = args.indexOf('--raw-command');",
+    "  const sql = idx >= 0 ? args[idx + 1] : '';",
+    '  let result;',
+    "  if (/^SHOW (FULL )?TABLES/i.test(sql)) result = ascii(['Tables_in_demo'], [['t_a'], ['t_b'], ['t_fail']]);",
+    "  else if (/^DESCRIBE /i.test(sql)) {",
+    "    if (/t_fail/.test(sql)) { process.stdout.write(JSON.stringify({ data: { querySuccess: false, message: 'describe failed' } })); process.exit(0); }",
+    "    result = ascii(['Field', 'Type', 'Null', 'Key', 'Default', 'Extra'], [['id', 'bigint', 'NO', 'PRI', 'NULL', ''], ['name', 'varchar(64)', 'YES', '', '', '']]);",
+    "  } else if (/^SELECT 1/i.test(sql)) result = ascii(['1'], [['1']]);",
+    "  else result = ascii(['id', 'name'], [['1', 'Ada']]);",
+    "  process.stdout.write(JSON.stringify({ data: { querySuccess: true, result } }));",
+    '  process.exit(0);',
+    '}',
+    "process.stderr.write('unexpected cli args: ' + args.join(' '));",
+    'process.exit(1);',
+    ''
+  ]
+  writeFileSync(script, lines.join('\n'), 'utf8')
+  chmodSync(script, 0o755)
+  const prevHome = process.env.HOME
+  const prevLog = process.env.CCLOUD_CLI_LOG
+  process.env.HOME = home
+  process.env.CCLOUD_CLI_LOG = logPath
+  return () => {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevLog === undefined) delete process.env.CCLOUD_CLI_LOG
+    else process.env.CCLOUD_CLI_LOG = prevLog
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
+function cliCalls(logPath: string): CliCall[] {
+  let text = ''
+  try { text = readFileSync(logPath, 'utf8').trim() } catch { return [] }
+  return text ? text.split('\n').map((line) => JSON.parse(line) as CliCall) : []
+}
+
+function callSql(call: CliCall): string {
+  const idx = call.args.indexOf('--raw-command')
+  return idx >= 0 ? call.args[idx + 1] ?? '' : ''
+}
+
+function ccloudConnectionInput(repoPath: string, overrides: Record<string, unknown> = {}) {
+  return {
+    engine: 'ccloud' as const,
+    name: 'demo_fat',
+    color: 'accent',
+    readOnly: true,
+    host: 'fat.mysql',
+    database: 'demo',
+    ccloud: {
+      repoPath,
+      clusterId: 51,
+      resourceId: 4400,
+      resourceType: 'PolarDB',
+      env: 'test',
+      repoName: 'demo'
+    },
+    ...overrides
+  }
+}
+
+test('resolveOpenedProject never falls back to local[0] when context is empty or unmatched', async () => {
+  const main = await loadBundle()
+  const wrongDir = mkdtempSync(path.join(tmpdir(), 'db-studio-wrong-'))
+  const focusedDir = mkdtempSync(path.join(tmpdir(), 'db-studio-focused-'))
+  writeFileSync(path.join(wrongDir, '.ccloud.yml'), 'version: 1\n', 'utf8')
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'missing-ws', branch: 'main', displayName: 'missing', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-wrong', kind: 'worktree', name: 'encloud-cbank', path: wrongDir, branch: 'main', hostId: 'local' },
+          { id: 'ws-focused', kind: 'worktree', name: 'focused', path: focusedDir, branch: 'main', hostId: null }
+        ]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const unmatched = await worker.request('db.ccloud.config', undefined)
+    assert.equal(unmatched.path, '')
+    assert.match(unmatched.error ?? '', /未找到当前打开的本地项目/)
+    assert.deepEqual(unmatched.resources, [])
+
+    host.respond('workspace.readContext', { workspaceId: '', branch: 'main', displayName: '', terminals: [] })
+    const empty = await worker.request('db.ccloud.config', {})
+    assert.equal(empty.path, '')
+    assert.match(empty.error ?? '', /未找到当前打开的本地项目/)
+
+    const projects = await worker.request('db.ccloud.projects', undefined)
+    assert.deepEqual(projects.projects.map((item) => item.id), ['ws-wrong'])
+    assert.equal(projects.projects[0].path, path.resolve(wrongDir))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    rmSync(wrongDir, { recursive: true, force: true })
+    rmSync(focusedDir, { recursive: true, force: true })
+  }
+})
+
+test('db.ccloud.projects lists focused project first with .ccloud.yml and db.ccloud.config loads the chosen path only', async () => {
+  const main = await loadBundle()
+  const focusDir = mkdtempSync(path.join(tmpdir(), 'db-studio-focus-'))
+  const otherDir = mkdtempSync(path.join(tmpdir(), 'db-studio-other-'))
+  const emptyDir = mkdtempSync(path.join(tmpdir(), 'db-studio-empty-'))
+  const outsideDir = mkdtempSync(path.join(tmpdir(), 'db-studio-outside-'))
+  writeCCloudYaml(focusDir, ['fat', 'pro'])
+  writeCCloudYaml(otherDir, ['dev', 'pro'])
+  writeCCloudYaml(outsideDir, ['fat', 'pro'])
+  const logPath = path.join(focusDir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-focus', branch: 'main', displayName: 'focus', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-other', kind: 'worktree', name: 'other', path: otherDir, branch: 'main', hostId: null },
+          { id: 'ws-focus', kind: 'worktree', name: 'focus', path: focusDir, branch: 'main', hostId: 'local' },
+          { id: 'ws-empty', kind: 'worktree', name: 'empty', path: emptyDir, branch: 'main', hostId: 'local' },
+          { id: 'ws-remote', kind: 'worktree', name: 'remote', path: '/tmp/remote', branch: 'main', hostId: 'ssh:srv' }
+        ]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const projects = await worker.request('db.ccloud.projects', { workspaceId: 'ws-focus' })
+    assert.deepEqual(projects.projects.map((item) => item.id), ['ws-focus', 'ws-other'])
+    assert.equal(projects.projects[0].path, path.resolve(focusDir))
+    assert.equal(projects.projects[1].name, 'other')
+    // Listing projects checks `.ccloud.yml` via fs.access only: no CLI config reads.
+    assert.deepEqual(cliCalls(logPath), [])
+
+    const chosen = await worker.request('db.ccloud.config', { workspaceId: 'ws-other', path: otherDir })
+    assert.equal(chosen.path, path.resolve(otherDir))
+    assert.equal(chosen.name, 'other')
+    assert.equal(chosen.env, 'test') // sampleConfig has a fat/test resource; auto never picks pro
+    assert.equal(chosen.envs.includes('pro'), true)
+    assert.equal(chosen.resources.filter((item) => item.env === chosen.env).length, 1)
+    const calls = cliCalls(logPath)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].args, ['config', 'show'])
+    assert.equal(calls[0].cwd, realpathSync(otherDir))
+
+    // Explicit path outside workspace.list still resolves with its basename.
+    const byPath = await worker.request('db.ccloud.config', { path: outsideDir })
+    assert.equal(byPath.name, path.basename(outsideDir))
+    assert.equal(cliCalls(logPath).length, 2)
+    assert.equal(cliCalls(logPath)[1].cwd, realpathSync(outsideDir))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(focusDir, { recursive: true, force: true })
+    rmSync(otherDir, { recursive: true, force: true })
+    rmSync(emptyDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('db.connections.save reuses an existing CCloud connection without duplicates or a CLI ping', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-dedupe-'))
+  writeCCloudYaml(dir, ['fat', 'pro'])
+  const logPath = path.join(dir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  try {
+    const first = await worker.request('db.connections.save', { connection: ccloudConnectionInput(dir) })
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    assert.equal(first.reused, undefined)
+    assert.equal(cliCalls(logPath).length, 1)
+    assert.equal(callSql(cliCalls(logPath)[0]), 'SELECT 1')
+
+    const second = await worker.request('db.connections.save', {
+      connection: ccloudConnectionInput(`${dir}/.`, { name: 'renamed-demo' })
+    })
+    assert.equal(second.ok, true)
+    if (!second.ok) return
+    assert.equal(second.reused, true)
+    assert.equal(second.connection.id, first.connection.id)
+    assert.equal(cliCalls(logPath).length, 1) // no SELECT 1 ping on reuse
+
+    const list = await worker.request('db.connections.list')
+    assert.equal(list.connections.length, 1)
+    assert.equal(list.activeId, first.connection.id)
+    assert.equal(worker.posts.length, 2)
+    assert.equal(worker.posts[1].event, 'db.changed')
+
+    const different = await worker.request('db.connections.save', {
+      connection: ccloudConnectionInput(dir, { ccloud: { ...ccloudConnectionInput(dir).ccloud, resourceId: 4401 } })
+    })
+    assert.equal(different.ok, true)
+    if (different.ok) assert.equal(different.reused, undefined)
+    assert.equal((await worker.request('db.connections.list')).connections.length, 2)
+    assert.equal(cliCalls(logPath).length, 2)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CCloud schema load lists tables without DESCRIBE and db.table describes only the clicked table', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-lazy-'))
+  writeCCloudYaml(dir, ['fat', 'pro'])
+  const logPath = path.join(dir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('db.connections.save', {
+      connection: ccloudConnectionInput(dir, { database: 'demo' })
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const before = cliCalls(logPath).length // includes the initial SELECT 1 ping
+
+    const schema = await worker.request('db.schema')
+    assert.equal(schema.ok, true)
+    if (!schema.ok) return
+    assert.deepEqual(schema.tables.map((item) => item.name), ['t_a', 't_b', 't_fail'])
+    assert.equal(schema.tables.every((item) => item.columns.length === 0), true)
+    const schemaCalls = cliCalls(logPath).slice(before).map(callSql)
+    assert.equal(schemaCalls.some((call) => /^DESCRIBE/.test(call)), false)
+    assert.equal(schemaCalls.some((call) => /^SHOW (FULL )?TABLES/.test(call)), true)
+
+    const first = await worker.request('db.table', { schema: 'demo', table: 't_a', limit: 10 })
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    assert.deepEqual(first.result.columnTypes, ['bigint', 'varchar(64)'])
+    const describeCalls = () => cliCalls(logPath).map(callSql).filter((call) => /^DESCRIBE/.test(call))
+    assert.deepEqual(describeCalls(), ['DESCRIBE `demo`.`t_a`'])
+
+    // Second click reuses the cached columns; no extra DESCRIBE call.
+    const again = await worker.request('db.table', { schema: 'demo', table: 't_a', limit: 10 })
+    assert.equal(again.ok, true)
+    assert.deepEqual(describeCalls(), ['DESCRIBE `demo`.`t_a`'])
+
+    // Failed DESCRIBE for another table is best-effort: data still loads.
+    const failedDescribe = await worker.request('db.table', { schema: 'demo', table: 't_fail', limit: 10 })
+    assert.equal(failedDescribe.ok, true)
+    if (failedDescribe.ok) assert.equal(failedDescribe.result.columnTypes?.length ?? 0, 0)
+
+    const other = await worker.request('db.table', { schema: 'demo', table: 't_b', limit: 10 })
+    assert.equal(other.ok, true)
+    assert.equal(describeCalls().length, 3) // t_a, t_fail, t_b; one each
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ccloudQuery serializes CLI invocations with spacing to avoid bursts', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-queue-'))
+  const logPath = path.join(dir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  try {
+    await Promise.all([1, 2, 3].map((n) => ccloudQuery({
+      repoPath: dir, clusterId: 51, resourceId: 4400, sql: `SELECT ${n}`
+    })))
+    const calls = cliCalls(logPath)
+    assert.equal(calls.length, 3)
+    assert.ok(calls[1].at - calls[0].at >= 120, `gap ${calls[1].at - calls[0].at}ms`)
+    assert.ok(calls[2].at - calls[1].at >= 120, `gap ${calls[2].at - calls[1].at}ms`)
+  } finally {
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

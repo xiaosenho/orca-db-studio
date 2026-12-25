@@ -13,23 +13,6 @@ import type { RawQueryResult } from '../query'
 import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys'])
-const MAX_DESCRIBE_TABLES = 60
-const DESCRIBE_CONCURRENCY = 6
-
-async function mapWithConcurrency<T>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<void>
-): Promise<void> {
-  let cursor = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const item = items[cursor++]
-      await fn(item)
-    }
-  })
-  await Promise.all(workers)
-}
 
 function resultColumn(result: CCloudQueryResult, names: string[]): number {
   return result.columns.findIndex((column) => names.includes(column.toLowerCase()))
@@ -120,15 +103,12 @@ export class CCloudDriver implements DatabaseDriver {
         kind: hasType && /view/i.test(String(rows[index][1] ?? '')) ? 'view' as const : 'table' as const,
         columns: []
       }))
-    const described = tables.slice(0, MAX_DESCRIBE_TABLES)
-    await mapWithConcurrency(described, DESCRIBE_CONCURRENCY, async (table) => {
-      try {
-        table.columns = await this.describeColumns(target, table.name)
-      } catch {
-        // Metadata unavailable for this table; browsing still works via SELECT *.
-      }
-    })
+    // Column discovery is lazy: only the clicked table is described, on demand (see db.table).
     return tables
+  }
+
+  async describeTable(schema: string, table: string): Promise<ColumnInfo[]> {
+    return this.describeColumns(schema || this.currentSchema, table)
   }
 
   private async describeColumns(schema: string, table: string): Promise<ColumnInfo[]> {
