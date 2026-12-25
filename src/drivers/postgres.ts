@@ -35,7 +35,10 @@ export class PostgresDriver implements DatabaseDriver {
     })
     await client.connect()
     this.client = client
-    if (this.readOnly) await client.query('BEGIN TRANSACTION READ ONLY')
+    // Session-level read-only default: avoids long-running transactions, error poisoning, and stale snapshots.
+    if (this.readOnly) {
+      await client.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY')
+    }
   }
 
   async useSchema(schema: string): Promise<void> {
@@ -87,7 +90,7 @@ export class PostgresDriver implements DatabaseDriver {
         table = {
           schema,
           name: row.table_name,
-          kind: row.table_type === 'VIEW' ? 'view' : 'table',
+          kind: String(row.table_type ?? '').toUpperCase().includes('VIEW') ? 'view' : 'table',
           columns: []
         }
         tables.set(row.table_name, table)
@@ -107,20 +110,34 @@ export class PostgresDriver implements DatabaseDriver {
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {
+    if (options.signal?.aborted) throw new QueryError('查询已取消。')
     const client = this.requireClient()
-    const text = boundedSql(sql, options.rowLimit + 1)
-    const result = await client.query({ text, rowMode: 'array' })
-    const columns = (result.fields ?? []).map((field) => field.name)
-    if (columns.length === 0) {
-      return { kind: 'write', columns: [], rows: [], rowsAffected: result.rowCount ?? 0 }
+    const text = boundedSql(sql, options.rowLimit + 1, 'postgres')
+    const onAbort = () => {
+      // Ending the connection releases any stalled backend query; DriverPool evicts terminated connections.
+      void this.close()
     }
-    const all = result.rows as unknown[][]
-    const truncated = all.length > options.rowLimit
-    return {
-      kind: 'rows',
-      columns,
-      rows: truncated ? all.slice(0, options.rowLimit) : all,
-      truncated
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      const result = await client.query({ text, rowMode: 'array' })
+      if (options.signal?.aborted) throw new QueryError('查询已取消。')
+      const columns = (result.fields ?? []).map((field) => field.name)
+      if (columns.length === 0) {
+        return { kind: 'write', columns: [], rows: [], rowsAffected: result.rowCount ?? 0 }
+      }
+      const all = result.rows as unknown[][]
+      const truncated = all.length > options.rowLimit
+      return {
+        kind: 'rows',
+        columns,
+        rows: truncated ? all.slice(0, options.rowLimit) : all,
+        truncated
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw new QueryError('查询已取消。')
+      throw error
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
     }
   }
 
@@ -252,9 +269,6 @@ export class PostgresDriver implements DatabaseDriver {
     const client = this.client
     this.client = null
     if (!client) return
-    try {
-      if (this.readOnly) await client.query('ROLLBACK')
-    } catch { /* transaction already ended */ }
     try { await client.end() } catch { /* already ended */ }
   }
 

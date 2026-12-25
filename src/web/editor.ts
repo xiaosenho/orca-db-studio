@@ -30,35 +30,44 @@ export type OrcaTypography = {
 const FALLBACK_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
 const FALLBACK_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace'
 
+let lastTypography: Partial<OrcaTypography> | null = null
+let typographyWatched = false
+
 function setVar(root: HTMLElement, name: string, value: string): void {
   if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
 }
 
-/** Mirrors Orca's theme font stacks and editor typography (zoom included) into CSS variables. */
+/**
+ * Mirrors Orca's theme font stacks and editor typography (zoom included) into CSS variables.
+ * Preserves the last fetched OrcaTypography when called without arguments (e.g. on light/dark toggle)
+ * so `--db-font-mono` is never ping-ponged back and forth.
+ */
 export function applyOrcaTypography(typography?: Partial<OrcaTypography> | null): void {
+  if (typography) lastTypography = typography
+  const effective = typography ?? lastTypography
   const root = document.documentElement
   const computed = getComputedStyle(root)
   const sans = computed.getPropertyValue('--orca-font-sans').trim()
   const mono = computed.getPropertyValue('--orca-font-mono').trim()
-  const family = typography?.cssFontFamily?.trim() || typography?.fontFamily?.trim()
+  const family = effective?.cssFontFamily?.trim() || effective?.fontFamily?.trim()
   setVar(root, '--db-font-sans', sans || FALLBACK_SANS)
   setVar(root, '--db-font-mono', family || mono || FALLBACK_MONO)
-  if (!typography) return
+  if (!effective) return
 
-  const size = Number(typography.fontSize)
+  const size = Number(effective.fontSize)
   if (Number.isFinite(size) && size >= 8 && size <= 32) {
     const px = `${size}px`
     setVar(root, '--db-font-size', px)
     setVar(root, '--db-editor-font-size', px)
   }
   if (family) setVar(root, '--db-editor-font-family', family)
-  if (typography.fontWeight) setVar(root, '--db-editor-font-weight', typography.fontWeight)
-  const lineHeight = Number(typography.lineHeight)
+  if (effective.fontWeight) setVar(root, '--db-editor-font-weight', effective.fontWeight)
+  const lineHeight = Number(effective.lineHeight)
   if (Number.isFinite(lineHeight) && lineHeight > 0) {
     setVar(root, '--db-editor-line-height', lineHeight > 5 ? `${lineHeight}px` : String(lineHeight))
   }
-  if (typeof typography.fontLigatures === 'boolean') {
-    setVar(root, '--db-editor-font-ligatures', typography.fontLigatures ? 'normal' : 'none')
+  if (typeof effective.fontLigatures === 'boolean') {
+    setVar(root, '--db-editor-font-ligatures', effective.fontLigatures ? 'normal' : 'none')
   }
 }
 
@@ -73,32 +82,31 @@ export async function syncOrcaTypography(): Promise<void> {
   applyOrcaTypography()
 }
 
-/** Keeps the UI and SQL editor in sync with Orca's font and theme changes. */
+/**
+ * Keeps the UI and SQL editor in sync with Orca's font and theme changes.
+ * Never observes `html.style` mutations to trigger IPC, eliminating any chance of a rate-limit loop.
+ */
 export function watchOrcaTypography(onChange?: () => void): void {
-  const notify = () => {
-    applyOrcaTypography()
-    onChange?.()
-  }
-  void syncOrcaTypography().then(notify)
-  if (typeof orca !== 'undefined' && orca.host?.has?.('events.subscribe')) {
-    void orca.host.call('events.subscribe', { event: 'editor.typography.changed' }).then(() => {
+  if (typographyWatched) return
+  typographyWatched = true
+  void syncOrcaTypography().then(() => onChange?.())
+  if (typeof orca !== 'undefined' && typeof orca.on === 'function') {
+    try {
       orca.on('editor.typography.changed', (info) => {
         applyOrcaTypography(info)
         onChange?.()
       })
-    }).catch(() => { /* older hosts only emit theme */ })
+    } catch { /* older hosts only emit theme */ }
   }
   const html = document.documentElement
-  let last = `${html.className}|${html.getAttribute('style') ?? ''}`
-  let applying = false
+  let lastClass = html.className
   new MutationObserver(() => {
-    if (applying) return
-    const next = `${html.className}|${html.getAttribute('style') ?? ''}`
-    if (next === last) return
-    last = next
-    applying = true
-    try { void syncOrcaTypography().then(notify) } finally { applying = false }
-  }).observe(html, { attributes: true, attributeFilter: ['class', 'style'] })
+    const nextClass = html.className
+    if (nextClass === lastClass) return
+    lastClass = nextClass
+    applyOrcaTypography()
+    onChange?.()
+  }).observe(html, { attributes: true, attributeFilter: ['class'] })
 }
 
 const dark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
@@ -151,7 +159,10 @@ const highlight = HighlightStyle.define([
   { tag: tags.variableName, color: 'var(--orca-foreground)' }
 ])
 
-function dialect(engine: Engine) {
+function dialect(engine: Engine, ccloudResourceType?: string) {
+  if (engine === 'ccloud') {
+    return (ccloudResourceType ?? '').toLowerCase() === 'postgresql' ? PostgreSQL : MySQL
+  }
   if (engine === 'mysql') return MySQL
   if (engine === 'postgres') return PostgreSQL
   return SQLite
@@ -162,7 +173,7 @@ export type EditorHandle = {
   getSql(): string
   setSql(value: string): void
   getSelection(): { from: number; to: number }
-  setContext(engine: Engine, schema: Record<string, string[]>): void
+  setContext(engine: Engine, schema: Record<string, string[]>, ccloudResourceType?: string): void
   focus(): void
   destroy(): void
 }
@@ -174,7 +185,8 @@ export function createEditor(
   engine: Engine,
   onChange: (sql: string) => void,
   onRun: () => void,
-  initialSchema: Record<string, string[]> = {}
+  initialSchema: Record<string, string[]> = {},
+  ccloudResourceType?: string
 ): EditorHandle {
   const language = new Compartment()
   const view = new EditorView({
@@ -193,7 +205,7 @@ export function createEditor(
         indentOnInput(),
         autocompletion(),
         syntaxHighlighting(highlight),
-        language.of(sql({ dialect: dialect(engine), upperCaseKeywords: true, schema: initialSchema })),
+        language.of(sql({ dialect: dialect(engine, ccloudResourceType), upperCaseKeywords: true, schema: initialSchema })),
         EditorView.lineWrapping,
         theme,
         Prec.highest(keymap.of([
@@ -217,9 +229,9 @@ export function createEditor(
       from: view.state.selection.main.from,
       to: view.state.selection.main.to
     }),
-    setContext: (nextEngine: Engine, schema: Record<string, string[]>) => {
+    setContext: (nextEngine: Engine, schema: Record<string, string[]>, nextResourceType?: string) => {
       view.dispatch({
-        effects: language.reconfigure(sql({ dialect: dialect(nextEngine), upperCaseKeywords: true, schema }))
+        effects: language.reconfigure(sql({ dialect: dialect(nextEngine, nextResourceType), upperCaseKeywords: true, schema }))
       })
     },
     focus: () => view.focus(),

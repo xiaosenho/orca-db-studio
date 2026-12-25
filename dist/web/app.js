@@ -22428,32 +22428,36 @@ var PLSQL = /* @__PURE__ */ SQLDialect.define({
 // src/web/editor.ts
 var FALLBACK_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 var FALLBACK_MONO = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+var lastTypography = null;
+var typographyWatched = false;
 function setVar(root, name2, value) {
   if (root.style.getPropertyValue(name2) !== value) root.style.setProperty(name2, value);
 }
 function applyOrcaTypography(typography) {
+  if (typography) lastTypography = typography;
+  const effective = typography ?? lastTypography;
   const root = document.documentElement;
   const computed = getComputedStyle(root);
   const sans = computed.getPropertyValue("--orca-font-sans").trim();
   const mono = computed.getPropertyValue("--orca-font-mono").trim();
-  const family = typography?.cssFontFamily?.trim() || typography?.fontFamily?.trim();
+  const family = effective?.cssFontFamily?.trim() || effective?.fontFamily?.trim();
   setVar(root, "--db-font-sans", sans || FALLBACK_SANS);
   setVar(root, "--db-font-mono", family || mono || FALLBACK_MONO);
-  if (!typography) return;
-  const size = Number(typography.fontSize);
+  if (!effective) return;
+  const size = Number(effective.fontSize);
   if (Number.isFinite(size) && size >= 8 && size <= 32) {
     const px = `${size}px`;
     setVar(root, "--db-font-size", px);
     setVar(root, "--db-editor-font-size", px);
   }
   if (family) setVar(root, "--db-editor-font-family", family);
-  if (typography.fontWeight) setVar(root, "--db-editor-font-weight", typography.fontWeight);
-  const lineHeight = Number(typography.lineHeight);
+  if (effective.fontWeight) setVar(root, "--db-editor-font-weight", effective.fontWeight);
+  const lineHeight = Number(effective.lineHeight);
   if (Number.isFinite(lineHeight) && lineHeight > 0) {
     setVar(root, "--db-editor-line-height", lineHeight > 5 ? `${lineHeight}px` : String(lineHeight));
   }
-  if (typeof typography.fontLigatures === "boolean") {
-    setVar(root, "--db-editor-font-ligatures", typography.fontLigatures ? "normal" : "none");
+  if (typeof effective.fontLigatures === "boolean") {
+    setVar(root, "--db-editor-font-ligatures", effective.fontLigatures ? "normal" : "none");
   }
 }
 async function syncOrcaTypography() {
@@ -22468,35 +22472,27 @@ async function syncOrcaTypography() {
   applyOrcaTypography();
 }
 function watchOrcaTypography(onChange2) {
-  const notify = () => {
-    applyOrcaTypography();
-    onChange2?.();
-  };
-  void syncOrcaTypography().then(notify);
-  if (typeof orca !== "undefined" && orca.host?.has?.("events.subscribe")) {
-    void orca.host.call("events.subscribe", { event: "editor.typography.changed" }).then(() => {
+  if (typographyWatched) return;
+  typographyWatched = true;
+  void syncOrcaTypography().then(() => onChange2?.());
+  if (typeof orca !== "undefined" && typeof orca.on === "function") {
+    try {
       orca.on("editor.typography.changed", (info) => {
         applyOrcaTypography(info);
         onChange2?.();
       });
-    }).catch(() => {
-    });
+    } catch {
+    }
   }
   const html = document.documentElement;
-  let last2 = `${html.className}|${html.getAttribute("style") ?? ""}`;
-  let applying = false;
+  let lastClass = html.className;
   new MutationObserver(() => {
-    if (applying) return;
-    const next = `${html.className}|${html.getAttribute("style") ?? ""}`;
-    if (next === last2) return;
-    last2 = next;
-    applying = true;
-    try {
-      void syncOrcaTypography().then(notify);
-    } finally {
-      applying = false;
-    }
-  }).observe(html, { attributes: true, attributeFilter: ["class", "style"] });
+    const nextClass = html.className;
+    if (nextClass === lastClass) return;
+    lastClass = nextClass;
+    applyOrcaTypography();
+    onChange2?.();
+  }).observe(html, { attributes: true, attributeFilter: ["class"] });
 }
 var dark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
 var theme2 = EditorView.theme({
@@ -22545,12 +22541,15 @@ var highlight = HighlightStyle.define([
   { tag: tags.typeName, color: "var(--db-type)" },
   { tag: tags.variableName, color: "var(--orca-foreground)" }
 ]);
-function dialect2(engine) {
+function dialect2(engine, ccloudResourceType) {
+  if (engine === "ccloud") {
+    return (ccloudResourceType ?? "").toLowerCase() === "postgresql" ? PostgreSQL : MySQL;
+  }
   if (engine === "mysql") return MySQL;
   if (engine === "postgres") return PostgreSQL;
   return SQLite;
 }
-function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchema = {}) {
+function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchema = {}, ccloudResourceType) {
   const language2 = new Compartment();
   const view = new EditorView({
     parent,
@@ -22568,7 +22567,7 @@ function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchem
         indentOnInput(),
         autocompletion(),
         syntaxHighlighting(highlight),
-        language2.of(sql({ dialect: dialect2(engine), upperCaseKeywords: true, schema: initialSchema })),
+        language2.of(sql({ dialect: dialect2(engine, ccloudResourceType), upperCaseKeywords: true, schema: initialSchema })),
         EditorView.lineWrapping,
         theme2,
         Prec.highest(keymap.of([
@@ -22595,9 +22594,9 @@ function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchem
       from: view.state.selection.main.from,
       to: view.state.selection.main.to
     }),
-    setContext: (nextEngine, schema) => {
+    setContext: (nextEngine, schema, nextResourceType) => {
       view.dispatch({
-        effects: language2.reconfigure(sql({ dialect: dialect2(nextEngine), upperCaseKeywords: true, schema }))
+        effects: language2.reconfigure(sql({ dialect: dialect2(nextEngine, nextResourceType), upperCaseKeywords: true, schema }))
       });
     },
     focus: () => view.focus(),
@@ -22641,27 +22640,61 @@ function ccloudNormalize(text) {
   return text.toLowerCase().replace(/seewo[\s_-]*/g, "").replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
 }
 function ccloudTokens(text) {
-  return text.toLowerCase().replace(/seewo[\s_-]*/g, " ").split(/[^a-z0-9\u4e00-\u9fff]+/u).filter((token) => token.length >= (/[\u4e00-\u9fff]/.test(token) ? 2 : 3) && !CCLOUD_STOP_TOKENS.has(token));
+  return text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().replace(/seewo[\s_-]*/g, " ").split(/[^a-z0-9\u4e00-\u9fff]+/u).filter((token) => token.length >= (/[\u4e00-\u9fff]/.test(token) ? 2 : 3) && !CCLOUD_STOP_TOKENS.has(token));
 }
 function rankCCloudResources(resources, projectName, appNames = [], filter = "") {
   const tokens2 = [...new Set([projectName, ...appNames].flatMap(ccloudTokens))];
   const query = filter.trim().toLowerCase();
   return resources.map((item, index) => {
-    const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ""}`);
+    const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ""} ${item.desc ?? ""}`);
     const score2 = tokens2.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0);
     return { item, index, related: score2 > 0, score: score2 };
-  }).filter(({ item }) => !query || [item.name, item.identity ?? "", item.masterHost ?? ""].some((field) => field.toLowerCase().includes(query))).sort((a, b) => b.score - a.score || a.index - b.index).map(({ item, related }) => ({ item, related }));
+  }).filter(({ item }) => !query || [item.name, item.identity ?? "", item.masterHost ?? "", item.desc ?? ""].some((field) => field.toLowerCase().includes(query))).sort((a, b) => b.score - a.score || a.index - b.index).map(({ item, related }) => ({ item, related }));
 }
-function ccloudRankedForEnv(config2, env, projectName, appNames, filter = "") {
-  const group = config2?.environments?.find((item) => item.env === env);
-  const ranked = group ? [...group.projectDatabases, ...group.otherResources] : rankCCloudResources((config2?.resources ?? []).filter((item) => item.env === env), projectName, appNames).map(({ item, related }, index) => ({ item, related, score: -index }));
+function matchesCCloudEnvFilter(entry, envFilter) {
+  if (!envFilter || envFilter === "all") return true;
+  if (envFilter === "non-pro") return !entry.item.production && entry.item.env !== "pro";
+  return entry.item.env === envFilter;
+}
+function matchesCCloudSearch(entry, query) {
+  if (!query) return true;
+  const { item, reasons } = entry;
+  return [item.name, item.identity ?? "", item.masterHost ?? "", item.desc ?? "", item.env, ...reasons ?? []].some((field) => field.toLowerCase().includes(query));
+}
+function ccloudTieredResources(config2, envFilter, projectName = "", appNames = [], filter = "") {
+  if (!config2) return { recommended: [], others: [], totalInEnv: 0 };
+  const resolvedEnv = envFilter === "auto" ? config2.env ?? "non-pro" : envFilter;
   const query = filter.trim().toLowerCase();
-  if (!query) return ranked;
-  return ranked.filter(({ item }) => [item.name, item.identity ?? "", item.masterHost ?? ""].some((field) => field.toLowerCase().includes(query)));
+  let allRecommended = [];
+  let allOthers = [];
+  if (config2.recommended || config2.others) {
+    allRecommended = (config2.recommended ?? []).filter((e) => matchesCCloudEnvFilter(e, resolvedEnv));
+    allOthers = (config2.others ?? []).filter((e) => matchesCCloudEnvFilter(e, resolvedEnv));
+  } else if (config2.environments?.length) {
+    const groups = config2.environments.filter(
+      (g) => resolvedEnv === "all" ? true : resolvedEnv === "non-pro" ? g.env !== "pro" : g.env === resolvedEnv
+    );
+    allRecommended = groups.flatMap((g) => g.projectDatabases);
+    allOthers = groups.flatMap((g) => g.otherResources);
+  } else {
+    const base2 = (config2.resources ?? []).filter(
+      (item) => resolvedEnv === "all" ? true : resolvedEnv === "non-pro" ? !item.production && item.env !== "pro" : item.env === resolvedEnv
+    );
+    const ranked = rankCCloudResources(base2, projectName, appNames).map(({ item, related }, index) => ({ item, related, score: -index }));
+    allRecommended = ranked.filter((e) => e.related);
+    allOthers = ranked.filter((e) => !e.related);
+  }
+  const totalInEnv = allRecommended.length + allOthers.length;
+  return {
+    recommended: allRecommended.filter((e) => matchesCCloudSearch(e, query)),
+    others: allOthers.filter((e) => matchesCCloudSearch(e, query)),
+    totalInEnv
+  };
 }
 function ccloudProjectHint(project) {
   const branches = project.branches?.length ? project.branches : project.branch ? [project.branch] : [];
-  return `${branches.length ? ` [${branches.join(", ")}]` : ""} \xB7 ${project.path}`;
+  const errTag = project.error ? " [\u914D\u7F6E\u89E3\u6790\u5931\u8D25]" : "";
+  return `${branches.length ? ` [${branches.join(", ")}]` : ""}${errTag} \xB7 ${project.path}`;
 }
 function parseFilter(input, column) {
   const text = input.trim();
@@ -22788,6 +22821,18 @@ function matches(value, filter) {
       return true;
   }
 }
+var NUMERIC_TEXT = /^-?\d+(?:\.\d+)?$/;
+function toComparableNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (NUMERIC_TEXT.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
 function shapeResult(result, sort, filters) {
   const index = new Map(result.columns.map((column, i) => [column, i]));
   let rows = result.rows.filter((row) => filters.every((filter) => {
@@ -22805,7 +22850,9 @@ function shapeResult(result, sort, filters) {
         if (left === null && right !== null) order = -1;
         else if (left !== null && right === null) order = 1;
         else if (left !== right) {
-          order = typeof left === "number" && typeof right === "number" ? left - right : String(left).localeCompare(String(right));
+          const leftNum = toComparableNumber(left);
+          const rightNum = toComparableNumber(right);
+          order = leftNum !== null && rightNum !== null ? leftNum - rightNum : String(left).localeCompare(String(right));
         }
         if (order) return spec.dir === "desc" ? -order : order;
       }
@@ -22871,6 +22918,7 @@ function parseJsonRows(text) {
 }
 
 // src/web/app.ts
+var EMPTY_OBJECTS = { procedures: [], functions: [], triggers: [], events: [] };
 var DEFAULT_DRAFT = {
   engine: "sqlite",
   name: "",
@@ -22883,7 +22931,7 @@ var DEFAULT_DRAFT = {
   password: "",
   sqlitePath: "",
   ccloudProject: "",
-  ccloudEnv: "auto",
+  ccloudEnv: "non-pro",
   ccloudDbFilter: "",
   ccloudResource: "",
   readOnly: false,
@@ -22894,9 +22942,7 @@ var state = {
   connections: [],
   activeId: null,
   rowLimit: 200,
-  schemas: [],
-  activeSchema: "",
-  tables: [],
+  schemasByConn: {},
   tabs: [],
   activeTabId: null,
   history: [],
@@ -22910,7 +22956,6 @@ var state = {
   bootLoading: null,
   editorMode: false,
   selectedTable: null,
-  objects: { procedures: [], functions: [], triggers: [], events: [] },
   tableDetails: {},
   tableDetailsLoading: /* @__PURE__ */ new Set(),
   tableDetailsErrors: {},
@@ -22920,12 +22965,26 @@ var IS_NAVIGATOR = globalThis.__DB_MODE__ === "navigator";
 var editors = /* @__PURE__ */ new Map();
 var persist = null;
 var pendingWorkbench = null;
+var pendingWorkbenchWorkspaceId = "";
 var saveTimer = 0;
 var confirmAction = null;
 var uiReady = false;
 var frameWorkspaceId = "";
 var lastIntentId = "";
+var workspaceSwitchTimer = 0;
+var workspaceLoadToken = 0;
+var schemaLoadTokens = /* @__PURE__ */ new Map();
 var queuedIntents = [];
+function emptySchemaState() {
+  return { schemas: [], activeSchema: "", tables: [], objects: { ...EMPTY_OBJECTS }, loading: false };
+}
+function schemaStateFor(connectionId) {
+  if (!connectionId) return emptySchemaState();
+  return state.schemasByConn[connectionId] ?? emptySchemaState();
+}
+function activeSchemaState() {
+  return schemaStateFor(state.activeId);
+}
 function q(id) {
   const element = document.getElementById(id);
   if (!element) throw new Error(`Missing element #${id}`);
@@ -22977,23 +23036,21 @@ function intentLoadingLabel(intent) {
   return "\u6B63\u5728\u521D\u59CB\u5316\u5DE5\u4F5C\u53F0\u2026";
 }
 function ccloudResourceKey(item) {
-  return `${item.clusterId}:${item.resourceId}:${item.psdcloudId ?? ""}`;
+  return `${item.clusterId}:${item.resourceId}:${item.psdcloudId ?? ""}:${item.resourceType}`;
 }
-function ccloudEffectiveEnv(draft, config2) {
-  return draft.ccloudEnv === "auto" ? config2?.env ?? "unknown" : draft.ccloudEnv;
-}
-function ccloudResourcesForEnv(draft, config2) {
-  return ccloudRankedForEnv(
+function ccloudTieredForDraft(draft, config2) {
+  return ccloudTieredResources(
     config2,
-    ccloudEffectiveEnv(draft, config2),
+    draft.ccloudEnv || "non-pro",
     config2?.name ?? "",
     config2?.appNames ?? [],
     draft.ccloudDbFilter
   );
 }
 function ccloudSelectedResource(draft, config2) {
-  const candidates = ccloudResourcesForEnv(draft, config2);
-  return candidates.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item ?? candidates.find((entry) => entry.related && !entry.item.production)?.item ?? candidates[0]?.item ?? null;
+  const { recommended, others } = ccloudTieredForDraft(draft, config2);
+  const all = [...recommended, ...others];
+  return all.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item ?? recommended.find((entry) => !entry.item.production)?.item ?? all.find((entry) => !entry.item.production)?.item ?? all[0]?.item ?? null;
 }
 function draftFrom(meta2) {
   return {
@@ -23008,9 +23065,9 @@ function draftFrom(meta2) {
     password: "",
     sqlitePath: meta2.sqlitePath ?? "",
     ccloudProject: "",
-    ccloudEnv: meta2.ccloud?.env ?? "auto",
+    ccloudEnv: meta2.ccloud?.env ?? "non-pro",
     ccloudDbFilter: "",
-    ccloudResource: meta2.ccloud ? `${meta2.ccloud.clusterId}:${meta2.ccloud.resourceId}:${meta2.ccloud.psdcloudId ?? ""}` : "",
+    ccloudResource: meta2.ccloud ? `${meta2.ccloud.clusterId}:${meta2.ccloud.resourceId}:${meta2.ccloud.psdcloudId ?? ""}:${meta2.ccloud.resourceType}` : "",
     readOnly: meta2.readOnly,
     pinned: meta2.pinned === true,
     production: meta2.production === true
@@ -23018,16 +23075,16 @@ function draftFrom(meta2) {
 }
 function buildConnectionInput(draft, ccloudConfig = null) {
   if (draft.engine === "ccloud") {
-    const env = ccloudEffectiveEnv(draft, ccloudConfig);
     const resource = ccloudSelectedResource(draft, ccloudConfig);
     if (!ccloudConfig || !resource) throw new Error("\u8BF7\u5148\u9009\u62E9\u9879\u76EE\uFF0C\u5E76\u5728\u5176 .ccloud.yml \u4E2D\u9009\u62E9\u4E00\u4E2A\u6570\u636E\u5E93");
+    const env = resource.env || "unknown";
     return {
       engine: "ccloud",
       name: draft.name.trim() || resource.name,
-      color: env === "pro" && draft.color === "accent" ? "danger" : draft.color,
+      color: (resource.production || env === "pro") && draft.color === "accent" ? "danger" : draft.color,
       readOnly: true,
       pinned: draft.pinned,
-      production: env === "pro",
+      production: Boolean(resource.production || env === "pro"),
       ...draft.group.trim() ? { group: draft.group } : { group: `CCloud \xB7 ${env}` },
       host: resource.masterHost,
       database: resource.name,
@@ -23073,6 +23130,25 @@ function workbenchFile() {
 function persistNow() {
   if (persist) persist(workbenchFile());
 }
+async function flushWorkbenchSave(workspaceIdOverride) {
+  if (saveTimer) {
+    window.clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+  if (IS_NAVIGATOR || !persist) return;
+  const targetWs = workspaceIdOverride || pendingWorkbenchWorkspaceId || frameWorkspaceId;
+  const snapshot = pendingWorkbench ?? (uiReady && state.tabs.length > 0 ? workbenchFile() : null);
+  pendingWorkbench = null;
+  pendingWorkbenchWorkspaceId = "";
+  if (!snapshot) return;
+  try {
+    await request("db.workbench.save", {
+      file: snapshot,
+      ...targetWs ? { workspaceId: targetWs } : {}
+    });
+  } catch {
+  }
+}
 async function readWorkspaceId() {
   try {
     const context = await orca.host.call("workspace.readContext", void 0);
@@ -23081,33 +23157,71 @@ async function readWorkspaceId() {
   }
   return "";
 }
-async function refreshForWorkspace() {
-  const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0;
+function scheduleWorkspaceSwitch(nextId) {
+  if (!nextId || nextId === frameWorkspaceId) return;
+  if (workspaceSwitchTimer) window.clearTimeout(workspaceSwitchTimer);
+  workspaceSwitchTimer = window.setTimeout(() => {
+    workspaceSwitchTimer = 0;
+    void switchWorkspace(nextId);
+  }, 100);
+}
+async function switchWorkspace(nextId) {
+  if (!nextId || nextId === frameWorkspaceId) return;
+  const prevWorkspaceId = frameWorkspaceId;
+  if (!IS_NAVIGATOR && uiReady) {
+    await flushWorkbenchSave(prevWorkspaceId);
+  }
+  frameWorkspaceId = nextId;
+  const token = ++workspaceLoadToken;
+  const scope = { workspaceId: nextId };
   try {
     const snapshot = await request("db.workspace.state", scope);
+    if (token !== workspaceLoadToken) return;
     state.connections = snapshot.connections;
-    state.activeId = snapshot.activeId;
+    const targetConn = snapshot.workspaceActiveConnectionId && snapshot.connections.some((c) => c.id === snapshot.workspaceActiveConnectionId) ? snapshot.workspaceActiveConnectionId : snapshot.activeId;
+    const connectionChanged = targetConn !== state.activeId;
+    state.activeId = targetConn;
     await loadPinnedDatabases();
-    if (uiReady) void loadSchema();
+    if (token !== workspaceLoadToken) return;
+    if (uiReady && state.activeId && (connectionChanged || !state.schemasByConn[state.activeId]?.schemas.length)) {
+      void loadSchemaForConnection(state.activeId);
+    }
     const dialog = state.dialog;
     if (dialog?.kind === "connection" && dialog.draft.engine === "ccloud") {
       dialog.ccloudProjects = snapshot.ccloudProjects;
-      const selected = dialog.ccloudProjects.find((item) => item.id === dialog.draft.ccloudProject);
-      const focusedProject = !dialog.draft.ccloudProject || selected?.id === frameWorkspaceId || Boolean(snapshot.ccloudConfig.path) && selected?.path === snapshot.ccloudConfig.path;
-      if (focusedProject) {
-        const nextId = defaultCCloudProjectId(frameWorkspaceId, snapshot.ccloudProjects);
-        dialog.draft.ccloudProject = nextId;
-        dialog.draft.ccloudEnv = nextId ? "auto" : "";
+      if (!dialog.userPickedProject) {
+        const defaultId = defaultCCloudProjectId(nextId, snapshot.ccloudProjects);
+        dialog.draft.ccloudProject = defaultId;
+        dialog.draft.ccloudEnv = "non-pro";
         dialog.draft.ccloudDbFilter = "";
         dialog.draft.ccloudResource = "";
-        dialog.ccloudConfig = nextId ? snapshot.ccloudConfig : void 0;
+        dialog.ccloudConfig = defaultId ? snapshot.ccloudConfig : void 0;
+        dialog.workspaceNotice = void 0;
+      } else if (snapshot.ccloudConfig.path) {
+        const nextProject = snapshot.ccloudProjects.find((p) => p.id === nextId || p.path === snapshot.ccloudConfig.path);
+        if (nextProject && nextProject.id !== dialog.draft.ccloudProject) {
+          dialog.workspaceNotice = { workspaceId: nextProject.id, name: nextProject.name, path: nextProject.path };
+        } else {
+          dialog.workspaceNotice = void 0;
+        }
       }
     }
     if (!IS_NAVIGATOR && uiReady && persist) {
       try {
         const answer = await request("db.workbench.load", scope);
+        if (token !== workspaceLoadToken) return;
         applyWorkbenchFile(answer.file ? normalizeWorkbench(answer.file) : emptyFile());
+        if (state.tabs.length === 0) newQuery();
+        else {
+          for (const tab of state.tabs) {
+            if (tab.kind === "table") void loadTable(tab, tab.offset);
+            else if (tab.connectionId) void loadQueryTabContext(tab, tab.schema || void 0);
+          }
+        }
       } catch {
+        if (token !== workspaceLoadToken) return;
+        applyWorkbenchFile(emptyFile());
+        newQuery();
       }
     }
     renderAll();
@@ -23131,8 +23245,17 @@ async function boot() {
   });
   orca.plugin.on("db.changed", ({ connections, activeId }) => {
     state.connections = connections;
+    const activeChanged = activeId !== state.activeId;
     state.activeId = activeId;
-    if (uiReady) void loadSchema();
+    const ids = new Set(connections.map((c) => c.id));
+    for (const key of Object.keys(state.schemasByConn)) {
+      if (!ids.has(key)) delete state.schemasByConn[key];
+    }
+    if (uiReady && activeId && (activeChanged || !state.schemasByConn[activeId]?.schemas.length)) {
+      void loadSchemaForConnection(activeId);
+    } else if (uiReady) {
+      renderAll();
+    }
   });
   orca.plugin.on("db.pinnedDatabases", ({ keys }) => {
     state.pinnedDatabases = new Set(keys);
@@ -23140,10 +23263,15 @@ async function boot() {
   });
   orca.plugin.on("db.workspaceChanged", (event) => {
     const nextId = event.workspaceId ?? "";
-    if (!nextId || nextId === frameWorkspaceId) return;
-    frameWorkspaceId = nextId;
-    void refreshForWorkspace();
+    if (nextId) scheduleWorkspaceSwitch(nextId);
   });
+  try {
+    orca.on("workspace.changed", (payload) => {
+      const nextId = payload?.context?.workspaceId ?? "";
+      if (nextId) scheduleWorkspaceSwitch(nextId);
+    });
+  } catch {
+  }
   orca.plugin.on("db.openIntent", (intent) => {
     if (IS_NAVIGATOR || !intent?.id) return;
     if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return;
@@ -23161,6 +23289,7 @@ async function boot() {
     state.bootLoading = null;
     await loadPinnedDatabases();
     await loadConnections();
+    uiReady = true;
     renderAll();
     return;
   }
@@ -23196,27 +23325,35 @@ async function boot() {
   const initialFile = savedFile ?? emptyFile();
   persist = (value) => {
     pendingWorkbench = value;
+    pendingWorkbenchWorkspaceId = frameWorkspaceId;
     if (saveTimer) window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
+      saveTimer = 0;
       const next = pendingWorkbench;
+      const ws = pendingWorkbenchWorkspaceId;
       pendingWorkbench = null;
-      if (next) void request("db.workbench.save", { file: next, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).catch(() => {
-      });
+      pendingWorkbenchWorkspaceId = "";
+      if (next) {
+        void request("db.workbench.save", {
+          file: next,
+          ...ws ? { workspaceId: ws } : {}
+        }).catch(() => {
+        });
+      }
     }, 250);
   };
   applyWorkbenchFile(initialFile);
   for (const tab of state.tabs) {
     if (tab.kind === "table") void loadTable(tab, tab.offset);
-    else if (!tab.tables?.length || tab.connectionId !== state.activeId || tab.schema !== state.activeSchema) {
-      void loadQueryTabContext(tab, tab.schema || state.activeSchema);
+    else if (tab.connectionId) {
+      const connSchema = schemaStateFor(tab.connectionId);
+      if (!tab.tables?.length || tab.schema !== connSchema.activeSchema) {
+        void loadQueryTabContext(tab, tab.schema || connSchema.activeSchema || void 0);
+      }
     }
   }
   window.addEventListener("pagehide", () => {
-    if (!pendingWorkbench) return;
-    const file = pendingWorkbench;
-    pendingWorkbench = null;
-    void request("db.workbench.save", { file, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).catch(() => {
-    });
+    void flushWorkbenchSave();
   });
   uiReady = true;
   try {
@@ -23234,7 +23371,7 @@ async function boot() {
   renderAll();
 }
 function openInWorkbench(intent) {
-  request("db.openWorkbench", { intent }).then((answer) => {
+  request("db.openWorkbench", { intent, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).then((answer) => {
     if (!answer.ok) toast(answer.error, "error");
   }).catch((error) => toast(message(error), "error"));
 }
@@ -23256,7 +23393,7 @@ async function handleOpenIntent(intent) {
   }
   if (intent.connectionId && intent.connectionId !== state.activeId) {
     state.activeId = intent.connectionId;
-    await request("db.connections.active", { id: intent.connectionId });
+    await request("db.connections.active", { id: intent.connectionId, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
     await loadConnections();
   }
   if (intent.kind === "query") {
@@ -23279,23 +23416,18 @@ async function loadIntentTable(tab) {
   try {
     if (tab.connectionId && tab.connectionId !== state.activeId) {
       state.activeId = tab.connectionId;
-      await request("db.connections.active", { id: tab.connectionId });
+      await request("db.connections.active", { id: tab.connectionId, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
       await loadConnections();
     }
-    const info = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
-    if (!info) {
-      const answer = await request("db.schema", { connectionId: tab.connectionId, schema: tab.schema });
-      if (!answer.ok) throw new Error(answer.error);
-      state.schemas = answer.schemas;
-      state.activeSchema = answer.activeSchema;
-      state.tables = answer.tables;
-      state.objects = answer.objects ?? { procedures: [], functions: [], triggers: [], events: [] };
-      state.tableDetails = {};
-      state.tableDetailsLoading = /* @__PURE__ */ new Set();
-      state.tableDetailsErrors = {};
-      renderSidebar();
-      const next = state.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
-      if (next) tab.columns = next.columns;
+    const connId = tab.connectionId ?? state.activeId;
+    if (connId) {
+      const connSchema = schemaStateFor(connId);
+      const info = connSchema.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
+      if (!info) {
+        await loadSchemaForConnection(connId, tab.schema);
+        const next = schemaStateFor(connId).tables.find((item) => item.schema === tab.schema && item.name === tab.table);
+        if (next) tab.columns = next.columns;
+      }
     }
     await loadTable(tab, tab.offset);
   } catch (error) {
@@ -23340,10 +23472,12 @@ function applyWorkbenchFile(file) {
   for (const handle of editors.values()) handle.destroy();
   editors.clear();
   state.tabs = file.tabs.map((saved) => {
+    const connId = saved.connectionId ?? state.activeId;
+    const connSchema = schemaStateFor(connId);
     const base2 = {
       id: saved.id,
       title: saved.title,
-      connectionId: saved.connectionId ?? state.activeId,
+      connectionId: connId,
       result: null,
       error: null,
       sort: saved.sort ?? [],
@@ -23353,13 +23487,21 @@ function applyWorkbenchFile(file) {
       selected: null
     };
     if (saved.kind === "query") {
-      const schema2 = saved.schema ?? state.activeSchema ?? "";
-      const tables = schema2 && schema2 === state.activeSchema ? [...state.tables] : [];
-      return { ...base2, kind: "query", sql: saved.sql ?? "SELECT 1;", schema: schema2, schemas: [...state.schemas], tables };
+      const schema2 = saved.schema ?? connSchema.activeSchema ?? "";
+      const tables = schema2 && schema2 === connSchema.activeSchema ? [...connSchema.tables] : [];
+      return {
+        ...base2,
+        kind: "query",
+        sql: saved.sql ?? "SELECT 1;",
+        schema: schema2,
+        schemas: [...connSchema.schemas],
+        tables,
+        rawResult: null
+      };
     }
     const schema = saved.schema ?? "";
     const table = saved.table ?? "";
-    const info = state.tables.find((item) => item.schema === schema && item.name === table);
+    const info = connSchema.tables.find((item) => item.schema === schema && item.name === table);
     return {
       ...base2,
       kind: "table",
@@ -23367,6 +23509,7 @@ function applyWorkbenchFile(file) {
       table,
       columns: info?.columns ?? [],
       offset: 0,
+      offsetStack: [],
       pageSize: 100,
       drafts: /* @__PURE__ */ new Map(),
       deleted: /* @__PURE__ */ new Set(),
@@ -23384,72 +23527,124 @@ async function loadConnections(schema) {
     state.connections = list.connections;
     state.rowLimit = list.rowLimit;
     const activeId = list.activeId && list.connections.some((item) => item.id === list.activeId) ? list.activeId : list.connections[0]?.id ?? null;
-    if (activeId !== state.activeId) {
-      state.activeId = activeId;
-      await request("db.connections.active", { id: activeId });
+    state.activeId = activeId;
+    if (activeId !== list.activeId) {
+      await request("db.connections.active", { id: activeId, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
     }
-    await loadSchema(schema);
+    if (activeId) {
+      await loadSchemaForConnection(activeId, schema);
+    } else {
+      state.busy = false;
+      renderAll();
+    }
   } catch (error) {
     toast(message(error), "error");
     state.busy = false;
     renderToolbar();
   }
 }
-async function loadSchema(schema) {
-  if (!state.activeId) {
-    state.schemas = [];
-    state.activeSchema = "";
-    state.tables = [];
+async function loadSchemaForConnection(connectionId, schema) {
+  if (!connectionId) {
     state.busy = false;
     renderAll();
     return;
   }
-  state.busy = true;
-  renderToolbar();
+  const token = (schemaLoadTokens.get(connectionId) ?? 0) + 1;
+  schemaLoadTokens.set(connectionId, token);
+  const existing = state.schemasByConn[connectionId] ?? emptySchemaState();
+  state.schemasByConn[connectionId] = { ...existing, loading: true, error: void 0 };
+  if (connectionId === state.activeId) {
+    state.busy = true;
+    renderToolbar();
+  }
+  renderSidebar();
   try {
-    const answer = await request("db.schema", schema === void 0 ? { connectionId: state.activeId } : { connectionId: state.activeId, schema });
+    const answer = await request("db.schema", schema === void 0 ? { connectionId } : { connectionId, schema });
+    if (schemaLoadTokens.get(connectionId) !== token) return;
     if (!answer.ok) {
+      state.schemasByConn[connectionId] = { ...existing, loading: false, error: answer.error };
       toast(answer.error, "error");
-      state.busy = false;
+      if (connectionId === state.activeId) state.busy = false;
       renderAll();
       return;
     }
-    state.schemas = answer.schemas;
-    state.activeSchema = answer.activeSchema;
-    state.tables = answer.tables;
-    state.objects = answer.objects ?? { procedures: [], functions: [], triggers: [], events: [] };
-    state.tableDetails = {};
-    state.tableDetailsLoading = /* @__PURE__ */ new Set();
-    state.tableDetailsErrors = {};
-    if (state.connections.length) {
-      const active = state.connections.find((connection) => connection.id === state.activeId) ?? state.connections[0];
-      const schemaKey = `s:${active.id}:${answer.activeSchema}`;
-      state.expanded.add(`g:${active.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
-      state.expanded.add(`c:${active.id}`);
-      state.expanded.add(schemaKey);
-      const tableCount = answer.tables.filter((table) => table.kind === "table").length;
-      const viewCount = answer.tables.filter((table) => table.kind === "view").length;
-      if (tableCount <= 50) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:tables`);
-      if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${active.id}:${answer.activeSchema}:views`);
+    state.schemasByConn[connectionId] = {
+      schemas: answer.schemas,
+      activeSchema: answer.activeSchema,
+      tables: answer.tables,
+      objects: answer.objects ?? { ...EMPTY_OBJECTS },
+      loading: false
+    };
+    for (const k of Object.keys(state.tableDetails)) {
+      if (k.startsWith(`${connectionId}:`)) delete state.tableDetails[k];
     }
-    state.busy = false;
+    for (const k of Object.keys(state.tableDetailsErrors)) {
+      if (k.startsWith(`${connectionId}:`)) delete state.tableDetailsErrors[k];
+    }
+    const conn = state.connections.find((c) => c.id === connectionId);
+    if (conn) {
+      state.expanded.add(`g:${conn.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
+      state.expanded.add(`c:${conn.id}`);
+      if (answer.activeSchema) {
+        state.expanded.add(`s:${conn.id}:${answer.activeSchema}`);
+        const tableCount = answer.tables.filter((table) => table.kind === "table").length;
+        const viewCount = answer.tables.filter((table) => table.kind === "view").length;
+        if (tableCount <= 50) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:tables`);
+        if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:views`);
+      }
+    }
+    if (connectionId === state.activeId) state.busy = false;
     for (const tab of state.tabs) {
+      if (tab.connectionId !== connectionId) continue;
       if (tab.kind === "query") {
-        tab.schemas = [...state.schemas];
-        if (!tab.schema) tab.schema = state.activeSchema;
-        if (tab.schema === state.activeSchema && !tab.tables?.length) tab.tables = [...state.tables];
-        else if (tab.schema === state.activeSchema) tab.tables = [...state.tables];
+        tab.schemas = [...answer.schemas];
+        if (!tab.schema) tab.schema = answer.activeSchema;
+        if (tab.schema === answer.activeSchema) {
+          tab.tables = [...answer.tables];
+          const handle = editors.get(tab.id);
+          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType);
+        }
       } else {
-        const info = state.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
-        if (info) tab.columns = info.columns;
-        await loadTable(tab, tab.offset);
+        const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
+        if (info && info.columns.length) tab.columns = info.columns;
+        if (connectionId === state.activeId) void loadTable(tab, tab.offset);
       }
     }
     renderAll();
   } catch (error) {
+    if (schemaLoadTokens.get(connectionId) !== token) return;
+    state.schemasByConn[connectionId] = { ...existing, loading: false, error: message(error) };
     toast(message(error), "error");
-    state.busy = false;
+    if (connectionId === state.activeId) state.busy = false;
     renderAll();
+  }
+}
+function syncDiscoveredColumns(connectionId, schema, table, columns) {
+  if (!connectionId || !columns.length) return;
+  const entry = state.schemasByConn[connectionId];
+  if (entry) {
+    let changed = false;
+    entry.tables = entry.tables.map((t2) => {
+      if (t2.schema === schema && t2.name === table) {
+        changed = true;
+        return { ...t2, columns };
+      }
+      return t2;
+    });
+    if (changed) renderSidebar();
+  }
+  const conn = state.connections.find((c) => c.id === connectionId);
+  for (const tab of state.tabs) {
+    if (tab.connectionId !== connectionId) continue;
+    if (tab.kind === "query" && (!tab.schema || tab.schema === schema)) {
+      const idx = tab.tables.findIndex((t2) => t2.name === table);
+      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns };
+      else tab.tables.push({ schema, name: table, kind: "table", columns });
+      const handle = editors.get(tab.id);
+      if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables), conn.ccloud?.resourceType);
+    } else if (tab.kind === "table" && tab.schema === schema && tab.table === table) {
+      tab.columns = columns;
+    }
   }
 }
 async function loadPinnedDatabases() {
@@ -23459,10 +23654,12 @@ async function loadPinnedDatabases() {
   } catch {
   }
 }
-async function loadCCloudConfigForProject(dialog, projectId) {
+async function loadCCloudConfigForProject(dialog, projectId, refresh = false) {
+  const token = (dialog.configLoadToken ?? 0) + 1;
+  dialog.configLoadToken = token;
   const project = dialog.ccloudProjects?.find((item) => item.id === projectId);
   dialog.draft.ccloudProject = projectId;
-  dialog.draft.ccloudEnv = projectId ? "auto" : "";
+  dialog.draft.ccloudEnv = "non-pro";
   dialog.draft.ccloudDbFilter = "";
   dialog.draft.ccloudResource = "";
   dialog.ccloudConfig = void 0;
@@ -23474,33 +23671,34 @@ async function loadCCloudConfigForProject(dialog, projectId) {
   dialog.ccloudLoading = true;
   renderDialog();
   try {
-    const config2 = await request("db.ccloud.config", { workspaceId: project.id, path: project.path });
-    if (state.dialog !== dialog || dialog.draft.ccloudProject !== projectId) return;
+    const config2 = await request("db.ccloud.config", { workspaceId: project.id, path: project.path, ...refresh ? { refresh: true } : {} });
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return;
     dialog.ccloudConfig = config2;
   } catch (error) {
-    if (state.dialog !== dialog || dialog.draft.ccloudProject !== projectId) return;
+    if (state.dialog !== dialog || dialog.configLoadToken !== token || dialog.draft.ccloudProject !== projectId) return;
     dialog.ccloudConfig = { path: project.path, name: project.name, resources: [], envs: [], error: message(error) };
   } finally {
-    if (state.dialog === dialog) {
+    if (state.dialog === dialog && dialog.configLoadToken === token) {
       dialog.ccloudLoading = false;
       renderDialog();
     }
   }
 }
-async function loadCCloudConfigForDialog(dialog) {
+async function loadCCloudConfigForDialog(dialog, refresh = false) {
   dialog.ccloudLoading = true;
   renderDialog();
   try {
-    const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0;
-    const answer = await request("db.ccloud.projects", scope);
+    const scope = { ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}, ...refresh ? { refresh: true } : {} };
+    const answer = await request("db.ccloud.projects", Object.keys(scope).length ? scope : void 0);
     if (state.dialog !== dialog) return;
     dialog.ccloudProjects = answer.projects;
-    await loadCCloudConfigForProject(dialog, defaultCCloudProjectId(frameWorkspaceId, answer.projects));
+    const targetId = dialog.userPickedProject && dialog.draft.ccloudProject && answer.projects.some((p) => p.id === dialog.draft.ccloudProject) ? dialog.draft.ccloudProject : defaultCCloudProjectId(frameWorkspaceId, answer.projects);
+    await loadCCloudConfigForProject(dialog, targetId, refresh);
   } catch (error) {
+    if (state.dialog !== dialog) return;
     dialog.ccloudConfig = { path: "", name: "", resources: [], envs: [], error: message(error) };
-  } finally {
     dialog.ccloudLoading = false;
-    if (state.dialog === dialog) renderDialog();
+    renderDialog();
   }
 }
 async function loadHistory() {
@@ -23533,7 +23731,10 @@ async function loadTable(tab, offset = tab.offset) {
     if (answer.ok) {
       tab.result = answer.result;
       tab.error = null;
-      if (answer.result.columnTypes?.length) {
+      if (answer.result.columnInfos?.length) {
+        tab.columns = answer.result.columnInfos;
+        syncDiscoveredColumns(tab.connectionId, tab.schema, tab.table, answer.result.columnInfos);
+      } else if (answer.result.columnTypes?.length) {
         tab.columns = tab.columns.map((column, index) => ({
           ...column,
           ...answer.result.columnTypes?.[index] ? { type: answer.result.columnTypes[index] } : {}
@@ -23562,6 +23763,7 @@ function tablesToNamespace(tables) {
   return namespace;
 }
 async function loadQueryTabContext(tab, schema) {
+  if (!tab.connectionId) return;
   try {
     const answer = await request("db.schema", schema === void 0 ? { connectionId: tab.connectionId } : { connectionId: tab.connectionId, schema });
     if (!answer.ok) {
@@ -23573,16 +23775,16 @@ async function loadQueryTabContext(tab, schema) {
     else tab.schema = schema;
     tab.tables = answer.tables;
     persistNow();
-    const engine = connectionFor(tab)?.engine ?? "sqlite";
+    const conn = connectionFor(tab);
     const handle = editors.get(tab.id);
-    if (handle) handle.setContext(engine, tablesToNamespace(tab.tables));
+    if (handle) handle.setContext(conn?.engine ?? "sqlite", tablesToNamespace(tab.tables), conn?.ccloud?.resourceType);
     renderPane();
     renderTabs();
   } catch (error) {
     toast(message(error), "error");
   }
 }
-async function runQuery(tab) {
+async function runQuery(tab, allowProduction = false) {
   if (!tab.connectionId) {
     toast("\u8BF7\u5148\u9009\u62E9\u6216\u65B0\u5EFA\u8FDE\u63A5", "error");
     return;
@@ -23602,18 +23804,39 @@ async function runQuery(tab) {
   tab.error = null;
   renderPane();
   try {
-    const querySchema = tab.schema || state.activeSchema;
+    const connSchema = schemaStateFor(tab.connectionId);
+    const querySchema = tab.schema || connSchema.activeSchema;
     const answer = await request("db.query", {
       connectionId: tab.connectionId,
       sql: sql2,
       ...querySchema ? { schema: querySchema } : {},
-      limit: state.rowLimit
+      limit: state.rowLimit,
+      ...allowProduction ? { allowProduction: true } : {}
     });
     if (tab.loadId !== loadId) return;
     if (answer.ok) {
-      tab.result = answer.result;
+      tab.rawResult = answer.result;
+      tab.result = shapeResult(answer.result, tab.sort, filtersFor(tab));
       tab.error = null;
+    } else if (answer.needsProductionConfirm) {
+      tab.running = false;
+      renderPane();
+      state.dialog = {
+        kind: "confirm",
+        title: "\u751F\u4EA7\u8FDE\u63A5\u5199\u5165\u786E\u8BA4",
+        message: "\u5F53\u524D\u8FDE\u63A5\u5DF2\u5F00\u542F\u751F\u4EA7\u4FDD\u62A4\uFF0C\u5373\u5C06\u6267\u884C\u975E\u53EA\u8BFB SQL\uFF0C\u8BF7\u786E\u8BA4\u662F\u5426\u7EE7\u7EED\uFF1A",
+        sql: [sql2],
+        confirmText: "\u786E\u8BA4\u6267\u884C"
+      };
+      confirmAction = () => {
+        state.dialog = null;
+        renderDialog();
+        void runQuery(tab, true);
+      };
+      renderDialog();
+      return;
     } else {
+      tab.rawResult = null;
       tab.result = null;
       tab.error = answer.error;
     }
@@ -23628,7 +23851,8 @@ async function runQuery(tab) {
 }
 function newQuery(sql2 = "SELECT 1;") {
   const connection = activeConnection();
-  const schema = state.activeSchema || connection?.database || "";
+  const connSchema = activeSchemaState();
+  const schema = connSchema.activeSchema || connection?.database || "";
   const tab = {
     id: uid("q"),
     kind: "query",
@@ -23636,8 +23860,9 @@ function newQuery(sql2 = "SELECT 1;") {
     connectionId: state.activeId,
     sql: sql2,
     schema,
-    schemas: [...state.schemas],
-    tables: schema === state.activeSchema ? [...state.tables] : [],
+    schemas: [...connSchema.schemas],
+    tables: schema === connSchema.activeSchema ? [...connSchema.tables] : [],
+    rawResult: null,
     result: null,
     error: null,
     sort: [],
@@ -23654,7 +23879,8 @@ function newQuery(sql2 = "SELECT 1;") {
   return tab;
 }
 function openTable(schema, name2, connectionId = state.activeId, startLoad = true) {
-  const info = state.tables.find((table2) => table2.schema === schema && table2.name === name2);
+  const connSchema = schemaStateFor(connectionId);
+  const info = connSchema.tables.find((table2) => table2.schema === schema && table2.name === name2);
   state.selectedTable = { schema, table: name2, connectionId };
   const table = {
     id: uid("t"),
@@ -23669,6 +23895,7 @@ function openTable(schema, name2, connectionId = state.activeId, startLoad = tru
     sort: [],
     filters: {},
     offset: 0,
+    offsetStack: [],
     pageSize: 100,
     drafts: /* @__PURE__ */ new Map(),
     deleted: /* @__PURE__ */ new Set(),
@@ -23716,9 +23943,11 @@ function focusEditor(id) {
 }
 function setConnection(id) {
   state.activeId = id || null;
-  for (const tab of state.tabs) tab.connectionId = state.activeId;
-  void request("db.connections.active", { id: state.activeId });
-  void loadSchema();
+  void request("db.connections.active", {
+    id: state.activeId,
+    ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}
+  });
+  if (state.activeId) void loadSchemaForConnection(state.activeId);
   persistNow();
   collapseDrawerIfNarrow();
   renderAll();
@@ -23756,7 +23985,7 @@ function editCell(tab, rowIndex, column, value) {
   const originalValues = columnMap(tab, original);
   const existing = tab.drafts.get(tempId);
   const current = { ...originalValues, ...existing?.values ?? {} };
-  current[name2] = value === "" ? null : value;
+  current[name2] = value;
   const diff = {};
   for (const columnName of Object.keys(originalValues)) {
     if (!sameCellValue(originalValues[columnName], current[columnName])) diff[columnName] = current[columnName];
@@ -23857,6 +24086,7 @@ async function doCommit(tab, edits, production) {
     state.dialog = null;
     confirmAction = null;
     toast(`\u5DF2\u63D0\u4EA4 ${answer.rowsAffected} \u884C`, "success");
+    tab.offsetStack = [];
     await loadTable(tab, 0);
   } catch (error) {
     toast(message(error), "error");
@@ -23958,8 +24188,10 @@ function renderToolbar() {
 }
 var CCLOUD_ENV_LABEL = {
   pro: "\u751F\u4EA7 pro",
+  uat: "\u9884\u53D1 uat",
   test: "\u6D4B\u8BD5 test",
   dev: "\u5F00\u53D1 dev",
+  stress: "\u538B\u6D4B stress",
   unknown: "\u5176\u4ED6"
 };
 function renderSidebar() {
@@ -24003,11 +24235,15 @@ function ensureTableDetails(connectionId, schema, table) {
   const key = tableDetailKey(connectionId, schema, table);
   if (state.tableDetails[key] || state.tableDetailsLoading.has(key)) return;
   state.tableDetailsLoading.add(key);
+  renderSidebar();
   request("db.tableMeta", { connectionId, schema, table }).then((answer) => {
     state.tableDetailsLoading.delete(key);
     if (answer.ok) {
       state.tableDetails[key] = answer.details;
       delete state.tableDetailsErrors[key];
+      if (answer.details.columns?.length) {
+        syncDiscoveredColumns(connectionId, schema, table, answer.details.columns);
+      }
     } else {
       state.tableDetailsErrors[key] = answer.error;
     }
@@ -24080,8 +24316,7 @@ function hideTreeTooltip() {
   if (tip) tip.hidden = true;
 }
 function columnKeyInfo(column, details) {
-  const has = (name2) => (columns) => columns.includes(name2);
-  const includesColumn = has(column.name);
+  const includesColumn = (columns) => columns.includes(column.name);
   const primary = column.key === "PK" || Boolean(details?.indexes.some((idx) => Boolean(idx.primary) && includesColumn(idx.columns)));
   const unique = column.key === "UNI" || Boolean(details?.indexes.some((idx) => idx.unique && !idx.primary && includesColumn(idx.columns)));
   const foreignKey = Boolean(details?.foreignKeys.some((fk) => includesColumn(fk.columns)));
@@ -24101,15 +24336,16 @@ function columnKeyInfo(column, details) {
   return { cls: "plain", icon: "column", labels };
 }
 function renderTableNode(table, connection, term) {
-  const tableKeyId = `t:${table.schema}:${table.name}`;
+  const tableKeyId = `t:${connection.id}:${table.schema}:${table.name}`;
   const tableOpen = state.expanded.has(tableKeyId);
-  const tableSelected = state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
-  const columns = table.columns.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term));
+  const tableSelected = state.selectedTable?.connectionId === connection.id && state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
   const detailKey = tableDetailKey(connection.id, table.schema, table.name);
   const details = state.tableDetails[detailKey];
+  const effectiveCols = table.columns.length ? table.columns : details?.columns ?? [];
+  const columns = effectiveCols.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term));
   const loading = state.tableDetailsLoading.has(detailKey);
   const error = state.tableDetailsErrors[detailKey];
-  const catKey = (name2) => `tc:${table.schema}:${table.name}:${name2}`;
+  const catKey = (name2) => `tc:${connection.id}:${table.schema}:${table.name}:${name2}`;
   const category = (name2, label, icon, cls, count, content2) => {
     const key = catKey(name2);
     const open = state.expanded.has(key);
@@ -24133,6 +24369,7 @@ function renderTableNode(table, connection, term) {
       <span class="meta-sub" title="${attr(sub)}">${esc(sub)}</span>
     </div>`;
   const emptyRow = (text) => `<div class="tree-row muted-row">${text}</div>`;
+  const pending = loading ? emptyRow("\u52A0\u8F7D\u5143\u6570\u636E\u2026") : error ? emptyRow(`\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(error)}`) : emptyRow("\u2014 \u6682\u65E0\u6570\u636E \u2014");
   const fieldsContent = columns.length ? columns.map((column) => {
     const info = columnKeyInfo(column, details);
     const keyLabel = info.labels.join("\u3001") || "\u65E0";
@@ -24147,34 +24384,33 @@ function renderTableNode(table, connection, term) {
           ${column.nullable ? '<span class="col-null">\u53EF\u4E3A\u7A7A</span>' : '<span class="col-notnull">\u975E\u7A7A</span>'}
           ${column.comment ? `<span class="col-comment-text">${esc(column.comment)}</span>` : ""}
         </div>`;
-  }).join("") : emptyRow("\u65E0\u5B57\u6BB5");
-  const pending = loading ? emptyRow("\u52A0\u8F7D\u5143\u6570\u636E\u2026") : error ? emptyRow(`\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(error)}`) : emptyRow("\u2014 \u6682\u65E0\u6570\u636E \u2014");
+  }).join("") : loading ? emptyRow("\u52A0\u8F7D\u5B57\u6BB5\u2026") : emptyRow("\u65E0\u5B57\u6BB5");
   const indexesContent = details ? details.indexes.length ? details.indexes.map((idx) => metaRow("key", "cat-indexes", idx.name, idx.columns.join(", "), idx.primary ? "\u4E3B\u952E" : idx.unique ? "\u552F\u4E00" : "\u7D22\u5F15")).join("") : emptyRow("\u65E0\u7D22\u5F15") : pending;
   const fkContent = details ? details.foreignKeys.length ? details.foreignKeys.map((fk) => metaRow("link", "cat-fks", fk.name, `${fk.columns.join(", ")} \u2192 ${fk.refTable}(${fk.refColumns.join(", ")})`)).join("") : emptyRow("\u65E0\u5916\u952E") : pending;
   const triggerContent = details ? details.triggers.length ? details.triggers.map((tr) => metaRow("trigger", "cat-triggers", tr.name, [tr.timing, tr.event].filter(Boolean).join(" "))).join("") : emptyRow("\u65E0\u89E6\u53D1\u5668") : pending;
   const partitionContent = details ? details.partitions.length ? details.partitions.map((part) => metaRow("partition", "cat-partitions", part.name, [part.method, part.expression ? `(${part.expression})` : "", part.rows !== void 0 ? `${part.rows} \u884C` : ""].filter(Boolean).join(" "))).join("") : emptyRow("\u65E0\u5206\u533A") : pending;
   return `
     <div class="tree-row table-row ${tableSelected ? "selected" : ""}" data-act="toggle-table" data-key="${attr(tableKeyId)}"
-         data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
+         data-connection="${attr(connection.id)}" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}"
          title="\u5355\u51FB\u5C55\u5F00\u7D22\u5F15 / \u5B57\u6BB5\u7B49\uFF0C\u70B9\u300C\u6570\u636E\u300D\u6309\u94AE\u67E5\u770B\u524D 100 \u884C">
       <span class="twisty">${tableOpen ? "\u25BE" : "\u25B8"}</span>
       ${treeIcon(table.kind === "view" ? "view" : "table", `node-icon ${table.kind}`)}
       <span class="node-label">${esc(table.name)}</span>
       ${table.comment ? `<span class="table-comment" title="${attr(table.comment)}">${esc(table.comment)}</span>` : ""}
       ${table.kind === "view" ? '<span class="badge">VIEW</span>' : ""}
-      <button class="row-btn ddl-btn" data-act="open-table" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
+      <button class="row-btn ddl-btn" data-act="open-table" data-connection="${attr(connection.id)}" data-schema="${attr(table.schema)}" data-name="${attr(table.name)}" title="\u67E5\u770B\u524D 100 \u884C\u6570\u636E">\u6570\u636E</button>
       <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="\u67E5\u770B\u8868 DDL">DDL</button>
     </div>
     ${tableOpen ? `
-      ${category("fields", "\u5B57\u6BB5", "fields", "cat-fields", columns.length, fieldsContent)}
+      ${category("fields", "\u5B57\u6BB5", "fields", "cat-fields", effectiveCols.length || (loading ? void 0 : 0), fieldsContent)}
       ${category("indexes", "\u7D22\u5F15", "key", "cat-indexes", details?.indexes.length, indexesContent)}
       ${category("fks", "\u5916\u952E", "link", "cat-fks", details?.foreignKeys.length, fkContent)}
       ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", details?.triggers.length, triggerContent)}
       ${category("partitions", "\u5206\u533A", "partition", "cat-partitions", details?.partitions.length, partitionContent)}
     ` : ""}`;
 }
-function renderSchemaNode(connection, schema, term) {
-  const active = schema === state.activeSchema;
+function renderSchemaNode(connection, connSchema, schema, term) {
+  const active = schema === connSchema.activeSchema;
   const schemaKey = `s:${connection.id}:${schema}`;
   const schemaOpen = state.expanded.has(schemaKey);
   const pinKey = `${connection.id}:${schema}`;
@@ -24183,17 +24419,17 @@ function renderSchemaNode(connection, schema, term) {
   if (!active) {
     if (term && !schema.toLowerCase().includes(term)) return "";
     return `
-      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="\u5207\u6362\u5230\u8BE5\u6570\u636E\u5E93 / Schema">
+      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u5207\u6362\u5230\u8BE5\u6570\u636E\u5E93 / Schema">
         <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span>${treeIcon("database", "node-icon db-icon")}
         <span class="node-label">${esc(schema)}</span>
         ${pinButton}
       </div>`;
   }
-  const tableList = state.tables.filter((table) => table.kind === "table" && tableMatches(table, term));
-  const viewList = state.tables.filter((table) => table.kind === "view" && tableMatches(table, term));
-  const allTables = state.tables.filter((table) => table.kind === "table").length;
-  const allViews = state.tables.filter((table) => table.kind === "view").length;
-  const objects = state.objects;
+  const tableList = connSchema.tables.filter((table) => table.kind === "table" && tableMatches(table, term));
+  const viewList = connSchema.tables.filter((table) => table.kind === "view" && tableMatches(table, term));
+  const allTables = connSchema.tables.filter((table) => table.kind === "table").length;
+  const allViews = connSchema.tables.filter((table) => table.kind === "view").length;
+  const objects = connSchema.objects;
   const catKey = (name2) => `dc:${connection.id}:${schema}:${name2}`;
   const category = (name2, label, icon, cls, count, content2, forceOpen = false) => {
     const key = catKey(name2);
@@ -24217,7 +24453,7 @@ function renderSchemaNode(connection, schema, term) {
   const tableContent = tableList.length ? tableList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>`;
   const viewContent = viewList.length ? viewList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u89C6\u56FE \u2014</div>`;
   return `
-    <div class="tree-row schema-row ${active ? "active" : ""}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-schema="${attr(schema)}" title="\u5C55\u5F00 / \u6536\u8D77\u6570\u636E\u5E93\u5BF9\u8C61">
+    <div class="tree-row schema-row ${active ? "active" : ""}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u5C55\u5F00 / \u6536\u8D77\u6570\u636E\u5E93\u5BF9\u8C61">
       <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span>${treeIcon("database", "node-icon db-icon")}
       <span class="node-label">${esc(schema)}</span>
       ${active ? '<span class="badge">\u5F53\u524D</span>' : ""}
@@ -24230,7 +24466,7 @@ function renderSchemaNode(connection, schema, term) {
       ${category("functions", "\u51FD\u6570", "function", "cat-funcs", objects.functions.length, objRows(objects.functions, "function", "cat-funcs"))}
       ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", objects.triggers.length, objRows(objects.triggers, "trigger", "cat-triggers"))}
       ${category("events", "\u4E8B\u4EF6", "event", "cat-events", objects.events.length, objRows(objects.events, "event", "cat-events"))}
-      <div class="tree-row action-row" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2">
+      <div class="tree-row action-row" data-act="new-query" data-connection="${attr(connection.id)}" title="\u65B0\u5EFA\u67E5\u8BE2">
         <span class="twisty blank"></span>${treeIcon("query", "cat-icon cat-query")}
         <span class="node-label">\u67E5\u8BE2</span>
       </div>
@@ -24240,22 +24476,23 @@ function renderConnection(connection, term) {
   const key = `c:${connection.id}`;
   const open = state.expanded.has(key);
   const active = connection.id === state.activeId;
-  const hasMatch = state.schemas.some((schema) => {
-    if (schema === state.activeSchema) return !term || state.tables.some((table) => tableMatches(table, term));
+  const connSchema = schemaStateFor(connection.id);
+  const hasMatch = connSchema.schemas.some((schema) => {
+    if (schema === connSchema.activeSchema) return !term || connSchema.tables.some((table) => tableMatches(table, term));
     return schema.toLowerCase().includes(term);
   });
   const matched = !term || connection.name.toLowerCase().includes(term) || hasMatch;
   if (!matched) return "";
-  const orderedSchemas = [...state.schemas].sort((a, b) => {
+  const orderedSchemas = [...connSchema.schemas].sort((a, b) => {
     const pa = state.pinnedDatabases.has(`${connection.id}:${a}`);
     const pb = state.pinnedDatabases.has(`${connection.id}:${b}`);
     if (pa !== pb) return pa ? -1 : 1;
     return 0;
   });
-  const schemaRows = orderedSchemas.map((schema) => renderSchemaNode(connection, schema, term)).join("");
+  const bodyHtml = connSchema.loading && orderedSchemas.length === 0 ? '<div class="tree-row muted-row">\u6B63\u5728\u52A0\u8F7D\u6570\u636E\u5E93\u2026</div>' : connSchema.error && orderedSchemas.length === 0 ? `<div class="tree-row muted-row">\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(connSchema.error)}</div>` : orderedSchemas.length ? orderedSchemas.map((schema) => renderSchemaNode(connection, connSchema, schema, term)).join("") : '<div class="tree-row muted-row">\u70B9\u51FB\u5C55\u5F00\u52A0\u8F7D\u6570\u636E\u5E93</div>';
   return `
-    <div class="tree-connection">
-      <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}">
+    <div class="tree-connection" data-conn-id="${attr(connection.id)}">
+      <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}">
         <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
         ${treeIcon("connection", `node-icon conn-icon c-${connection.color || "accent"}`)}
         <span class="node-label">${esc(connection.name)}</span>
@@ -24266,7 +24503,7 @@ function renderConnection(connection, term) {
         <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="\u5207\u6362\u7F6E\u9876">${connection.pinned ? "\u2605" : "\u2606"}</button>
         ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
       </div>
-      ${open ? schemaRows : ""}
+      ${open ? bodyHtml : ""}
     </div>`;
 }
 function renderTabs() {
@@ -24303,8 +24540,9 @@ function renderPane() {
   }
   if (tab.kind === "query") {
     const connection2 = connectionFor(tab);
-    const querySchemas = tab.schemas?.length ? tab.schemas : state.schemas;
-    const selectedSchema = tab.schema || state.activeSchema;
+    const connSchema = schemaStateFor(tab.connectionId);
+    const querySchemas = tab.schemas?.length ? tab.schemas : connSchema.schemas;
+    const selectedSchema = tab.schema || connSchema.activeSchema;
     pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
@@ -24344,6 +24582,7 @@ function renderPane() {
   const connection = connectionFor(tab);
   const canEdit = editable2(tab);
   const pk = pkColumns(tab);
+  const pageNumber = tab.offsetStack.length + 1;
   pane.innerHTML = `
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
@@ -24367,7 +24606,7 @@ function renderPane() {
         <button class="mini-btn" data-act="rollback-edits" ${canEdit ? "" : "disabled"}>\u56DE\u6EDA</button>
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="prev-page" ${tab.offset === 0 ? "disabled" : ""}>\u2039 \u4E0A\u4E00\u9875</button>
-        <span class="page-label">\u7B2C ${Math.floor(tab.offset / tab.pageSize) + 1} \u9875</span>
+        <span class="page-label">\u7B2C ${pageNumber} \u9875\uFF08\u504F\u79FB ${tab.offset}\uFF09</span>
         <button class="mini-btn" data-act="next-page" ${tab.result?.truncated ? "" : "disabled"}>\u4E0B\u4E00\u9875 \u203A</button>
         <label class="page-size">\u6BCF\u9875
           <select data-act="set-page-size" title="\u6BCF\u9875\u884C\u6570">
@@ -24380,8 +24619,10 @@ function renderPane() {
 }
 function mountEditor(tab) {
   const host = q("cm-host");
-  const engine = connectionFor(tab)?.engine ?? "sqlite";
-  const tables = tab.tables?.length ? tab.tables : tab.schema === state.activeSchema ? state.tables : [];
+  const conn = connectionFor(tab);
+  const engine = conn?.engine ?? "sqlite";
+  const connSchema = schemaStateFor(tab.connectionId);
+  const tables = tab.tables?.length ? tab.tables : tab.schema === connSchema.activeSchema ? connSchema.tables : [];
   const namespace = tablesToNamespace(tables);
   let handle = editors.get(tab.id);
   if (!handle) {
@@ -24394,16 +24635,17 @@ function mountEditor(tab) {
         persistNow();
       },
       () => void runQuery(tab),
-      namespace
+      namespace,
+      conn?.ccloud?.resourceType
     );
     editors.set(tab.id, handle);
   } else {
     host.appendChild(handle.view.dom);
   }
   if (handle.getSql() !== tab.sql) handle.setSql(tab.sql);
-  handle.setContext(engine, namespace);
+  handle.setContext(engine, namespace, conn?.ccloud?.resourceType);
 }
-function gridHtml(tab, canEdit) {
+function gridHtml(tab, _canEdit) {
   const result = tab.result;
   if (!result) {
     if (tab.running) return loadingHtml(tabLoadingLabel(tab));
@@ -24437,12 +24679,13 @@ function gridHtml(tab, canEdit) {
     const cellHtml = cells.map((originalCell, colIndex) => {
       const colName = tab.kind === "table" ? tab.columns[colIndex]?.name ?? result.columns[colIndex] ?? "" : result.columns[colIndex] ?? "";
       const cell = rowDraft && Object.prototype.hasOwnProperty.call(rowDraft.values, colName) ? rowDraft.values[colName] : originalCell;
-      const text = cell === null ? "NULL" : String(cell);
+      const isNull = cell === null;
+      const text = isNull ? "NULL" : String(cell);
       const selected = tab.selected?.row === rowIndex && tab.selected?.col === colIndex;
       const long = text.length > 60;
-      return `<td class="cell ${cell === null ? "is-null" : ""} ${selected ? "selected" : ""}"
+      return `<td class="cell ${isNull ? "is-null" : ""} ${selected ? "selected" : ""}"
         data-act="cell-click" data-row="${rowIndex}" data-col="${colIndex}" data-tab="${attr(tab.id)}"
-        data-value="${attr(text)}" title="${attr(text)}">
+        data-null="${isNull ? "1" : "0"}" data-value="${attr(isNull ? "" : text)}" title="${attr(text)}">
         <span class="cell-text">${long ? esc(text.slice(0, 60)) + "\u2026" : esc(text)}</span>
         ${long ? `<span class="cell-expand" data-act="cell-expand" data-value="${attr(text)}" title="\u67E5\u770B\u5B8C\u6574\u503C">\u2922</span>` : ""}
       </td>`;
@@ -24452,11 +24695,12 @@ function gridHtml(tab, canEdit) {
   const draftRows = tab.kind === "table" ? [...tab.drafts.values()].filter((draft) => draft.kind === "insert").map((draft) => `
         <tr class="draft-row" data-row="-1">
           <td class="row-num">+</td>
-          ${result.columns.map((name2, index) => {
+          ${result.columns.map((name2) => {
     const value = draft.values[name2];
-    return `<td class="cell ${value === null ? "is-null" : ""}" data-act="draft-cell"
-              data-draft="${attr(draft.tempId)}" data-col="${attr(name2)}" data-value="${attr(value ?? "")}">
-              <span class="cell-text">${value === null ? "NULL" : esc(String(value))}</span></td>`;
+    const isNull = value === null;
+    return `<td class="cell ${isNull ? "is-null" : ""}" data-act="draft-cell"
+              data-draft="${attr(draft.tempId)}" data-col="${attr(name2)}" data-null="${isNull ? "1" : "0"}" data-value="${attr(value ?? "")}">
+              <span class="cell-text">${isNull ? "NULL" : esc(String(value))}</span></td>`;
   }).join("")}
         </tr>`).join("") : "";
   return `
@@ -24546,11 +24790,11 @@ function renderDialog() {
           <select id="transfer-conn" data-act="transfer-conn">${state.connections.map((connection) => `
             <option value="${attr(connection.id)}" ${connection.id === dialog.target ? "selected" : ""}>${esc(connection.name)}</option>`).join("")}</select>
           <label class="field-label">\u76EE\u6807\u8868</label>
-          <select id="transfer-table" data-act="transfer-table">
-            ${state.tables.map((table) => `<option value="${attr(tableKey(table.schema, table.name))}" ${tableKey(table.schema, table.name) === dialog.targetTable ? "selected" : ""}>${esc(tableKey(table.schema, table.name))}</option>`).join("")}
+          <select id="transfer-table" data-act="transfer-table" ${dialog.loading ? "disabled" : ""}>
+            ${dialog.loading ? '<option value="">\u52A0\u8F7D\u76EE\u6807\u8FDE\u63A5\u8868\u5217\u8868\u2026</option>' : dialog.targetTables.length ? dialog.targetTables.map((table) => `<option value="${attr(tableKey(table.schema, table.name))}" ${tableKey(table.schema, table.name) === dialog.targetTable ? "selected" : ""}>${esc(tableKey(table.schema, table.name))}</option>`).join("") : '<option value="">\u76EE\u6807\u8FDE\u63A5\u6682\u65E0\u53EF\u5199\u8868</option>'}
           </select>
           ${dialog.message ? `<div class="notice-bar">${esc(dialog.message)}</div>` : ""}
-          <div class="dialog-actions"><button class="primary-btn" data-act="transfer-run">\u5F00\u59CB\u4F20\u8F93</button></div>
+          <div class="dialog-actions"><button class="primary-btn" data-act="transfer-run" ${dialog.loading || !dialog.targetTable ? "disabled" : ""}>\u5F00\u59CB\u4F20\u8F93</button></div>
         </div>`;
       break;
     case "confirm":
@@ -24584,75 +24828,109 @@ var ENGINE_LABELS = {
   mysql: "MySQL",
   ccloud: "CCloud CLI\uFF08\u53EA\u8BFB\uFF09"
 };
-function ccloudDatabaseOptions(draft, config2) {
-  const ranked = ccloudResourcesForEnv(draft, config2);
+function ccloudResourceCard(entry, selectedKey) {
+  const { item, tier, reasons } = entry;
+  const key = ccloudResourceKey(item);
+  const selected = key === selectedKey;
+  const envLabel = CCLOUD_ENV_LABEL[item.env] ?? item.env;
+  const pills = (reasons ?? []).map(
+    (reason) => `<span class="ccloud-pill tier-${attr(tier ?? "other")}">${esc(reason)}</span>`
+  ).join("");
+  return `
+    <button type="button" class="ccloud-card ${selected ? "selected" : ""}"
+      data-act="ccloud-select-resource" data-key="${attr(key)}">
+      <div class="ccloud-card-top">
+        <span class="ccloud-card-name">${esc(item.name)}</span>
+        <span class="ccloud-pill env-${attr(item.env)}">${esc(envLabel)}</span>
+        <span class="ccloud-pill">${esc(item.resourceType)}</span>
+        ${item.production ? '<span class="ccloud-pill env-pro">\u751F\u4EA7\u53EA\u8BFB</span>' : ""}
+      </div>
+      <div class="ccloud-card-sub">${esc(item.masterHost || `cluster:${item.clusterId} #${item.resourceId}`)}${item.desc ? ` \xB7 ${esc(item.desc)}` : ""}</div>
+      ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ""}
+    </button>`;
+}
+function ccloudResourceListHtml(draft, config2) {
+  if (!config2) return '<div class="field-note">\u8BF7\u9009\u62E9\u5305\u542B .ccloud.yml \u7684\u9879\u76EE</div>';
+  const { recommended, others } = ccloudTieredForDraft(draft, config2);
   const selected = ccloudSelectedResource(draft, config2);
-  if (!ranked.length) return '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>';
-  const option = ({ item }) => `
-    <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? "selected" : ""}>
-      ${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
-    </option>`;
-  const project = ranked.filter((entry) => entry.related);
-  const other = ranked.filter((entry) => !entry.related);
-  return [
-    ...project.length ? [`<optgroup label="\u5F53\u524D\u9879\u76EE\u6570\u636E\u5E93">${project.map(option).join("")}</optgroup>`] : [],
-    ...other.length ? [`<optgroup label="\u5176\u4ED6\u53EF\u89C1\u8D44\u6E90">${other.map(option).join("")}</optgroup>`] : []
-  ].join("");
+  const selectedKey = selected ? ccloudResourceKey(selected) : "";
+  if (recommended.length === 0 && others.length === 0) {
+    return '<div class="field-note">\u5F53\u524D\u73AF\u5883 / \u641C\u7D22\u6761\u4EF6\u4E0B\u65E0\u53EF\u7528 SQL \u6570\u636E\u5E93\uFF0C\u53EF\u5207\u6362\u300C\u5168\u90E8\u73AF\u5883\u300D\u6216\u6E05\u7A7A\u5173\u952E\u8BCD\u3002</div>';
+  }
+  const hasSearch = Boolean(draft.ccloudDbFilter.trim());
+  const openOthers = recommended.length === 0 || hasSearch && others.length > 0;
+  return `
+    ${recommended.length ? `
+      <div class="ccloud-section">
+        <div class="ccloud-section-title">\u63A8\u8350\uFF1A\u672C\u9879\u76EE\u76F8\u5173\u5E93\uFF08${recommended.length}\uFF09</div>
+        ${recommended.map((entry) => ccloudResourceCard(entry, selectedKey)).join("")}
+      </div>` : ""}
+    ${others.length ? `
+      <details class="ccloud-others-details" ${openOthers ? "open" : ""}>
+        <summary>\u540C\u56E2\u961F / \u96C6\u7FA4\u5176\u4ED6\u53EF\u89C1\u5E93\uFF08${others.length}\uFF09</summary>
+        ${others.map((entry) => ccloudResourceCard(entry, selectedKey)).join("")}
+      </details>` : ""}`;
 }
 function ccloudDatabaseCount(draft, config2) {
-  const visible = ccloudResourcesForEnv(draft, config2).length;
-  const total = (config2?.resources ?? []).filter((item) => item.env === ccloudEffectiveEnv(draft, config2)).length;
-  return `\u53EF\u7528\u6570\u636E\u5E93 ${visible} \u4E2A${visible !== total ? `\uFF08\u5171 ${total} \u4E2A\uFF0C\u5DF2\u6309\u5173\u952E\u8BCD\u7B5B\u9009\uFF09` : ""}`;
+  const { recommended, others, totalInEnv } = ccloudTieredForDraft(draft, config2);
+  const visible = recommended.length + others.length;
+  return `\u5339\u914D ${visible} \u4E2A\u5E93\uFF08\u63A8\u8350 ${recommended.length} \xB7 \u5176\u4ED6 ${others.length}${visible !== totalInEnv ? ` / \u5F53\u524D\u73AF\u5883\u5171 ${totalInEnv} \u4E2A` : ""}\uFF09`;
 }
-function renderCCloudDatabaseOptions(dialog) {
-  const select = document.getElementById("ccloud-db-select");
-  if (!select) return;
-  const config2 = dialog.ccloudConfig ?? null;
-  const visible = ccloudResourcesForEnv(dialog.draft, config2).length;
-  select.innerHTML = ccloudDatabaseOptions(dialog.draft, config2);
-  select.disabled = visible === 0;
+function renderCCloudDatabaseList(dialog) {
+  const listEl = document.getElementById("ccloud-resource-list");
+  if (listEl) listEl.innerHTML = ccloudResourceListHtml(dialog.draft, dialog.ccloudConfig ?? null);
   const count = document.getElementById("ccloud-db-count");
-  if (count) count.textContent = ccloudDatabaseCount(dialog.draft, config2);
+  if (count) count.textContent = ccloudDatabaseCount(dialog.draft, dialog.ccloudConfig ?? null);
 }
 function ccloudDialogFields(dialog) {
   const d = dialog.draft;
   const config2 = dialog.ccloudConfig ?? null;
-  const env = ccloudEffectiveEnv(d, config2);
-  const resourceOptions = ccloudDatabaseOptions(d, config2);
+  const selected = ccloudSelectedResource(d, config2);
   const envOptions = [
-    ...config2 ? [`<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6309\u5206\u652F\u73AF\u5883\uFF09</option>`] : ['<option value="">\u8BF7\u9009\u62E9\u73AF\u5883</option>'],
-    ...(config2?.envs ?? []).map((item) => `<option value="${attr(item)}" ${d.ccloudEnv === item ? "selected" : ""}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
+    `<option value="non-pro" ${d.ccloudEnv === "non-pro" ? "selected" : ""}>\u5168\u90E8\u975E\u751F\u4EA7\uFF08\u81EA\u52A8\u6392\u9664 pro\uFF0Ctest \u4F18\u5148\uFF09</option>`,
+    `<option value="all" ${d.ccloudEnv === "all" ? "selected" : ""}>\u5168\u90E8\u73AF\u5883\uFF08\u542B\u751F\u4EA7\u53EA\u8BFB\uFF09</option>`,
+    ...(config2?.envs ?? []).map((item) => `<option value="${attr(item)}" ${d.ccloudEnv === item ? "selected" : ""}>\u4EC5 ${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
   ].join("");
   const projects = dialog.ccloudProjects ?? [];
   const projectOptions = [
     '<option value="">\u8BF7\u9009\u62E9\u9879\u76EE</option>',
     ...projects.map((item) => `<option value="${attr(item.id)}" ${d.ccloudProject === item.id ? "selected" : ""}>${esc(item.name)}${esc(ccloudProjectHint(item))}</option>`)
   ].join("");
+  const banner = dialog.workspaceNotice ? `
+    <div class="ccloud-ws-banner">
+      <span>\u5DE5\u4F5C\u533A\u5DF2\u5207\u6362\u5230 <b>${esc(dialog.workspaceNotice.name)}</b></span>
+      <button type="button" class="mini-btn" data-act="ccloud-follow-workspace">\u5207\u6362\u81F3\u6B64\u9879\u76EE</button>
+    </div>` : "";
   return `
+    ${banner}
     <label class="field"><span>\u9879\u76EE</span>
       <select data-field="ccloudProject" ${dialog.ccloudLoading ? "disabled" : ""}>${projectOptions}</select>
     </label>
     ${config2?.path ? `<div class="field-note" title="${attr(config2.path)}">\u9879\u76EE\u8DEF\u5F84\uFF1A${esc(config2.path)}</div>` : ""}
     <div class="field-row">
-      <label class="field"><span>\u73AF\u5883</span><select data-field="ccloudEnv" ${config2 ? "" : "disabled"}>${envOptions}</select></label>
-      <label class="field"><span>\u641C\u7D22\u6570\u636E\u5E93\uFF08\u540D\u79F0 / \u4E3B\u673A\uFF09</span>
+      <label class="field"><span>\u73AF\u5883\u7B5B\u9009</span><select data-field="ccloudEnv" ${config2 ? "" : "disabled"}>${envOptions}</select></label>
+      <label class="field"><span>\u641C\u7D22\u6570\u636E\u5E93\uFF08\u540D\u79F0 / \u4E3B\u673A / \u4F9D\u636E\uFF09</span>
         <input id="ccloud-db-filter" type="text" data-field="ccloudDbFilter" value="${attr(d.ccloudDbFilter)}"
-          placeholder="\u8F93\u5165\u6570\u636E\u5E93\u540D\u6216\u4E3B\u673A" ${config2 ? "" : "disabled"}></label>
+          placeholder="\u5B9E\u65F6\u7A7F\u900F\u63A8\u8350\u4E0E\u5176\u4ED6\u5E93" ${config2 ? "" : "disabled"}></label>
     </div>
-    <label class="field"><span>\u6570\u636E\u5E93</span><select id="ccloud-db-select" data-field="ccloudResource" ${config2 ? "" : "disabled"}>
-      ${resourceOptions}
-    </select></label>
+    <div class="ccloud-resource-list" id="ccloud-resource-list">
+      ${dialog.ccloudLoading ? '<div class="field-note">\u6B63\u5728\u8BFB\u53D6\u672C\u5730 .ccloud.yml\u2026</div>' : ccloudResourceListHtml(d, config2)}
+    </div>
     ${config2 ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config2))}</div>` : ""}
-    ${config2 ? '<div class="field-note">.ccloud.yml \u5217\u51FA\u8BE5\u56E2\u961F\u5728\u6B64\u73AF\u5883\u53EF\u89C1\u7684\u5168\u90E8 SQL \u8D44\u6E90\uFF1B\u5F53\u524D\u9879\u76EE\u6570\u636E\u5E93\u5DF2\u5206\u7EC4\u5E76\u6392\u5728\u524D\u9762\u3002</div>' : ""}
     <div class="ccloud-dialog-actions">
-      <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? "disabled" : ""}>
-        ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u91CD\u65B0\u8BFB\u53D6 / \u521D\u59CB\u5316 .ccloud.yml"}
+      <button type="button" class="mini-btn" data-act="ccloud-refresh" ${dialog.ccloudLoading ? "disabled" : ""}>
+        ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u5237\u65B0 .ccloud.yml"}
       </button>
-      <span class="field-note">\u4EC5\u8BFB\u53D6\u6240\u9009\u9879\u76EE\uFF0C\u51ED\u8BC1\u6765\u81EA\u672C\u5730 ccloud-cli</span>
+      <button type="button" class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? "disabled" : ""}>
+        \u521D\u59CB\u5316 .ccloud.yml
+      </button>
+      <button type="button" class="mini-btn" data-act="ccloud-probe" ${!config2 || dialog.ccloudLoading || dialog.ccloudProbing ? "disabled" : ""}>
+        ${dialog.ccloudProbing ? "\u63A2\u6D4B\u4E2D\u2026" : "\u667A\u80FD\u63A2\u6D4B\uFF08\u8868\u540D\u6838\u9A8C\uFF09"}
+      </button>
     </div>
-    ${d.ccloudEnv === "auto" && config2?.env ? `<div class="field-note">\u81EA\u52A8\u9009\u62E9\uFF1A${esc(CCLOUD_ENV_LABEL[config2.env] ?? config2.env)}</div>` : ""}
+    <div class="field-note">\u300C\u5237\u65B0\u300D\u4EC5\u53EA\u8BFB\u91CD\u8BFB\u672C\u5730 .ccloud.yml\uFF1B\u300C\u521D\u59CB\u5316\u300D\u4F1A\u8FD0\u884C ccloud-cli config init \u5199\u5165\u914D\u7F6E\uFF1B\u300C\u667A\u80FD\u63A2\u6D4B\u300D\u4EC5\u5BF9\u975E\u751F\u4EA7\u5019\u9009\u5E93\u6267\u884C\u53EA\u8BFB\u8868\u540D\u6838\u9A8C\u3002</div>
     ${config2?.error ? `<div class="notice-bar bad">${esc(config2.error)}</div>` : ""}
-    ${env === "pro" ? '<div class="notice-bar">\u751F\u4EA7\u73AF\u5883\uFF0C\u4EC5\u53EA\u8BFB\u67E5\u8BE2</div>' : ""}`;
+    ${selected?.production ? '<div class="notice-bar">\u5DF2\u9009\u751F\u4EA7\u73AF\u5883\u6570\u636E\u5E93\uFF0C\u4E25\u683C\u53EA\u8BFB\u67E5\u8BE2</div>' : ""}`;
 }
 function connectionDialog(dialog) {
   const d = dialog.draft;
@@ -24673,7 +24951,7 @@ function connectionDialog(dialog) {
       </div>
       ${d.engine === "ccloud" ? ccloudDialogFields(dialog) : d.engine === "sqlite" ? field("sqlitePath", "SQLite \u6587\u4EF6\u8DEF\u5F84", "text", "/path/to/app.db \u6216 :memory:") : `${field("host", "\u4E3B\u673A", "text", "localhost")}
              <div class="field-row">${field("port", "\u7AEF\u53E3", "text", d.engine === "postgres" ? "5432" : "3306")}${field("database", "\u6570\u636E\u5E93", "text", "app_db")}</div>
-             <div class="field-row">${field("username", "\u7528\u6237\u540D", "text", "postgres")}${field("password", "\u5BC6\u7801", "password", "\u4EC5\u4FDD\u5B58\u5728 secrets")}</div>`}
+             <div class="field-row">${field("username", "\u7528\u6237\u540D", "text", "postgres")}${field("password", "\u5BC6\u7801", "password", dialog.id ? "\u7559\u7A7A\u4FDD\u6301\u539F\u5BC6\u7801" : "\u4EC5\u4FDD\u5B58\u5728 secrets")}</div>`}
       <div class="checks">
         ${d.engine !== "ccloud" ? `<label><input type="checkbox" data-field="readOnly" ${d.readOnly ? "checked" : ""}> \u53EA\u8BFB\u8FDE\u63A5</label>` : ""}
         <label><input type="checkbox" data-field="pinned" ${d.pinned ? "checked" : ""}> \u7F6E\u9876</label>
@@ -24735,6 +25013,39 @@ function actionOf(target) {
   if (!(target instanceof Element)) return null;
   return target.closest("[data-act]");
 }
+async function loadTransferTables(dialog, targetConnId) {
+  dialog.target = targetConnId;
+  dialog.loading = true;
+  dialog.targetTables = [];
+  dialog.targetTable = "";
+  dialog.message = "";
+  renderDialog();
+  if (!targetConnId) {
+    dialog.loading = false;
+    renderDialog();
+    return;
+  }
+  try {
+    const answer = await request("db.schema", { connectionId: targetConnId });
+    if (state.dialog !== dialog || dialog.target !== targetConnId) return;
+    if (!answer.ok) {
+      dialog.message = answer.error;
+      dialog.loading = false;
+      renderDialog();
+      return;
+    }
+    const writable = answer.tables.filter((t2) => t2.kind === "table");
+    dialog.targetTables = writable;
+    dialog.targetTable = writable[0] ? tableKey(writable[0].schema, writable[0].name) : "";
+    dialog.loading = false;
+    renderDialog();
+  } catch (error) {
+    if (state.dialog !== dialog || dialog.target !== targetConnId) return;
+    dialog.message = message(error);
+    dialog.loading = false;
+    renderDialog();
+  }
+}
 function onClick(event) {
   const element = actionOf(event.target);
   if (!element) return;
@@ -24751,6 +25062,26 @@ function onClick(event) {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       applyLayout();
       break;
+    case "ccloud-select-resource": {
+      if (state.dialog?.kind !== "connection") break;
+      const key = element.dataset.key ?? "";
+      state.dialog.draft.ccloudResource = key;
+      renderCCloudDatabaseList(state.dialog);
+      break;
+    }
+    case "ccloud-follow-workspace": {
+      if (state.dialog?.kind !== "connection" || !state.dialog.workspaceNotice) break;
+      const targetId = state.dialog.workspaceNotice.workspaceId;
+      state.dialog.userPickedProject = false;
+      state.dialog.workspaceNotice = void 0;
+      void loadCCloudConfigForProject(state.dialog, targetId);
+      break;
+    }
+    case "ccloud-refresh": {
+      if (state.dialog?.kind !== "connection") break;
+      void loadCCloudConfigForDialog(state.dialog, true);
+      break;
+    }
     case "ccloud-init": {
       if (state.dialog?.kind !== "connection") break;
       const dialog = state.dialog;
@@ -24767,12 +25098,12 @@ function onClick(event) {
         dialog.ccloudLoading = false;
         if (answer.error) toast(answer.error, "error");
         else toast("\u5DF2\u521D\u59CB\u5316 .ccloud.yml", "success");
-        const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0;
+        const scope = { ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}, refresh: true };
         const projects = await request("db.ccloud.projects", scope).then((res) => res.projects).catch(() => dialog.ccloudProjects ?? []);
         if (state.dialog !== dialog) return;
         dialog.ccloudProjects = projects;
         const match = projects.find((item) => item.id === selected?.id) ?? projects.find((item) => item.path === answer.path);
-        await loadCCloudConfigForProject(dialog, match?.id ?? "");
+        await loadCCloudConfigForProject(dialog, match?.id ?? "", true);
       }).catch((error) => {
         if (state.dialog !== dialog) return;
         dialog.ccloudLoading = false;
@@ -24782,8 +25113,41 @@ function onClick(event) {
       });
       break;
     }
+    case "ccloud-probe": {
+      if (state.dialog?.kind !== "connection") break;
+      const dialog = state.dialog;
+      const selected = dialog.ccloudProjects?.find((item) => item.id === dialog.draft.ccloudProject);
+      if (!selected) break;
+      dialog.ccloudProbing = true;
+      renderDialog();
+      void request("db.ccloud.probe", {
+        workspaceId: selected.id,
+        path: selected.path,
+        env: dialog.draft.ccloudEnv
+      }).then(async (res) => {
+        if (state.dialog !== dialog) return;
+        dialog.ccloudProbing = false;
+        if (!res.ok) {
+          toast(res.error ?? "\u667A\u80FD\u63A2\u6D4B\u5931\u8D25", "error");
+        } else if (res.matches.length > 0) {
+          const top2 = res.matches[0];
+          toast(`\u6838\u9A8C\u547D\u4E2D ${top2.name}\uFF08\u5339\u914D ${top2.matchedTables.length} \u5F20\u8868\uFF09`, "success");
+          await loadCCloudConfigForProject(dialog, selected.id);
+          return;
+        } else {
+          toast(res.error ?? `\u5DF2\u63A2\u6D4B ${res.probed} \u4E2A\u5019\u9009\u5E93\uFF0C\u672A\u53D1\u73B0\u8868\u540D\u91CD\u53E0`, "info");
+        }
+        renderDialog();
+      }).catch((error) => {
+        if (state.dialog !== dialog) return;
+        dialog.ccloudProbing = false;
+        toast(message(error), "error");
+        renderDialog();
+      });
+      break;
+    }
     case "new-connection":
-      state.dialog = { kind: "connection", draft: { ...DEFAULT_DRAFT } };
+      state.dialog = { kind: "connection", draft: { ...DEFAULT_DRAFT }, userPickedProject: false };
       renderDialog();
       break;
     case "edit-connection": {
@@ -24794,10 +25158,18 @@ function onClick(event) {
       }
       break;
     }
-    case "new-query":
-      if (IS_NAVIGATOR) openInWorkbench({ kind: "query" });
-      else newQuery();
+    case "new-query": {
+      const connId = element.dataset.connection || state.activeId;
+      if (IS_NAVIGATOR) openInWorkbench({ kind: "query", connectionId: connId });
+      else {
+        const qTab = newQuery();
+        if (connId && connId !== qTab.connectionId) {
+          qTab.connectionId = connId;
+          void loadQueryTabContext(qTab);
+        }
+      }
       break;
+    }
     case "close-tab":
       closeTab(id);
       break;
@@ -24805,29 +25177,35 @@ function onClick(event) {
       selectTab(id);
       break;
     case "refresh":
-      void loadConnections(state.activeSchema);
+      void loadConnections(activeSchemaState().activeSchema || void 0);
       break;
     case "refresh-table":
-      if (tableTab) void loadTable(tableTab, 0);
+      if (tableTab) {
+        tableTab.offsetStack = [];
+        void loadTable(tableTab, 0);
+      }
       break;
     case "open-table": {
       const schema = element.dataset.schema;
       const name2 = element.dataset.name;
+      const connId = element.dataset.connection || state.activeId;
       if (schema && name2) {
-        state.selectedTable = { schema, table: name2, connectionId: state.activeId };
-        if (IS_NAVIGATOR) openInWorkbench({ kind: "table", connectionId: state.activeId, schema, table: name2 });
-        else openTable(schema, name2);
+        state.selectedTable = { schema, table: name2, connectionId: connId };
+        if (IS_NAVIGATOR) openInWorkbench({ kind: "table", connectionId: connId, schema, table: name2 });
+        else openTable(schema, name2, connId);
       }
       break;
     }
     case "toggle-schema": {
+      const connId = element.dataset.connection || state.activeId;
       const schema = element.dataset.schema ?? "";
       const key = element.dataset.key ?? "";
       const opening = !state.expanded.has(key);
       if (opening) state.expanded.add(key);
       else state.expanded.delete(key);
-      if (schema && schema !== state.activeSchema) {
-        void loadSchema(schema).then(() => {
+      const connSchema = schemaStateFor(connId);
+      if (connId && schema && schema !== connSchema.activeSchema) {
+        void loadSchemaForConnection(connId, schema).then(() => {
           state.expanded.add(key);
           renderSidebar();
         });
@@ -24860,28 +25238,52 @@ function onClick(event) {
       const opening = !state.expanded.has(key);
       if (opening) state.expanded.add(key);
       else state.expanded.delete(key);
-      if (opening && element.dataset.cat !== "fields" && element.dataset.schema && element.dataset.table) {
-        ensureTableDetails(element.dataset.connection || state.activeId, element.dataset.schema, element.dataset.table);
+      const connId = element.dataset.connection || state.activeId;
+      const schema = element.dataset.schema;
+      const tableName = element.dataset.table;
+      if (opening && schema && tableName) {
+        const tableInfo = schemaStateFor(connId).tables.find((t2) => t2.schema === schema && t2.name === tableName);
+        if (element.dataset.cat !== "fields" || !tableInfo?.columns.length) {
+          ensureTableDetails(connId, schema, tableName);
+        }
       }
       renderSidebar();
       break;
     }
-    case "toggle-group":
-    case "toggle-connection":
+    case "toggle-group": {
+      const key = element.dataset.key ?? "";
+      if (state.expanded.has(key)) state.expanded.delete(key);
+      else state.expanded.add(key);
+      renderSidebar();
+      break;
+    }
+    case "toggle-connection": {
+      const key = element.dataset.key ?? "";
+      const connId = element.dataset.id ?? "";
+      const opening = !state.expanded.has(key);
+      if (opening) state.expanded.add(key);
+      else state.expanded.delete(key);
+      if (opening && connId && !state.schemasByConn[connId]?.schemas.length && !state.schemasByConn[connId]?.loading) {
+        void loadSchemaForConnection(connId);
+      }
+      renderSidebar();
+      break;
+    }
     case "toggle-table": {
-      if (element.dataset.act === "toggle-table" && element.dataset.schema && element.dataset.name) {
+      const connId = element.dataset.connection || state.activeId;
+      if (element.dataset.schema && element.dataset.name) {
         state.selectedTable = {
           schema: element.dataset.schema,
           table: element.dataset.name,
-          connectionId: state.activeId
+          connectionId: connId
         };
       }
       const key = element.dataset.key ?? "";
       const opening = !state.expanded.has(key);
       if (opening) state.expanded.add(key);
       else state.expanded.delete(key);
-      if (opening && element.dataset.act === "toggle-table" && element.dataset.schema && element.dataset.name) {
-        ensureTableDetails(state.activeId, element.dataset.schema, element.dataset.name);
+      if (opening && element.dataset.schema && element.dataset.name) {
+        ensureTableDetails(connId, element.dataset.schema, element.dataset.name);
       }
       renderSidebar();
       break;
@@ -24890,12 +25292,16 @@ function onClick(event) {
       void request("db.connections.list").then(async (list) => {
         const meta2 = list.connections.find((connection) => connection.id === id);
         if (!meta2) return;
-        await request("db.connections.save", {
+        const res = await request("db.connections.save", {
           id,
           connection: { ...meta2, pinned: !meta2.pinned }
         });
+        if (!res.ok) {
+          toast(`\u7F6E\u9876\u5931\u8D25\uFF1A${res.error}`, "error");
+          return;
+        }
         await loadConnections();
-      });
+      }).catch((error) => toast(`\u7F6E\u9876\u5931\u8D25\uFF1A${message(error)}`, "error"));
       break;
     }
     case "execute":
@@ -24921,8 +25327,19 @@ function onClick(event) {
       break;
     case "transfer":
       if (tableTab) {
-        state.dialog = { kind: "transfer", tabId: tableTab.id, target: state.activeId ?? "", targetTable: "", message: "" };
+        const initialTarget = state.activeId ?? state.connections[0]?.id ?? "";
+        const dlg = {
+          kind: "transfer",
+          tabId: tableTab.id,
+          target: initialTarget,
+          targetTable: "",
+          targetTables: [],
+          loading: true,
+          message: ""
+        };
+        state.dialog = dlg;
         renderDialog();
+        void loadTransferTables(dlg, initialTarget);
       } else toast("\u8BF7\u5148\u6253\u5F00\u4E00\u4E2A\u8868\u6570\u636E\u6807\u7B7E", "error");
       break;
     case "more": {
@@ -24958,9 +25375,12 @@ function onClick(event) {
       if (tab) {
         tab.sort = next;
         persistNow();
-        if (tab.kind === "table") void loadTable(tab, 0);
-        else {
-          tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab));
+        if (tab.kind === "table") {
+          tab.offsetStack = [];
+          void loadTable(tab, 0);
+        } else {
+          const base2 = tab.rawResult ?? tab.result ?? emptyResult();
+          tab.result = shapeResult(base2, tab.sort, filtersFor(tab));
           renderPane();
         }
       }
@@ -24984,6 +25404,12 @@ function onClick(event) {
       renderDialog();
       break;
     }
+    case "cell-set-null": {
+      const wrap = element.closest(".cell-edit-wrap");
+      const input = wrap?.querySelector(".cell-input");
+      if (input) finishCellEdit(input, false, true);
+      break;
+    }
     case "add-row":
       if (tableTab) addRow(tableTab);
       break;
@@ -25000,10 +25426,17 @@ function onClick(event) {
       if (tableTab) rollbackEdits(tableTab);
       break;
     case "prev-page":
-      if (tableTab) void loadTable(tableTab, Math.max(0, tableTab.offset - tableTab.pageSize));
+      if (tableTab) {
+        const prevOffset = tableTab.offsetStack.length ? tableTab.offsetStack.pop() : Math.max(0, tableTab.offset - tableTab.pageSize);
+        void loadTable(tableTab, prevOffset);
+      }
       break;
     case "next-page":
-      if (tableTab) void loadTable(tableTab, tableTab.offset + tableTab.pageSize);
+      if (tableTab) {
+        const step = Math.max(1, tableTab.result?.rowCount || tableTab.pageSize);
+        tableTab.offsetStack.push(tableTab.offset);
+        void loadTable(tableTab, tableTab.offset + step);
+      }
       break;
     case "close-dialog":
       state.dialog = null;
@@ -25020,12 +25453,8 @@ function onClick(event) {
       const entry = state.history.find((item) => item.id === id);
       if (entry) {
         let query = state.tabs.find((item) => item.kind === "query" && item.id === state.activeTabId);
-        if (!query) {
-          query = state.tabs.find((item) => item.kind === "query");
-        }
-        if (!query) {
-          query = newQuery(entry.sql);
-        }
+        if (!query) query = state.tabs.find((item) => item.kind === "query");
+        if (!query) query = newQuery(entry.sql);
         query.sql = entry.sql;
         query.connectionId = entry.connectionId;
         const handle = editors.get(query.id);
@@ -25080,19 +25509,22 @@ function onDblClick(event) {
   const element = actionOf(event.target);
   if (!element) return;
   if (element.dataset.act === "cell-click") {
+    const isNull = element.dataset.null === "1";
     const value = element.dataset.value ?? "";
     const tab = activeTab();
     const row = Number(element.dataset.row);
     const col = Number(element.dataset.col);
     if (tab?.kind === "table" && editable2(tab) && row >= 0) {
-      let editValue = value === "NULL" ? "" : value;
+      let editValue = isNull ? "" : value;
+      let originallyNull = isNull;
       const columnName = tab.columns[col]?.name;
       const draft = columnName ? tab.drafts.get(rowTempId(tab, row)) : void 0;
       if (draft && columnName && Object.prototype.hasOwnProperty.call(draft.values, columnName)) {
         const draftValue = draft.values[columnName];
+        originallyNull = draftValue === null;
         editValue = draftValue === null ? "" : String(draftValue);
       }
-      startCellEdit(element, editValue, { row, col });
+      startCellEdit(element, editValue, originallyNull, { row, col });
       return;
     }
     if (value.length > 60) {
@@ -25106,12 +25538,15 @@ function onDblClick(event) {
     const draft = tab.drafts.get(element.dataset.draft ?? "");
     const column = element.dataset.col ?? "";
     if (!draft) return;
-    startCellEdit(element, String(draft.values[column] ?? ""), { draft: draft.tempId, column });
+    const val = draft.values[column];
+    startCellEdit(element, val === null ? "" : String(val ?? ""), val === null, { draft: draft.tempId, column });
   }
 }
-function startCellEdit(td, value, target) {
-  td.innerHTML = `<input class="cell-input" value="${attr(value)}">`;
+function startCellEdit(td, value, originallyNull, target) {
+  td.innerHTML = `<div class="cell-edit-wrap"><input class="cell-input" value="${attr(value)}"><button type="button" class="cell-null-btn" data-act="cell-set-null" title="\u8BBE\u4E3A NULL">NULL</button></div>`;
   const input = td.querySelector("input");
+  input.dataset.origNull = originallyNull ? "1" : "0";
+  input.dataset.touched = "0";
   if ("row" in target) {
     input.dataset.row = String(target.row);
     input.dataset.col = String(target.col);
@@ -25122,7 +25557,7 @@ function startCellEdit(td, value, target) {
   input.focus();
   input.select();
 }
-function finishCellEdit(input, cancel) {
+function finishCellEdit(input, cancel, forceNull = false) {
   if (!input.isConnected) return;
   const tab = activeTab();
   if (tab?.kind !== "table") {
@@ -25133,13 +25568,13 @@ function finishCellEdit(input, cancel) {
     renderPane();
     return;
   }
-  const value = input.value;
+  const nextValue = forceNull ? null : input.dataset.origNull === "1" && input.dataset.touched !== "1" && input.value === "" ? null : input.value;
   if (input.dataset.draft !== void 0) {
     const draft = tab.drafts.get(input.dataset.draft);
     const column = input.dataset.column ?? "";
-    if (draft) draft.values[column] = value === "" ? null : value;
+    if (draft) draft.values[column] = nextValue;
   } else {
-    editCell(tab, Number(input.dataset.row), Number(input.dataset.col), value);
+    editCell(tab, Number(input.dataset.row), Number(input.dataset.col), nextValue);
   }
   renderPane();
 }
@@ -25177,6 +25612,7 @@ function onChange(event) {
     const tab = activeTab();
     if (tab?.kind === "table") {
       tab.pageSize = Math.max(1, Math.min(1e3, Number(element.value) || 100));
+      tab.offsetStack = [];
       void loadTable(tab, 0);
     }
     return;
@@ -25195,9 +25631,12 @@ function onChange(event) {
     if (element.value.trim()) tab.filters[column] = element.value;
     else delete tab.filters[column];
     persistNow();
-    if (tab.kind === "table") void loadTable(tab, 0);
-    else {
-      tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab));
+    if (tab.kind === "table") {
+      tab.offsetStack = [];
+      void loadTable(tab, 0);
+    } else {
+      const base2 = tab.rawResult ?? tab.result ?? emptyResult();
+      tab.result = shapeResult(base2, tab.sort, filtersFor(tab));
       renderPane();
     }
     return;
@@ -25219,15 +25658,16 @@ function onChange(event) {
   }
   if (element instanceof HTMLSelectElement && element.dataset.act === "transfer-conn") {
     if (state.dialog?.kind === "transfer") {
-      state.dialog = { ...state.dialog, target: element.value };
-      renderDialog();
+      void loadTransferTables(state.dialog, element.value);
     }
+    return;
   }
   if (element instanceof HTMLSelectElement && element.dataset.act === "transfer-table") {
     if (state.dialog?.kind === "transfer") {
       state.dialog = { ...state.dialog, targetTable: element.value };
       renderDialog();
     }
+    return;
   }
   if (element.dataset.field && state.dialog?.kind === "connection") {
     const dialog = state.dialog;
@@ -25238,14 +25678,18 @@ function onChange(event) {
       dialog.draft.port = value === "postgres" ? "5432" : "3306";
       if (value === "ccloud") {
         dialog.draft.ccloudProject = "";
-        dialog.draft.ccloudEnv = "auto";
+        dialog.draft.ccloudEnv = "non-pro";
         dialog.draft.ccloudDbFilter = "";
         dialog.draft.ccloudResource = "";
         dialog.draft.readOnly = true;
+        dialog.userPickedProject = false;
+        dialog.workspaceNotice = void 0;
         void loadCCloudConfigForDialog(dialog);
       }
       renderDialog();
     } else if (field === "ccloudProject") {
+      dialog.userPickedProject = true;
+      dialog.workspaceNotice = void 0;
       void loadCCloudConfigForProject(dialog, String(value));
     } else if (field === "ccloudEnv") {
       dialog.draft.ccloudResource = "";
@@ -25256,6 +25700,10 @@ function onChange(event) {
 function onInput(event) {
   const element = event.target;
   if (!(element instanceof HTMLInputElement)) return;
+  if (element.classList.contains("cell-input")) {
+    element.dataset.touched = "1";
+    return;
+  }
   if (element.dataset.act === "filter-input") {
     const tab = activeTab();
     const column = element.dataset.col ?? "";
@@ -25263,13 +25711,19 @@ function onInput(event) {
     if (element.value.trim()) tab.filters[column] = element.value;
     else delete tab.filters[column];
     if (tab.kind === "query") {
-      tab.result = shapeResult(tab.result ?? emptyResult(), tab.sort, filtersFor(tab));
+      const base2 = tab.rawResult ?? tab.result ?? emptyResult();
+      tab.result = shapeResult(base2, tab.sort, filtersFor(tab));
       renderPane();
+      const nextInput = document.querySelector(`input[data-act="filter-input"][data-col="${CSS.escape(column)}"]`);
+      if (nextInput) {
+        nextInput.focus();
+        nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+      }
     }
   } else if (element.dataset.field === "ccloudDbFilter" && state.dialog?.kind === "connection") {
     state.dialog.draft.ccloudDbFilter = element.value;
     state.dialog.draft.ccloudResource = "";
-    renderCCloudDatabaseOptions(state.dialog);
+    renderCCloudDatabaseList(state.dialog);
   }
 }
 function onKeyDown(event) {
@@ -25329,6 +25783,10 @@ function onKeyDown(event) {
 function onMouseDown(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
+  if (target.closest('[data-act="cell-set-null"]')) {
+    event.preventDefault();
+    return;
+  }
   if (target.id === "splitter-v") {
     event.preventDefault();
     const startX = event.clientX;
@@ -25370,6 +25828,7 @@ async function testConnection(dialog) {
   renderDialog();
   try {
     const answer = await request("db.connections.test", {
+      ...dialog.id ? { id: dialog.id } : {},
       connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
       ...draft.password ? { password: draft.password } : {}
     });
@@ -25386,7 +25845,8 @@ async function saveConnection(dialog) {
     const answer = await request("db.connections.save", {
       ...dialog.id ? { id: dialog.id } : {},
       connection: buildConnectionInput(draft, dialog.ccloudConfig ?? null),
-      ...draft.password ? { password: draft.password } : {}
+      ...draft.password ? { password: draft.password } : {},
+      ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}
     });
     if (!answer.ok) {
       dialog.notice = `\u4FDD\u5B58\u5931\u8D25\uFF1A${answer.error}`;
@@ -25404,6 +25864,7 @@ async function saveConnection(dialog) {
 async function deleteConnection(id) {
   try {
     await request("db.connections.delete", { id });
+    delete state.schemasByConn[id];
     state.dialog = null;
     await loadConnections();
     toast("\u8FDE\u63A5\u5DF2\u5220\u9664", "success");
@@ -25438,6 +25899,7 @@ async function applyImport(tab, dialog) {
     }
     state.dialog = null;
     toast(`\u5DF2\u5BFC\u5165 ${answer.rowsAffected} \u884C`, "success");
+    tab.offsetStack = [];
     await loadTable(tab, 0);
   } catch (error) {
     toast(message(error), "error");
@@ -25449,7 +25911,9 @@ async function runTransfer(tab, dialog) {
     renderDialog();
     return;
   }
-  const [targetSchema, targetName] = dialog.targetTable.split(".");
+  const dot = dialog.targetTable.indexOf(".");
+  const targetSchema = dot >= 0 ? dialog.targetTable.slice(0, dot) : "";
+  const targetName = dot >= 0 ? dialog.targetTable.slice(dot + 1) : dialog.targetTable;
   const sourceRows = tab.result?.rows ?? [];
   if (!sourceRows.length) {
     dialog.message = "\u5F53\u524D\u8868\u6CA1\u6709\u53EF\u4F20\u8F93\u7684\u884C";
@@ -25486,7 +25950,7 @@ async function runTransfer(tab, dialog) {
 boot().catch((error) => {
   state.busy = false;
   state.bootLoading = null;
-  if (state.tabs.length === 0) newQuery();
+  if (!IS_NAVIGATOR && state.tabs.length === 0) newQuery();
   renderAll();
   toast(`\u521D\u59CB\u5316\u5931\u8D25\uFF1A${message(error)}`, "error");
 });

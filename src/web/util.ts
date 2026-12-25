@@ -19,14 +19,16 @@ function ccloudNormalize(text: string): string {
 }
 
 function ccloudTokens(text: string): string[] {
-  return text.toLowerCase()
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
     .replace(/seewo[\s_-]*/g, ' ')
     .split(/[^a-z0-9\u4e00-\u9fff]+/u)
-    .filter((token) => token.length >= ( /[\u4e00-\u9fff]/.test(token) ? 2 : 3 ) && !CCLOUD_STOP_TOKENS.has(token))
+    .filter((token) => token.length >= (/[\u4e00-\u9fff]/.test(token) ? 2 : 3) && !CCLOUD_STOP_TOKENS.has(token))
 }
 
 /** Filters by DB name/identity/host and ranks project-related resources to the top. */
-export function rankCCloudResources<T extends { name: string; identity?: string; masterHost?: string }>(
+export function rankCCloudResources<T extends { name: string; identity?: string; masterHost?: string; desc?: string }>(
   resources: T[],
   projectName: string,
   appNames: string[] = [],
@@ -36,14 +38,71 @@ export function rankCCloudResources<T extends { name: string; identity?: string;
   const query = filter.trim().toLowerCase()
   return resources
     .map((item, index) => {
-      const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ''}`)
+      const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ''} ${item.desc ?? ''}`)
       const score = tokens.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0)
       return { item, index, related: score > 0, score }
     })
-    .filter(({ item }) => !query || [item.name, item.identity ?? '', item.masterHost ?? '']
+    .filter(({ item }) => !query || [item.name, item.identity ?? '', item.masterHost ?? '', item.desc ?? '']
       .some((field) => field.toLowerCase().includes(query)))
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map(({ item, related }) => ({ item, related }))
+}
+
+function matchesCCloudEnvFilter(entry: CCloudRankedResource, envFilter: string): boolean {
+  if (!envFilter || envFilter === 'all') return true
+  if (envFilter === 'non-pro') return !entry.item.production && entry.item.env !== 'pro'
+  return entry.item.env === envFilter
+}
+
+function matchesCCloudSearch(entry: CCloudRankedResource, query: string): boolean {
+  if (!query) return true
+  const { item, reasons } = entry
+  return [item.name, item.identity ?? '', item.masterHost ?? '', item.desc ?? '', item.env, ...(reasons ?? [])]
+    .some((field) => field.toLowerCase().includes(query))
+}
+
+/**
+ * Splits worker-ranked resources into `recommended` (L0~L3) and `others` for the selected env filter
+ * (`'non-pro'` | `'all'` | specific env like `'test'` / `'dev'` / `'uat'` / `'pro'`).
+ */
+export function ccloudTieredResources(
+  config: CCloudConfigResponse | null,
+  envFilter: string,
+  projectName = '',
+  appNames: string[] = [],
+  filter = ''
+): { recommended: CCloudRankedResource[]; others: CCloudRankedResource[]; totalInEnv: number } {
+  if (!config) return { recommended: [], others: [], totalInEnv: 0 }
+  const resolvedEnv = envFilter === 'auto' ? (config.env ?? 'non-pro') : envFilter
+  const query = filter.trim().toLowerCase()
+
+  let allRecommended: CCloudRankedResource[] = []
+  let allOthers: CCloudRankedResource[] = []
+  if (config.recommended || config.others) {
+    allRecommended = (config.recommended ?? []).filter((e) => matchesCCloudEnvFilter(e, resolvedEnv))
+    allOthers = (config.others ?? []).filter((e) => matchesCCloudEnvFilter(e, resolvedEnv))
+  } else if (config.environments?.length) {
+    const groups = config.environments.filter((g) =>
+      resolvedEnv === 'all' ? true : resolvedEnv === 'non-pro' ? g.env !== 'pro' : g.env === resolvedEnv
+    )
+    allRecommended = groups.flatMap((g) => g.projectDatabases)
+    allOthers = groups.flatMap((g) => g.otherResources)
+  } else {
+    const base = (config.resources ?? []).filter((item) =>
+      resolvedEnv === 'all' ? true : resolvedEnv === 'non-pro' ? !item.production && item.env !== 'pro' : item.env === resolvedEnv
+    )
+    const ranked = rankCCloudResources(base, projectName, appNames)
+      .map(({ item, related }, index) => ({ item, related, score: -index }))
+    allRecommended = ranked.filter((e) => e.related)
+    allOthers = ranked.filter((e) => !e.related)
+  }
+
+  const totalInEnv = allRecommended.length + allOthers.length
+  return {
+    recommended: allRecommended.filter((e) => matchesCCloudSearch(e, query)),
+    others: allOthers.filter((e) => matchesCCloudSearch(e, query)),
+    totalInEnv
+  }
 }
 
 /** Uses the worker's project -> environment -> databases mapping when present; keeps client-side filtering. */
@@ -54,21 +113,15 @@ export function ccloudRankedForEnv(
   appNames: string[],
   filter = ''
 ): CCloudRankedResource[] {
-  const group = config?.environments?.find((item) => item.env === env)
-  const ranked: CCloudRankedResource[] = group
-    ? [...group.projectDatabases, ...group.otherResources]
-    : rankCCloudResources((config?.resources ?? []).filter((item) => item.env === env), projectName, appNames)
-        .map(({ item, related }, index) => ({ item, related, score: -index }))
-  const query = filter.trim().toLowerCase()
-  if (!query) return ranked
-  return ranked.filter(({ item }) => [item.name, item.identity ?? '', item.masterHost ?? '']
-    .some((field) => field.toLowerCase().includes(query)))
+  const { recommended, others } = ccloudTieredResources(config, env, projectName, appNames, filter)
+  return [...recommended, ...others]
 }
 
 /** Secondary hint for a project dropdown entry; never replaces the real project name. */
 export function ccloudProjectHint(project: CCloudProject): string {
   const branches = project.branches?.length ? project.branches : project.branch ? [project.branch] : []
-  return `${branches.length ? ` [${branches.join(', ')}]` : ''} · ${project.path}`
+  const errTag = project.error ? ' [配置解析失败]' : ''
+  return `${branches.length ? ` [${branches.join(', ')}]` : ''}${errTag} · ${project.path}`
 }
 
 /** Compact filter syntax: `>10`, `<=5`, `=x`, `!=x`, `NULL`, `!NULL`, plain text = contains. */
@@ -200,7 +253,21 @@ function matches(value: Cell, filter: FilterSpec): boolean {
   }
 }
 
-/** Client-side sort/filter for query-result tabs (table tabs do this in the worker). */
+const NUMERIC_TEXT = /^-?\d+(?:\.\d+)?$/
+
+function toComparableNumber(value: Cell): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (NUMERIC_TEXT.test(trimmed)) {
+      const n = Number(trimmed)
+      if (Number.isFinite(n)) return n
+    }
+  }
+  return null
+}
+
+/** Client-side sort/filter for query-result tabs (numeric-string aware so CCloud ASCII results sort numerically). */
 export function shapeResult(result: QueryResult, sort: SortSpec[], filters: FilterSpec[]): QueryResult {
   const index = new Map(result.columns.map((column, i) => [column, i]))
   let rows = result.rows.filter((row) => filters.every((filter) => {
@@ -218,8 +285,10 @@ export function shapeResult(result: QueryResult, sort: SortSpec[], filters: Filt
         if (left === null && right !== null) order = -1
         else if (left !== null && right === null) order = 1
         else if (left !== right) {
-          order = typeof left === 'number' && typeof right === 'number'
-            ? left - right
+          const leftNum = toComparableNumber(left)
+          const rightNum = toComparableNumber(right)
+          order = leftNum !== null && rightNum !== null
+            ? leftNum - rightNum
             : String(left).localeCompare(String(right))
         }
         if (order) return spec.dir === 'desc' ? -order : order
