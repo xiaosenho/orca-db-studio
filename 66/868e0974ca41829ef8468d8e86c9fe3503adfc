@@ -1,0 +1,33 @@
+orca-plugin.json
+  2d85ae2f7e92a2c9 5
+package.json
+  2d85ae2f7e92a2c9 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "66868e0974ca41829ef8468d8e86c9fe3503adfc",
+  "prompts": {
+    "2d85ae2f7e92a2c9": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e8223bd3-9740-423f-a64d-6c3ec1a40753",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 2,
+      "total_deletions": 2,
+      "accepted_lines": 2,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/1edebb8c2b37360e21e39eb24ce3fff5644c023c0e3f8e3692ab21ec2748abf1",
+      "token_usage": {
+        "input_tokens": 50693,
+        "output_tokens": 5680,
+        "cache_read_tokens": 468700,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
