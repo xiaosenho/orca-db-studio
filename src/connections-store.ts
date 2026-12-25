@@ -180,7 +180,11 @@ export class ConnectionStore {
     await this.services.storage.set(STORAGE_CONNECTIONS, next)
     await this.services.secrets.delete(secretKey(id))
     const active = await this.activeId()
-    const activeId = active === id ? (next[0]?.id ?? null) : active
+    // Deleting the active connection clears selection instead of auto-selecting & reloading the first remaining DB.
+    // Deleting an unselected connection leaves the active selection untouched.
+    const activeId = active === id
+      ? null
+      : (active && next.some((c) => c.id === active) ? active : null)
     await this.services.storage.set(STORAGE_ACTIVE, activeId)
     // Clean any workspace bindings pointing to the deleted connection.
     const rawBindings = await this.services.storage.get(STORAGE_WORKSPACE_ACTIVE)

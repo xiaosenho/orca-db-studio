@@ -35,38 +35,112 @@ const execFileAsync = promisify(execFile)
 const CLI_TIMEOUT_MS = 60_000
 const CLI_MAX_BUFFER = 8 * 1024 * 1024
 const BACKEND_ROW_CAP = 1000
-const QUERY_SPACING_MS = 150
+const MAX_CONCURRENT_HIGH = 3
+const MAX_CONCURRENT_LOW = 1
+const LOW_PRIORITY_SPACING_MS = 100
 
-/** Single-worker queue with spacing so quick queries never burst the CCloud API. */
-let queryQueue: Promise<void> = Promise.resolve()
-let lastQueryAt = 0
+export type CCloudQueryPriority = 'high' | 'low'
 
-function enqueueQuery<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const queued = queryQueue.then(async () => {
-    if (signal?.aborted) throw new QueryError('查询已取消。')
-    const wait = QUERY_SPACING_MS - (Date.now() - lastQueryAt)
-    if (lastQueryAt && wait > 0) {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          signal?.removeEventListener('abort', onAbort)
-          resolve()
-        }, wait)
-        const onAbort = () => {
-          clearTimeout(timer)
+type QueuedTask = {
+  priority: CCloudQueryPriority
+  run: () => Promise<unknown>
+  resolve: (value: unknown) => void
+  reject: (reason?: unknown) => void
+  signal?: AbortSignal
+  onAbort?: () => void
+}
+
+/**
+ * Priority-aware bounded concurrency scheduler for CCloud CLI queries:
+ * - Foreground ('high') queries run up to MAX_CONCURRENT_HIGH concurrently with zero artificial sleep.
+ * - Background ('low') discovery/probe queries yield to queued foreground work and stay throttled so they
+ *   never block or rate-limit interactive data/DDL queries.
+ */
+const highQueue: QueuedTask[] = []
+const lowQueue: QueuedTask[] = []
+let activeHigh = 0
+let activeLow = 0
+let lastLowQueryAt = 0
+let lowCooldownTimer: NodeJS.Timeout | null = null
+
+function drainCCloudQueue(): void {
+  while (activeHigh + activeLow < MAX_CONCURRENT_HIGH && highQueue.length > 0) {
+    const task = highQueue.shift()!
+    startTask(task)
+  }
+  // Low-priority tasks only run when no high-priority tasks are waiting and concurrency budget remains.
+  if (highQueue.length > 0 || lowQueue.length === 0) return
+  if (activeLow >= MAX_CONCURRENT_LOW || activeHigh + activeLow >= Math.max(1, MAX_CONCURRENT_HIGH - 1)) return
+  const wait = lastLowQueryAt ? LOW_PRIORITY_SPACING_MS - (Date.now() - lastLowQueryAt) : 0
+  if (wait > 0) {
+    if (!lowCooldownTimer) {
+      lowCooldownTimer = setTimeout(() => {
+        lowCooldownTimer = null
+        drainCCloudQueue()
+      }, wait)
+    }
+    return
+  }
+  const task = lowQueue.shift()!
+  startTask(task)
+}
+
+function startTask(task: QueuedTask): void {
+  if (task.onAbort) task.signal?.removeEventListener('abort', task.onAbort)
+  if (task.signal?.aborted) {
+    task.reject(new QueryError('查询已取消。'))
+    drainCCloudQueue()
+    return
+  }
+  if (task.priority === 'high') activeHigh++
+  else activeLow++
+  Promise.resolve()
+    .then(() => task.run())
+    .then(
+      (value) => task.resolve(value),
+      (error) => task.reject(error)
+    )
+    .finally(() => {
+      if (task.priority === 'high') {
+        activeHigh = Math.max(0, activeHigh - 1)
+      } else {
+        activeLow = Math.max(0, activeLow - 1)
+        lastLowQueryAt = Date.now()
+      }
+      drainCCloudQueue()
+    })
+}
+
+export function enqueueCCloudQuery<T>(
+  run: () => Promise<T>,
+  options?: { signal?: AbortSignal; priority?: CCloudQueryPriority }
+): Promise<T> {
+  const signal = options?.signal
+  const priority = options?.priority ?? 'high'
+  if (signal?.aborted) return Promise.reject(new QueryError('查询已取消。'))
+  return new Promise<T>((resolve, reject) => {
+    const queue = priority === 'high' ? highQueue : lowQueue
+    const task: QueuedTask = {
+      priority,
+      run: run as () => Promise<unknown>,
+      resolve: resolve as (value: unknown) => void,
+      reject,
+      ...(signal ? { signal } : {})
+    }
+    if (signal) {
+      const onAbort = () => {
+        const idx = queue.indexOf(task)
+        if (idx >= 0) {
+          queue.splice(idx, 1)
           reject(new QueryError('查询已取消。'))
         }
-        signal?.addEventListener('abort', onAbort, { once: true })
-      })
+      }
+      task.onAbort = onAbort
+      signal.addEventListener('abort', onAbort, { once: true })
     }
-    if (signal?.aborted) throw new QueryError('查询已取消。')
-    try {
-      return await run()
-    } finally {
-      lastQueryAt = Date.now()
-    }
+    queue.push(task)
+    drainCCloudQueue()
   })
-  queryQueue = queued.then(() => undefined, () => undefined)
-  return queued
 }
 
 /** SQL-capable resource types eligible for quick query. */
@@ -132,6 +206,18 @@ function sliceLineByColumnWidths(line: string, colWidths: number[]): string[] {
 
   const cells: string[] = []
   for (let col = 0; col < colWidths.length; col++) {
+    // For the final column (e.g. `Comment` in SHOW FULL COLUMNS), slice to the final `|` on the line
+    // so pipes or ambiguous-width Unicode punctuation inside comments are never truncated.
+    if (col === colWidths.length - 1) {
+      let endIdx = chars.length - 1
+      while (endIdx >= charIdx && chars[endIdx] === ' ') endIdx--
+      if (endIdx >= charIdx && chars[endIdx] === '|') endIdx--
+      let collected = chars.slice(charIdx, endIdx + 1).join('')
+      if (collected.startsWith(' ')) collected = collected.slice(1)
+      if (collected.endsWith(' ')) collected = collected.slice(0, -1)
+      cells.push(collected.trimEnd())
+      break
+    }
     const targetWidth = colWidths[col]
     let collected = ''
     let usedWidth = 0
@@ -316,6 +402,11 @@ export async function runCCloudCli(
       timeout: timeoutMs,
       maxBuffer: CLI_MAX_BUFFER,
       windowsHide: true,
+      env: {
+        ...process.env,
+        CCLOUD_DISABLE_UPDATE_CHECK: '1',
+        CI: '1'
+      },
       ...(signal ? { signal } : {})
     })
     return result.stdout ?? ''
@@ -422,17 +513,21 @@ export async function ccloudQuery(options: {
   sql: string
   dialect?: SqlDialect
   signal?: AbortSignal
+  priority?: CCloudQueryPriority
 }): Promise<CCloudQueryResult> {
   const dialect = options.dialect ?? 'ccloud'
   assertCCloudReadOnlyStatement(options.sql, dialect)
   const rawCommand = formatCCloudRawCommand(options.sql)
-  const stdout = await enqueueQuery(() => runCCloudCli([
+  const stdout = await enqueueCCloudQuery(() => runCCloudCli([
     'resource', 'query',
     '--cluster-id', String(options.clusterId),
     '--resource-id', String(options.resourceId),
     ...(options.psdcloudId ? ['--psdcloud-id', String(options.psdcloudId)] : []),
     '--raw-command', rawCommand
-  ], options.repoPath, options.signal), options.signal)
+  ], options.repoPath, options.signal), {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.priority ? { priority: options.priority } : {})
+  })
   const parsed = parseCliJson(stdout) as { data?: { querySuccess?: unknown; message?: unknown; result?: unknown } } | null
   const data = parsed?.data
   if (!data || typeof data !== 'object') {

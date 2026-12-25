@@ -253,6 +253,7 @@ export type ColumnInfo = {
   comment?: string
   defaultValue?: string | null
   autoIncrement?: boolean
+  collation?: string
 }
 
 export type TableInfo = {
@@ -270,6 +271,9 @@ export type TableIndexInfo = {
   unique: boolean
   primary?: boolean
   type?: string
+  comment?: string
+  /** Optional prefix lengths (MySQL Sub_part) keyed by column name. */
+  columnParts?: Record<string, number>
 }
 
 export type TableForeignKeyInfo = {
@@ -392,15 +396,132 @@ export type DdlResponse = { ok: true; ddl: string } | { ok: false; error: string
 export type TableDetailsResponse = { ok: true; details: TableDetails } | { ok: false; error: string }
 
 export type WorkbenchIntent =
-  | { kind: 'query'; connectionId?: string | null; sql?: string }
+  | { kind: 'database'; connectionId?: string | null; schema?: string }
+  | { kind: 'query'; connectionId?: string | null; schema?: string; sql?: string }
   | { kind: 'table'; connectionId?: string | null; schema: string; table: string }
   | { kind: 'ddl'; connectionId?: string | null; schema: string; table: string }
 
-export type WorkbenchOpenIntent = WorkbenchIntent & { id: string; workspaceId?: string }
+export type WorkbenchOpenIntent = WorkbenchIntent & {
+  id: string
+  workspaceId?: string
+  workbenchKey?: string
+}
 
 export type OpenWorkbenchResponse =
-  | { ok: true; path: string; workspaceId: string }
+  | { ok: true; path: string; relativePath: string; workspaceId: string; workbenchKey: string; label?: string }
   | { ok: false; error: string }
+
+/** Persisted per-database workbench descriptor & tab metadata (stored in `.dbstudio` / `orca.storage`). */
+export type WorkbenchTabMeta = {
+  id: string
+  kind: 'query' | 'table'
+  title: string
+  connectionId: string | null
+  sql?: string
+  schema?: string
+  table?: string
+  sort?: SortSpec[]
+  filters?: Record<string, string>
+  offset?: number
+  pageSize?: number
+}
+
+export type WorkbenchFileDocument = {
+  version: 1 | 2
+  workbenchKey?: string
+  connectionId?: string | null
+  schema?: string
+  label?: string
+  engine?: Engine
+  tabs: WorkbenchTabMeta[]
+  activeTabId: string | null
+  rowLimit?: number
+  ddlDialog?: { schema: string; table: string; connectionId: string | null } | null
+}
+
+/** Live UI tab snapshot kept in worker memory so panel unmount/remount hydrates with 0 DB/CLI queries. */
+export type CachedTabSnapshot = {
+  id: string
+  kind: 'query' | 'table'
+  title: string
+  connectionId: string | null
+  sql?: string
+  schema?: string
+  schemas?: string[]
+  tables?: TableInfo[]
+  rawResult?: QueryResult | null
+  table?: string
+  columns?: ColumnInfo[]
+  offset?: number
+  offsetStack?: number[]
+  pageSize?: number
+  result?: QueryResult | null
+  error?: string | null
+  sort?: SortSpec[]
+  filters?: Record<string, string>
+  selected?: { row: number; col: number } | null
+}
+
+export type CachedDdlDialogSnapshot = {
+  schema: string
+  table: string
+  text: string
+  connectionId: string | null
+}
+
+export type WorkspaceUiSnapshot = {
+  version: 1
+  workspaceId: string
+  workbenchKey?: string
+  updatedAt: number
+  activeId?: string | null
+  tabs?: CachedTabSnapshot[]
+  activeTabId?: string | null
+  rowLimit?: number
+  selectedTable?: { schema: string; table: string; connectionId: string | null } | null
+  expanded?: string[]
+  search?: string
+  sidebarCollapsed?: boolean
+  splitSidebar?: number
+  splitPane?: number
+  ddlDialog?: CachedDdlDialogSnapshot | null
+}
+
+export type CachedSchemaSnapshot = {
+  schemas: string[]
+  activeSchema: string
+  tables: TableInfo[]
+  objects: SchemaObjects
+  at: number
+}
+
+export type SessionHydrateResponse = {
+  workspaceId: string
+  workbenchKey?: string
+  branch?: string
+  displayName?: string
+  connections: ConnectionMeta[]
+  activeId: string | null
+  workspaceActiveConnectionId: string | null
+  rowLimit: number
+  pinnedDatabases: string[]
+  history: QueryHistoryEntry[]
+  schemasByConn: Record<string, CachedSchemaSnapshot>
+  tableDetails: Record<string, TableDetails>
+  ui: WorkspaceUiSnapshot | null
+  workbenchFile: unknown | null
+  ccloudConfig?: CCloudConfigResponse
+  ccloudProjects?: CCloudProject[]
+  /** True when the worker already holds a live UI or schema cache for this workspace/workbench (zero reload needed). */
+  hydrated: boolean
+}
+
+export type SessionSaveInput = {
+  workspaceId?: string
+  workbenchKey?: string
+  surface?: 'navigator' | 'workbench'
+  patch: Partial<Omit<WorkspaceUiSnapshot, 'version' | 'workspaceId' | 'updatedAt'>>
+}
 
 declare module 'orca' {
   interface PluginRequests {
@@ -413,7 +534,7 @@ declare module 'orca' {
     }
     'db.connections.save': {
       input: { connection: ConnectionInput; id?: string; password?: string; clearPassword?: boolean; workspaceId?: string }
-      output: { ok: true; connection: ConnectionMeta; reused?: boolean } | { ok: false; error: string }
+      output: { ok: true; connection: ConnectionMeta; reused?: boolean; connections?: ConnectionMeta[]; activeId?: string | null } | { ok: false; error: string }
     }
     'db.connections.delete': {
       input: { id: string }
@@ -428,11 +549,19 @@ declare module 'orca' {
       output: { rowLimit: number }
     }
     'db.schema': {
-      input: { connectionId?: string | null; schema?: string }
+      input: { connectionId?: string | null; schema?: string; refresh?: boolean }
       output: SchemaResponse | { ok: false; error: string }
     }
     'db.query': {
-      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number; allowProduction?: boolean }
+      input: {
+        connectionId?: string | null
+        sql: string
+        schema?: string
+        limit?: number
+        allowProduction?: boolean
+        workbenchKey?: string
+        tabId?: string
+      }
       output: QueryResponse
     }
     'db.table': {
@@ -444,27 +573,35 @@ declare module 'orca' {
         offset?: number
         sort?: SortSpec[]
         filters?: FilterSpec[]
+        workbenchKey?: string
+        tabId?: string
       }
       output: QueryResponse
     }
     'db.ddl': {
-      input: { connectionId?: string | null; schema: string; table: string }
+      input: {
+        connectionId?: string | null
+        schema: string
+        table: string
+        refresh?: boolean
+        workbenchKey?: string
+      }
       output: DdlResponse
     }
     'db.tableMeta': {
-      input: { connectionId?: string | null; schema: string; table: string }
+      input: { connectionId?: string | null; schema: string; table: string; refresh?: boolean }
       output: TableDetailsResponse
     }
     'db.openWorkbench': {
-      input: { intent?: WorkbenchIntent; workspaceId?: string }
+      input: { intent?: WorkbenchIntent; workspaceId?: string; connectionId?: string | null; schema?: string }
       output: OpenWorkbenchResponse
     }
     'db.takeOpenIntent': {
-      input: { workspaceId?: string } | undefined
+      input: { workspaceId?: string; workbenchKey?: string } | undefined
       output: WorkbenchOpenIntent | null
     }
     'db.ackOpenIntent': {
-      input: { id: string; workspaceId?: string }
+      input: { id: string; workspaceId?: string; workbenchKey?: string }
       output: { ok: true }
     }
     'db.edits': {
@@ -475,11 +612,11 @@ declare module 'orca' {
       output: { entries: QueryHistoryEntry[] }
     }
     'db.workbench.load': {
-      input: { workspaceId?: string } | undefined
+      input: { workspaceId?: string; workbenchKey?: string } | undefined
       output: { file: unknown }
     }
     'db.workbench.save': {
-      input: { file: unknown; workspaceId?: string }
+      input: { file: unknown; workspaceId?: string; workbenchKey?: string }
       output: { ok: true }
     }
     'db.pinnedDatabases.list': {
@@ -514,13 +651,27 @@ declare module 'orca' {
       output: CCloudProbeResponse
     }
     'db.workspace.state': {
-      input: { workspaceId?: string } | undefined
+      input: { workspaceId?: string; refresh?: boolean } | undefined
       output: WorkspaceStateResponse
+    }
+    'db.session.hydrate': {
+      input: {
+        workspaceId?: string
+        workbenchKey?: string
+        connectionId?: string | null
+        schema?: string
+        surface?: 'navigator' | 'workbench'
+      } | undefined
+      output: SessionHydrateResponse
+    }
+    'db.session.save': {
+      input: SessionSaveInput
+      output: { ok: true }
     }
   }
 
   interface PluginPanelEvents {
-    'db.changed': { connections: ConnectionMeta[]; activeId: string | null }
+    'db.changed': { connections: ConnectionMeta[]; activeId: string | null; reason?: 'save' | 'delete' | 'active' }
     'db.openIntent': WorkbenchOpenIntent
     'db.pinnedDatabases': { keys: string[] }
     'db.workspaceChanged': { workspaceId?: string; branch?: string; displayName?: string }

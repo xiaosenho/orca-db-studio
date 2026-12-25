@@ -68,6 +68,37 @@ export class DriverPool {
   async run<T>(config: DriverConfig, fn: (driver: DatabaseDriver) => Promise<T>): Promise<T> {
     const id = config.id ?? 'default'
     const key = configKey(config)
+    // CCloudDriver is stateless (each query runs through ccloud-cli's priority concurrency scheduler),
+    // so do not serialize concurrent CCloud queries behind a single-connection socket mutex.
+    if (config.engine === 'ccloud') {
+      let entry = this.entries.get(id)
+      if (!entry || entry.key !== key) {
+        const driver = createDriver('ccloud')
+        await driver.connect(config)
+        entry = { key, driver, timer: null }
+        this.entries.set(id, entry)
+      }
+      if (entry.timer) {
+        clearTimeout(entry.timer)
+        entry.timer = null
+      }
+      const current = entry
+      try {
+        return await fn(current.driver)
+      } finally {
+        if (this.entries.get(id) === current) {
+          if (current.timer) clearTimeout(current.timer)
+          current.timer = setTimeout(() => {
+            if (this.entries.get(id) === current) {
+              this.entries.delete(id)
+              void current.driver.close().catch(() => {})
+            }
+          }, 180_000)
+          if (typeof current.timer.unref === 'function') current.timer.unref()
+        }
+      }
+    }
+
     const previous = this.queues.get(id) ?? Promise.resolve()
     let release!: () => void
     const nextGate = new Promise<void>((resolve) => { release = resolve })

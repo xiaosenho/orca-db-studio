@@ -1,7 +1,8 @@
 import { assert, test } from 'orca/testing'
 import {
-  ccloudProjectHint, ccloudRankedForEnv, ccloudTieredResources, defaultCCloudProjectId, parseCsv, parseFilter,
-  parseJsonRows, rankCCloudResources, shapeResult, toCsv, toJson, toSqlInserts
+  ccloudEnvColorToken, ccloudEnvTone, ccloudGroupEnvTone, ccloudProjectHint, ccloudRankedForEnv, ccloudTieredResources,
+  defaultCCloudProjectId, mergeColumnInfoLists, parseCsv, parseFilter, parseJsonRows, rankCCloudResources, shapeResult,
+  toCsv, toJson, toSqlInserts
 } from './util'
 import type { CCloudConfigResponse, QueryResult } from '../protocol'
 
@@ -128,6 +129,44 @@ test('ccloudTieredResources and ccloudRankedForEnv support non-pro default, sear
     ccloudProjectHint({ id: 'ws-err', name: 'broken', path: '/repos/broken', error: 'YAML parse error' }),
     /配置解析失败/
   )
+})
+
+test('CCloud environment color mapping unifies dev=green, test/fat/fatone/uat=red, pro/prod=blue', () => {
+  // dev -> green ('dev' / 'success')
+  for (const env of ['dev', 'DEV', 'develop', 'development']) {
+    assert.equal(ccloudEnvTone(env), 'dev')
+    assert.equal(ccloudEnvColorToken(env), 'success')
+  }
+  // test / fat / fatone / uat -> red ('test' / 'danger')
+  for (const env of ['test', 'TEST', 'fat', 'FAT', 'fatone', 'uat', 'pre', 'qa', 'sit']) {
+    assert.equal(ccloudEnvTone(env), 'test')
+    assert.equal(ccloudEnvColorToken(env), 'danger')
+  }
+  // pro / prod -> blue ('pro' / 'accent')
+  for (const env of ['pro', 'PRO', 'prod', 'production']) {
+    assert.equal(ccloudEnvTone(env), 'pro')
+    assert.equal(ccloudEnvColorToken(env), 'accent')
+  }
+  assert.equal(ccloudEnvTone('stress'), 'neutral')
+  assert.equal(ccloudEnvColorToken('unknown'), 'neutral')
+
+  // Group header tone detection
+  assert.equal(ccloudGroupEnvTone('CCloud · dev'), 'dev')
+  assert.equal(ccloudGroupEnvTone('CCloud · test'), 'test')
+  assert.equal(ccloudGroupEnvTone('CCloud · fat'), 'test')
+  assert.equal(ccloudGroupEnvTone('CCloud · fatone'), 'test')
+  assert.equal(ccloudGroupEnvTone('CCloud · uat'), 'test')
+  assert.equal(ccloudGroupEnvTone('CCloud · pro'), 'pro')
+  assert.equal(ccloudGroupEnvTone('CCloud · prod'), 'pro')
+  assert.equal(ccloudGroupEnvTone('本地开发'), null)
+
+  // mergeColumnInfoLists preserves comments when primary lacks them
+  const merged = mergeColumnInfoLists(
+    [{ name: 'c_price', type: 'int', nullable: false, key: '' }],
+    [{ name: 'c_price', type: 'int', nullable: false, key: '', comment: '价格。单位：分', defaultValue: '-1' }]
+  )
+  assert.equal(merged[0].comment, '价格。单位：分')
+  assert.equal(merged[0].defaultValue, '-1')
 })
 
 test('export builders and parsers round-trip CSV and JSON', () => {

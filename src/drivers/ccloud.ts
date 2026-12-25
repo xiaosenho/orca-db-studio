@@ -11,7 +11,7 @@ import type {
 import { QueryError, quoteIdent } from '../query'
 import { buildTableSelectSql, sqlString } from '../sqlgen'
 import type { RawQueryResult } from '../query'
-import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
+import type { DatabaseDriver, DdlDriverOptions, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys', 'pg_catalog'])
 
@@ -56,9 +56,15 @@ export class CCloudDriver implements DatabaseDriver {
   private config: DriverConfig | null = null
   private currentSchema = ''
   private boundDatabase = ''
+  private fullMetaTables = new Set<string>()
 
   resolvedDatabase(): string | undefined {
     return this.boundDatabase || undefined
+  }
+
+  hasFullColumnMetadata(schema: string, table: string): boolean {
+    const key = `${schema || this.currentSchema}:${table}`
+    return this.fullMetaTables.has(key)
   }
 
   private isPostgres(): boolean {
@@ -188,14 +194,19 @@ export class CCloudDriver implements DatabaseDriver {
   }
 
   private async describeColumns(schema: string, table: string): Promise<ColumnInfo[]> {
+    const metaKey = `${schema || this.currentSchema}:${table}`
     if (this.isPostgres()) {
       const pgSchema = schema || 'public'
       const [colRes, pkRes] = await Promise.all([
         this.run(
-          `SELECT column_name, udt_name, data_type, is_nullable, column_default ` +
-          `FROM information_schema.columns ` +
-          `WHERE table_schema = ${sqlString(pgSchema, 'postgres')} AND table_name = ${sqlString(table, 'postgres')} ` +
-          `ORDER BY ordinal_position`
+          `SELECT c.column_name, c.udt_name, c.data_type, c.is_nullable, c.column_default, d.description AS column_comment ` +
+          `FROM information_schema.columns c ` +
+          `LEFT JOIN pg_namespace n ON n.nspname = c.table_schema ` +
+          `LEFT JOIN pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name ` +
+          `LEFT JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name AND NOT a.attisdropped ` +
+          `LEFT JOIN pg_description d ON d.objoid = cls.oid AND d.objsubid = a.attnum ` +
+          `WHERE c.table_schema = ${sqlString(pgSchema, 'postgres')} AND c.table_name = ${sqlString(table, 'postgres')} ` +
+          `ORDER BY c.ordinal_position`
         ),
         this.run(
           `SELECT a.attname AS column_name FROM pg_index i ` +
@@ -211,43 +222,81 @@ export class CCloudDriver implements DatabaseDriver {
       const dataIdx = resultColumn(colRes, ['data_type'])
       const nullIdx = resultColumn(colRes, ['is_nullable'])
       const defIdx = resultColumn(colRes, ['column_default'])
+      const commentIdx = resultColumn(colRes, ['column_comment', 'comment', 'description'])
       const pkSet = new Set(pkRes.rows.map((r) => String(r[0] ?? '').trim()).filter(Boolean))
+      if (commentIdx >= 0) this.fullMetaTables.add(metaKey)
+      else this.fullMetaTables.delete(metaKey)
       return colRes.rows.map((row) => {
         const name = String(row[nameIdx] ?? '').trim()
         const type = String((udtIdx >= 0 && row[udtIdx]) || (dataIdx >= 0 && row[dataIdx]) || '')
         const def = defIdx >= 0 && row[defIdx] !== null && row[defIdx] !== undefined ? String(row[defIdx]) : null
+        const comment = commentIdx >= 0 && row[commentIdx] !== null && row[commentIdx] !== undefined
+          ? String(row[commentIdx]).trim()
+          : ''
         return {
           name,
           type,
           nullable: nullIdx >= 0 ? String(row[nullIdx] ?? '').toUpperCase() === 'YES' : true,
           key: pkSet.has(name) ? 'PK' : '',
+          ...(comment ? { comment } : {}),
           defaultValue: def,
           autoIncrement: /nextval\(/i.test(def ?? '')
         }
       }).filter((col) => col.name)
     }
 
-    // Never qualify MySQL CCloud DESCRIBE with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
-    const result = await this.run(`DESCRIBE ${quoteIdent(table, 'mysql')}`)
+    // Never qualify MySQL CCloud SHOW FULL COLUMNS / DESCRIBE with `schema`.`table` — CCloud rejects it as "禁止跨库查询".
+    // Use `SHOW FULL COLUMNS FROM` (same single CLI call as DESCRIBE) so Comment & Collation are populated;
+    // keep backward-compatible parsing for DESCRIBE-shaped rows and fall back to DESCRIBE if needed.
+    const quotedTable = quoteIdent(table, 'mysql')
+    let result: CCloudQueryResult
+    try {
+      result = await this.run(`SHOW FULL COLUMNS FROM ${quotedTable}`)
+      if (resultColumn(result, ['field']) < 0) {
+        result = await this.run(`DESCRIBE ${quotedTable}`)
+      }
+    } catch {
+      result = await this.run(`DESCRIBE ${quotedTable}`)
+    }
     const fieldIdx = resultColumn(result, ['field'])
-    if (fieldIdx < 0) throw new QueryError(`DESCRIBE ${table} 未返回字段信息。`)
+    if (fieldIdx < 0) throw new QueryError(`SHOW FULL COLUMNS ${table} 未返回字段信息。`)
     const typeIdx = resultColumn(result, ['type'])
+    const collationIdx = resultColumn(result, ['collation'])
     const nullIdx = resultColumn(result, ['null'])
     const keyIdx = resultColumn(result, ['key'])
     const defaultIdx = resultColumn(result, ['default'])
     const extraIdx = resultColumn(result, ['extra'])
+    const commentIdx = resultColumn(result, ['comment'])
+    if (commentIdx >= 0) this.fullMetaTables.add(metaKey)
+    else this.fullMetaTables.delete(metaKey)
     const cell = (row: (string | number | boolean | null)[], idx: number): string =>
       idx >= 0 && row[idx] !== null && row[idx] !== undefined ? String(row[idx]) : ''
-    return result.rows.map((row) => ({
-      name: cell(row, fieldIdx),
-      type: cell(row, typeIdx),
-      nullable: cell(row, nullIdx).toUpperCase() === 'YES',
-      key: cell(row, keyIdx).toUpperCase() === 'PRI'
-        ? 'PK'
-        : cell(row, keyIdx).toUpperCase() === 'UNI' ? 'UNI' : '',
-      defaultValue: defaultIdx >= 0 && row[defaultIdx] !== null ? cell(row, defaultIdx) : null,
-      autoIncrement: /auto_increment/i.test(cell(row, extraIdx))
-    })).filter((column) => column.name)
+    const columns: ColumnInfo[] = []
+    for (const row of result.rows) {
+      const name = cell(row, fieldIdx).trim()
+      const type = cell(row, typeIdx).trim()
+      const comment = cell(row, commentIdx).trim()
+      // Handle wrapped multiline comment continuation rows when ASCII output lacks inner row borders.
+      if (!name && !type && !cell(row, nullIdx).trim() && comment && columns.length > 0) {
+        const prev = columns[columns.length - 1]
+        prev.comment = prev.comment ? `${prev.comment}\n${comment}` : comment
+        continue
+      }
+      if (!name) continue
+      const collation = cell(row, collationIdx).trim()
+      const rawKey = cell(row, keyIdx).toUpperCase()
+      columns.push({
+        name,
+        type,
+        nullable: cell(row, nullIdx).toUpperCase() === 'YES',
+        key: rawKey === 'PRI' ? 'PK' : rawKey === 'UNI' ? 'UNI' : rawKey === 'MUL' ? 'MUL' : '',
+        ...(comment ? { comment } : {}),
+        ...(collation && collation.toUpperCase() !== 'NULL' ? { collation } : {}),
+        defaultValue: defaultIdx >= 0 && row[defaultIdx] !== null && row[defaultIdx] !== undefined ? cell(row, defaultIdx) : null,
+        autoIncrement: /auto_increment/i.test(cell(row, extraIdx))
+      })
+    }
+    return columns
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {
@@ -261,10 +310,13 @@ export class CCloudDriver implements DatabaseDriver {
     }
   }
 
-  async ddl(schema: string, table: string): Promise<string> {
+  async ddl(schema: string, table: string, options?: DdlDriverOptions): Promise<string> {
     if (this.isPostgres()) {
       const pgSchema = schema || this.currentSchema || 'public'
-      const columns = await this.describeColumns(pgSchema, table)
+      const columns = options?.columns?.length ? options.columns : await this.describeColumns(pgSchema, table)
+      if (!options?.columns?.length && columns.length > 0) {
+        options?.onDiscovered?.({ columns })
+      }
       if (columns.length === 0) return `-- DDL not available for ${table}`
       const lines = columns.map((column) => {
         const parts = [`  ${quoteIdent(column.name, 'postgres')} ${column.type}`]
@@ -285,16 +337,29 @@ export class CCloudDriver implements DatabaseDriver {
     } catch {
       ddl = ''
     }
+    // Only fall back to DESCRIBE + SHOW INDEX when SHOW CREATE TABLE is actually truncated/incomplete or fails.
     if (!isDdlTruncated(ddl)) {
       return ddl
     }
-    // CCloud CLI truncates wide SHOW CREATE TABLE cells (~65 chars); reconstruct full DDL via DESCRIBE + SHOW INDEX.
+    // Reconstruct full DDL via DESCRIBE + SHOW INDEX: reuse any pre-cached metadata and run missing ones in parallel.
     try {
-      const columns = await this.describeColumns('', table)
+      const hasCachedColumns = Boolean(options?.columns?.length)
+      const hasCachedDetails = Boolean(options?.details)
+      const [columns, details] = await Promise.all([
+        hasCachedColumns ? Promise.resolve(options!.columns!) : this.describeColumns('', table),
+        hasCachedDetails
+          ? Promise.resolve(options!.details!)
+          : this.tableDetails('', table).catch(() => ({
+              indexes: [], foreignKeys: [], triggers: [], partitions: []
+            }))
+      ])
       if (columns.length > 0) {
-        const details = await this.tableDetails('', table).catch(() => ({
-          indexes: [], foreignKeys: [], triggers: [], partitions: []
-        }))
+        if (!hasCachedColumns || !hasCachedDetails) {
+          options?.onDiscovered?.({
+            ...(!hasCachedColumns ? { columns } : {}),
+            ...(!hasCachedDetails ? { details } : {})
+          })
+        }
         const lines = columns.map((column) => {
           const parts = [`  ${quoteIdent(column.name, 'mysql')} ${column.type || 'text'}`]
           if (!column.nullable) parts.push('NOT NULL')
@@ -307,6 +372,7 @@ export class CCloudDriver implements DatabaseDriver {
             )
           }
           if (column.autoIncrement) parts.push('AUTO_INCREMENT')
+          if (column.comment) parts.push(`COMMENT ${sqlString(column.comment, 'mysql')}`)
           return parts.join(' ')
         })
         const pkCols = details.indexes.find((idx) => idx.primary)?.columns
@@ -339,6 +405,7 @@ export class CCloudDriver implements DatabaseDriver {
         const name = String(row[nameIdx] ?? '').trim()
         const def = defIdx >= 0 ? String(row[defIdx] ?? '') : ''
         const colsMatch = /\(([^)]+)\)/.exec(def)
+        const methodMatch = /\bUSING\s+([a-zA-Z0-9_]+)/i.exec(def)
         const columns = (colsMatch?.[1] ?? '')
           .split(',')
           .map((part) => part.trim().replace(/^[a-zA-Z_][\w]*\./, '').replace(/"/g, ''))
@@ -347,7 +414,8 @@ export class CCloudDriver implements DatabaseDriver {
           name,
           columns,
           unique: /CREATE\s+UNIQUE\s+INDEX/i.test(def),
-          primary: /PRIMARY KEY/i.test(def) || /_pkey$/.test(name)
+          primary: /PRIMARY KEY/i.test(def) || /_pkey$/.test(name),
+          ...(methodMatch?.[1] ? { type: methodMatch[1].toUpperCase() } : {})
         }
       }).filter((idx) => idx.name)
       return { indexes, foreignKeys: [], triggers: [], partitions: [] }
@@ -357,30 +425,67 @@ export class CCloudDriver implements DatabaseDriver {
     const result = await this.run(`SHOW INDEX FROM ${quoteIdent(table, 'mysql')}`)
     const keyIdx = resultColumn(result, ['key_name'])
     const columnIdx = resultColumn(result, ['column_name'])
+    const seqIdx = resultColumn(result, ['seq_in_index'])
+    const subPartIdx = resultColumn(result, ['sub_part'])
     const uniqueIdx = resultColumn(result, ['non_unique'])
     const typeIdx = resultColumn(result, ['index_type'])
+    const indexCommentIdx = resultColumn(result, ['index_comment'])
+    const commentIdx = resultColumn(result, ['comment'])
     if (keyIdx < 0 || columnIdx < 0) {
       throw new QueryError(`SHOW INDEX FROM ${table} 未返回索引信息。`)
     }
-    const indexes = new Map<string, TableIndexInfo>()
-    for (const row of result.rows) {
+    type RawIndexGroup = {
+      entry: TableIndexInfo
+      orderedCols: Array<{ seq: number; order: number; name: string; subPart?: number }>
+    }
+    const groups = new Map<string, RawIndexGroup>()
+    result.rows.forEach((row, rowIndex) => {
       const name = String(row[keyIdx] ?? '').trim()
-      if (!name) continue
-      let entry = indexes.get(name)
-      if (!entry) {
-        entry = {
+      if (!name) return
+      let group = groups.get(name)
+      const rawIndexComment = indexCommentIdx >= 0 && row[indexCommentIdx] !== null && row[indexCommentIdx] !== undefined
+        ? String(row[indexCommentIdx]).trim()
+        : ''
+      const rawFallbackComment = commentIdx >= 0 && row[commentIdx] !== null && row[commentIdx] !== undefined
+        ? String(row[commentIdx]).trim()
+        : ''
+      const comment = rawIndexComment || (rawFallbackComment && rawFallbackComment.toLowerCase() !== 'disabled' ? rawFallbackComment : '')
+      if (!group) {
+        const entry: TableIndexInfo = {
           name,
           columns: [],
           unique: uniqueIdx >= 0 && String(row[uniqueIdx] ?? '1').trim() === '0',
           primary: name === 'PRIMARY',
-          ...(typeIdx >= 0 && row[typeIdx] ? { type: String(row[typeIdx]) } : {})
+          ...(typeIdx >= 0 && row[typeIdx] ? { type: String(row[typeIdx]).trim() } : {}),
+          ...(comment ? { comment } : {})
         }
-        indexes.set(name, entry)
+        group = { entry, orderedCols: [] }
+        groups.set(name, group)
+      } else if (comment && !group.entry.comment) {
+        group.entry.comment = comment
       }
       const column = String(row[columnIdx] ?? '').trim()
-      if (column && !entry.columns.includes(column)) entry.columns.push(column)
+      if (!column) return
+      const seqNum = seqIdx >= 0 ? Number(row[seqIdx]) : Number.NaN
+      const seq = Number.isFinite(seqNum) ? seqNum : rowIndex + 1
+      const subPartNum = subPartIdx >= 0 && row[subPartIdx] !== null && row[subPartIdx] !== ''
+        ? Number(row[subPartIdx])
+        : Number.NaN
+      const subPart = Number.isFinite(subPartNum) && subPartNum > 0 ? Math.floor(subPartNum) : undefined
+      group.orderedCols.push({ seq, order: rowIndex, name: column, ...(subPart ? { subPart } : {}) })
+    })
+    const indexes: TableIndexInfo[] = []
+    for (const { entry, orderedCols } of groups.values()) {
+      orderedCols.sort((a, b) => a.seq - b.seq || a.order - b.order)
+      const parts: Record<string, number> = {}
+      for (const col of orderedCols) {
+        if (!entry.columns.includes(col.name)) entry.columns.push(col.name)
+        if (col.subPart) parts[col.name] = col.subPart
+      }
+      if (Object.keys(parts).length > 0) entry.columnParts = parts
+      indexes.push(entry)
     }
-    return { indexes: [...indexes.values()], foreignKeys: [], triggers: [], partitions: [] }
+    return { indexes, foreignKeys: [], triggers: [], partitions: [] }
   }
 
   async schemaObjects(_schema: string): Promise<SchemaObjects> {

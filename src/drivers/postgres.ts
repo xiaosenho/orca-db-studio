@@ -9,11 +9,13 @@ import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOption
 type PgColumnRow = {
   table_name: string
   table_type: string
+  table_comment: string | null
   column_name: string
   data_type: string
   udt_name: string
   is_nullable: string
   column_default: string | null
+  column_comment: string | null
 }
 
 export class PostgresDriver implements DatabaseDriver {
@@ -64,10 +66,16 @@ export class PostgresDriver implements DatabaseDriver {
     const client = this.requireClient()
     const [columnsResult, pkResult] = await Promise.all([
       client.query<PgColumnRow>(
-        `SELECT t.table_name, t.table_type, c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default ` +
+        `SELECT t.table_name, t.table_type, td.description AS table_comment, ` +
+        `c.column_name, c.data_type, c.udt_name, c.is_nullable, c.column_default, d.description AS column_comment ` +
         `FROM information_schema.tables t ` +
         `JOIN information_schema.columns c ` +
         `  ON c.table_schema = t.table_schema AND c.table_name = t.table_name ` +
+        `LEFT JOIN pg_namespace n ON n.nspname = t.table_schema ` +
+        `LEFT JOIN pg_class cls ON cls.relnamespace = n.oid AND cls.relname = t.table_name ` +
+        `LEFT JOIN pg_description td ON td.objoid = cls.oid AND td.objsubid = 0 ` +
+        `LEFT JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name AND NOT a.attisdropped ` +
+        `LEFT JOIN pg_description d ON d.objoid = cls.oid AND d.objsubid = a.attnum ` +
         `WHERE t.table_schema = $1 ORDER BY t.table_name, c.ordinal_position`,
         [schema]
       ),
@@ -87,20 +95,24 @@ export class PostgresDriver implements DatabaseDriver {
     for (const row of columnsResult.rows) {
       let table = tables.get(row.table_name)
       if (!table) {
+        const tableComment = row.table_comment ? String(row.table_comment).trim() : ''
         table = {
           schema,
           name: row.table_name,
           kind: String(row.table_type ?? '').toUpperCase().includes('VIEW') ? 'view' : 'table',
+          ...(tableComment ? { comment: tableComment } : {}),
           columns: []
         }
         tables.set(row.table_name, table)
       }
       const key = keys.has(`${row.table_name}.${row.column_name}`) ? 'PK' : ''
+      const comment = row.column_comment ? String(row.column_comment).trim() : ''
       const column: ColumnInfo = {
         name: row.column_name,
         type: row.udt_name || row.data_type,
         nullable: row.is_nullable === 'YES',
         key,
+        ...(comment ? { comment } : {}),
         defaultValue: row.column_default ?? null,
         autoIncrement: /nextval\(/i.test(row.column_default ?? '')
       }
@@ -198,6 +210,7 @@ export class PostgresDriver implements DatabaseDriver {
     ])
     const indexes: TableIndexInfo[] = indexResult.rows.map((row) => {
       const columnsMatch = /\(([^)]+)\)/.exec(row.indexdef)
+      const methodMatch = /\bUSING\s+([a-zA-Z0-9_]+)/i.exec(row.indexdef)
       const parsed = (columnsMatch?.[1] ?? '')
         .split(',')
         .map((part) => part.trim().replace(/^[a-zA-Z_][\w]*\./, '').replace(/"/g, ''))
@@ -206,7 +219,8 @@ export class PostgresDriver implements DatabaseDriver {
         name: row.indexname,
         columns: parsed,
         unique: /CREATE\s+UNIQUE\s+INDEX/i.test(row.indexdef),
-        primary: /PRIMARY KEY/i.test(row.indexdef) || /_pkey$/.test(row.indexname)
+        primary: /PRIMARY KEY/i.test(row.indexdef) || /_pkey$/.test(row.indexname),
+        ...(methodMatch?.[1] ? { type: methodMatch[1].toUpperCase() } : {})
       }
     })
     const fks = new Map<string, TableForeignKeyInfo>()

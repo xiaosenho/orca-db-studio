@@ -3,13 +3,14 @@
 import './styles.css'
 import { createEditor, syncOrcaTypography, watchOrcaTypography, type EditorHandle } from './editor'
 import {
-  attr, ccloudProjectHint, ccloudTieredResources, copyText, defaultCCloudProjectId, esc, parseFilter, request,
-  saveFile, shapeResult, toast, uid, toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
+  attr, ccloudEnvColorToken, ccloudEnvTone, ccloudGroupEnvTone, ccloudProjectHint, ccloudTieredResources, copyText,
+  defaultCCloudProjectId, esc, mergeColumnInfoLists, parseFilter, request, saveFile, shapeResult, toast, uid, toCsv,
+  toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
-  Cell, CCloudConfigResponse, CCloudProject, CCloudRankedResource, CCloudResourceCandidate, ColumnInfo, ConnectionMeta,
-  Engine, FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SortSpec,
-  TableDetails, TableInfo, WorkbenchIntent, WorkbenchOpenIntent
+  CachedTabSnapshot, Cell, CCloudConfigResponse, CCloudProject, CCloudRankedResource, CCloudResourceCandidate, ColumnInfo, ConnectionMeta,
+  Engine, FilterSpec, QueryHistoryEntry, QueryResult, RowEdit, SchemaObjects, SessionHydrateResponse, SortSpec,
+  TableDetails, TableIndexInfo, TableInfo, WorkbenchFileDocument, WorkbenchIntent, WorkbenchOpenIntent, WorkspaceUiSnapshot
 } from '../protocol'
 
 type FormDraft = {
@@ -99,7 +100,7 @@ type Dialog =
       workspaceNotice?: { workspaceId: string; name: string; path: string }
     }
   | { kind: 'history' }
-  | { kind: 'ddl'; schema: string; table: string; text: string; loading: boolean }
+  | { kind: 'ddl'; schema: string; table: string; connectionId: string | null; text: string; loading: boolean }
   | { kind: 'export'; tabId: string; format: 'csv' | 'json' | 'sql' }
   | { kind: 'import'; tabId: string; text: string; columns: string[]; rows: Cell[][]; message: string }
   | { kind: 'transfer'; tabId: string; target: string; targetTable: string; targetTables: TableInfo[]; loading: boolean; message: string }
@@ -131,21 +132,14 @@ type State = {
   pinnedDatabases: Set<string>
 }
 
-type WorkbenchFile = {
-  version: 1
-  tabs: Array<{
-    id: string
-    kind: 'query' | 'table'
-    title: string
-    connectionId: string | null
-    sql?: string
-    schema?: string
-    table?: string
-    sort?: SortSpec[]
-    filters?: Record<string, string>
-  }>
-  activeTabId: string | null
-  rowLimit?: number
+type WorkbenchFile = WorkbenchFileDocument
+
+type WorkbenchScope = {
+  workbenchKey: string
+  connectionId: string
+  schema: string
+  label: string
+  engine?: Engine
 }
 
 const EMPTY_OBJECTS: SchemaObjects = { procedures: [], functions: [], triggers: [], events: [] }
@@ -168,18 +162,36 @@ const state: State = {
 
 const IS_NAVIGATOR = (globalThis as { __DB_MODE__?: string }).__DB_MODE__ === 'navigator'
 const editors = new Map<string, EditorHandle>()
-let persist: ((value: WorkbenchFile) => void) | null = null
+let persist: ((value: WorkbenchFile, immediate?: boolean) => void) | null = null
 let pendingWorkbench: WorkbenchFile | null = null
 let pendingWorkbenchWorkspaceId = ''
+let pendingWorkbenchKey = ''
 let saveTimer = 0
+let sessionSaveTimer = 0
+let pendingSessionWorkspaceId = ''
+let pendingSessionWorkbenchKey = ''
 let confirmAction: (() => void) | null = null
 let uiReady = false
 let frameWorkspaceId = ''
+let workbenchScope: WorkbenchScope | null = null
 let lastIntentId = ''
 let workspaceSwitchTimer = 0
 let workspaceLoadToken = 0
 const schemaLoadTokens = new Map<string, number>()
+const inFlightSchemaLoads = new Map<string, Promise<void>>()
 const queuedIntents: WorkbenchOpenIntent[] = []
+
+function activeWorkbenchKey(): string {
+  if (workbenchScope?.workbenchKey) return workbenchScope.workbenchKey
+  return frameWorkspaceId ? `legacy:${frameWorkspaceId}` : 'legacy:default'
+}
+
+function isSingleDbMeta(meta: ConnectionMeta): boolean {
+  if (meta.engine === 'sqlite') return true
+  if (meta.engine === 'ccloud') return (meta.ccloud?.resourceType ?? '').toLowerCase() !== 'postgresql'
+  if (meta.engine === 'mysql' && Boolean(meta.database?.trim())) return true
+  return false
+}
 
 function emptySchemaState(): ConnSchemaState {
   return { schemas: [], activeSchema: '', tables: [], objects: { ...EMPTY_OBJECTS }, loading: false }
@@ -309,10 +321,11 @@ function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigRespon
     const resource = ccloudSelectedResource(draft, ccloudConfig)
     if (!ccloudConfig || !resource) throw new Error('请先选择项目，并在其 .ccloud.yml 中选择一个数据库')
     const env = resource.env || 'unknown'
+    const envColor = ccloudEnvColorToken(env)
     return {
       engine: 'ccloud' as const,
       name: draft.name.trim() || resource.name,
-      color: (resource.production || env === 'pro') && draft.color === 'accent' ? 'danger' : draft.color,
+      color: draft.color === DEFAULT_DRAFT.color ? envColor : draft.color,
       readOnly: true,
       pinned: draft.pinned,
       production: Boolean(resource.production || env === 'pro'),
@@ -346,44 +359,258 @@ function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigRespon
 }
 
 function workbenchFile(): WorkbenchFile {
+  const ddlMeta = state.dialog?.kind === 'ddl'
+    ? { schema: state.dialog.schema, table: state.dialog.table, connectionId: state.dialog.connectionId }
+    : null
   return {
-    version: 1,
+    version: workbenchScope ? 2 : 1,
+    ...(workbenchScope
+      ? {
+          workbenchKey: workbenchScope.workbenchKey,
+          connectionId: workbenchScope.connectionId,
+          ...(workbenchScope.schema ? { schema: workbenchScope.schema } : {}),
+          label: workbenchScope.label,
+          ...(workbenchScope.engine ? { engine: workbenchScope.engine } : {})
+        }
+      : {}),
     tabs: state.tabs.map((tab) => ({
       id: tab.id,
       kind: tab.kind,
       title: tab.title,
       connectionId: tab.connectionId,
-      ...(tab.kind === 'query' ? { sql: tab.sql, schema: tab.schema } : { schema: tab.schema, table: tab.table }),
+      ...(tab.kind === 'query'
+        ? { sql: tab.sql, schema: tab.schema }
+        : { schema: tab.schema, table: tab.table, offset: tab.offset, pageSize: tab.pageSize }),
       sort: tab.sort,
       filters: tab.filters
     })),
     activeTabId: state.activeTabId,
-    rowLimit: state.rowLimit
+    rowLimit: state.rowLimit,
+    ddlDialog: ddlMeta
   }
 }
 
-function persistNow(): void {
-  if (persist) persist(workbenchFile())
+function persistNow(immediate = true): void {
+  if (persist) persist(workbenchFile(), immediate)
+  if (immediate) void flushSessionSave()
+  else scheduleSessionSave()
 }
 
-/** Cancels any pending debounced save and immediately flushes the old workspace's state to its own workspaceId. */
-async function flushWorkbenchSave(workspaceIdOverride?: string): Promise<void> {
+function serializeTabsForSession(): CachedTabSnapshot[] {
+  return state.tabs.map((tab) => {
+    const base: CachedTabSnapshot = {
+      id: tab.id,
+      kind: tab.kind,
+      title: tab.title,
+      connectionId: tab.connectionId,
+      result: tab.result,
+      error: tab.error,
+      sort: tab.sort,
+      filters: tab.filters,
+      selected: tab.selected
+    }
+    if (tab.kind === 'query') {
+      return {
+        ...base,
+        sql: tab.sql,
+        schema: tab.schema,
+        schemas: tab.schemas,
+        tables: tab.tables,
+        // Avoid doubling IPC payload size when rawResult is identical to result.
+        ...(tab.rawResult && tab.rawResult !== tab.result ? { rawResult: tab.rawResult } : {})
+      }
+    }
+    return {
+      ...base,
+      schema: tab.schema,
+      table: tab.table,
+      columns: tab.columns,
+      offset: tab.offset,
+      offsetStack: tab.offsetStack,
+      pageSize: tab.pageSize
+    }
+  })
+}
+
+function buildSessionPatch(): Partial<Omit<WorkspaceUiSnapshot, 'version' | 'workspaceId' | 'updatedAt'>> {
+  if (IS_NAVIGATOR) {
+    return {
+      activeId: state.activeId,
+      expanded: [...state.expanded],
+      search: state.search,
+      selectedTable: state.selectedTable
+    }
+  }
+  const ddlDialog = state.dialog?.kind === 'ddl' && !state.dialog.loading
+    ? {
+        schema: state.dialog.schema,
+        table: state.dialog.table,
+        text: state.dialog.text,
+        connectionId: state.dialog.connectionId
+      }
+    : null
+  return {
+    activeId: state.activeId,
+    tabs: serializeTabsForSession(),
+    activeTabId: state.activeTabId,
+    rowLimit: state.rowLimit,
+    selectedTable: state.selectedTable,
+    sidebarCollapsed: state.sidebarCollapsed,
+    splitSidebar: state.splitSidebar,
+    splitPane: state.splitPane,
+    ddlDialog
+  }
+}
+
+function scheduleSessionSave(): void {
+  if (!uiReady) return
+  pendingSessionWorkspaceId = frameWorkspaceId
+  pendingSessionWorkbenchKey = IS_NAVIGATOR ? '' : activeWorkbenchKey()
+  if (sessionSaveTimer) window.clearTimeout(sessionSaveTimer)
+  sessionSaveTimer = window.setTimeout(() => {
+    sessionSaveTimer = 0
+    const ws = pendingSessionWorkspaceId || frameWorkspaceId
+    const wbKey = pendingSessionWorkbenchKey || (IS_NAVIGATOR ? '' : activeWorkbenchKey())
+    pendingSessionWorkspaceId = ''
+    pendingSessionWorkbenchKey = ''
+    void request('db.session.save', {
+      ...(ws ? { workspaceId: ws } : {}),
+      ...(wbKey ? { workbenchKey: wbKey } : {}),
+      surface: IS_NAVIGATOR ? 'navigator' : 'workbench',
+      patch: buildSessionPatch()
+    }).catch(() => {})
+  }, 120)
+}
+
+async function flushSessionSave(workspaceIdOverride?: string, workbenchKeyOverride?: string): Promise<void> {
+  if (sessionSaveTimer) {
+    window.clearTimeout(sessionSaveTimer)
+    sessionSaveTimer = 0
+  }
+  if (!uiReady) return
+  const ws = workspaceIdOverride || pendingSessionWorkspaceId || frameWorkspaceId
+  const wbKey = IS_NAVIGATOR ? '' : (workbenchKeyOverride || pendingSessionWorkbenchKey || activeWorkbenchKey())
+  pendingSessionWorkspaceId = ''
+  pendingSessionWorkbenchKey = ''
+  try {
+    await request('db.session.save', {
+      ...(ws ? { workspaceId: ws } : {}),
+      ...(wbKey ? { workbenchKey: wbKey } : {}),
+      surface: IS_NAVIGATOR ? 'navigator' : 'workbench',
+      patch: buildSessionPatch()
+    })
+  } catch { /* best-effort */ }
+}
+
+/** Cancels any pending debounced save and immediately flushes workbench metadata to plugin storage. */
+async function flushWorkbenchSave(workspaceIdOverride?: string, workbenchKeyOverride?: string): Promise<void> {
   if (saveTimer) {
     window.clearTimeout(saveTimer)
     saveTimer = 0
   }
   if (IS_NAVIGATOR || !persist) return
   const targetWs = workspaceIdOverride || pendingWorkbenchWorkspaceId || frameWorkspaceId
+  const targetWbKey = workbenchKeyOverride || pendingWorkbenchKey || activeWorkbenchKey()
   const snapshot = pendingWorkbench ?? (uiReady && state.tabs.length > 0 ? workbenchFile() : null)
   pendingWorkbench = null
   pendingWorkbenchWorkspaceId = ''
+  pendingWorkbenchKey = ''
   if (!snapshot) return
   try {
     await request('db.workbench.save', {
       file: snapshot as unknown,
-      ...(targetWs ? { workspaceId: targetWs } : {})
+      ...(targetWs ? { workspaceId: targetWs } : {}),
+      ...(targetWbKey ? { workbenchKey: targetWbKey } : {})
     })
   } catch { /* best-effort flush */ }
+}
+
+function applyHydratedSchemasAndDetails(hydrated: SessionHydrateResponse): void {
+  const nextSchemas: Record<string, ConnSchemaState> = {}
+  for (const [connId, snap] of Object.entries(hydrated.schemasByConn ?? {})) {
+    nextSchemas[connId] = {
+      schemas: [...snap.schemas],
+      activeSchema: snap.activeSchema,
+      tables: [...snap.tables],
+      objects: snap.objects ? { ...snap.objects } : { ...EMPTY_OBJECTS },
+      loading: false
+    }
+  }
+  state.schemasByConn = nextSchemas
+  state.tableDetails = { ...(hydrated.tableDetails ?? {}) }
+  state.tableDetailsErrors = {}
+}
+
+function applyCachedTabs(cachedTabs: CachedTabSnapshot[], activeTabId?: string | null): void {
+  for (const handle of editors.values()) handle.destroy()
+  editors.clear()
+  state.tabs = cachedTabs.map((saved) => {
+    const connId = saved.connectionId ?? state.activeId
+    const connSchema = schemaStateFor(connId)
+    const base: BaseTab = {
+      id: saved.id,
+      title: saved.title,
+      connectionId: connId,
+      result: saved.result ?? null,
+      error: saved.error ?? null,
+      sort: saved.sort ?? [],
+      filters: saved.filters ?? {},
+      running: false,
+      loadId: 0,
+      selected: saved.selected ?? null
+    }
+    if (saved.kind === 'query') {
+      const schema = saved.schema ?? connSchema.activeSchema ?? ''
+      const schemas = saved.schemas?.length ? [...saved.schemas] : [...connSchema.schemas]
+      const tables = saved.tables?.length
+        ? [...saved.tables]
+        : (schema && schema === connSchema.activeSchema ? [...connSchema.tables] : [])
+      return {
+        ...base,
+        kind: 'query',
+        sql: saved.sql ?? 'SELECT 1;',
+        schema,
+        schemas,
+        tables,
+        rawResult: saved.rawResult ?? saved.result ?? null
+      }
+    }
+    const schema = saved.schema ?? ''
+    const table = saved.table ?? ''
+    const info = connSchema.tables.find((item) => item.schema === schema && item.name === table)
+    return {
+      ...base,
+      kind: 'table',
+      schema,
+      table,
+      columns: saved.columns?.length ? [...saved.columns] : (info?.columns ?? []),
+      offset: saved.offset ?? 0,
+      offsetStack: saved.offsetStack ? [...saved.offsetStack] : [],
+      pageSize: saved.pageSize ?? 100,
+      drafts: new Map(),
+      deleted: new Set(),
+      nextTemp: 1
+    }
+  })
+  state.activeTabId = activeTabId && state.tabs.some((tab) => tab.id === activeTabId)
+    ? activeTabId
+    : (state.tabs[0]?.id ?? null)
+}
+
+function ensureDefaultExpandedForConnection(connectionId: string | null): void {
+  if (!connectionId) return
+  const conn = state.connections.find((c) => c.id === connectionId)
+  const connSchema = state.schemasByConn[connectionId]
+  if (!conn) return
+  state.expanded.add(`g:${conn.group || '默认分组'}`)
+  state.expanded.add(`c:${conn.id}`)
+  if (connSchema?.activeSchema) {
+    state.expanded.add(`s:${conn.id}:${connSchema.activeSchema}`)
+    const tableCount = connSchema.tables.filter((table) => table.kind === 'table').length
+    const viewCount = connSchema.tables.filter((table) => table.kind === 'view').length
+    if (tableCount <= 50) state.expanded.add(`dc:${conn.id}:${connSchema.activeSchema}:tables`)
+    if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${conn.id}:${connSchema.activeSchema}:views`)
+  }
 }
 
 // ---------------------------------------------------------------- boot & workspace sync ----------------------------------------------------------------
@@ -396,7 +623,52 @@ async function readWorkspaceId(): Promise<string> {
   return ''
 }
 
+async function readEditorDocumentFile(): Promise<WorkbenchFile | null> {
+  const editorDocument = orca.document ?? null
+  if (!editorDocument || typeof editorDocument.get !== 'function') return null
+  try {
+    const doc = await editorDocument.get()
+    if (doc.content.kind === 'text') {
+      return safeParse(doc.content.text)
+    }
+  } catch { /* no document content */ }
+  return null
+}
+
+function scopeFromWorkbenchFile(doc: WorkbenchFile | null): WorkbenchScope | null {
+  if (!doc || typeof doc.workbenchKey !== 'string' || !doc.workbenchKey.trim()) return null
+  if (!doc.connectionId || typeof doc.connectionId !== 'string') return null
+  return {
+    workbenchKey: doc.workbenchKey.trim(),
+    connectionId: doc.connectionId,
+    schema: typeof doc.schema === 'string' ? doc.schema : '',
+    label: typeof doc.label === 'string' && doc.label.trim() ? doc.label.trim() : (doc.schema || doc.connectionId),
+    ...(doc.engine ? { engine: doc.engine } : {})
+  }
+}
+
+/** Guarantees no open table tab is ever left blank ("无数据") after warm or cold remount. */
+function ensureOpenTabsHydrated(): void {
+  for (const tab of state.tabs) {
+    if (tab.kind === 'table' && !tab.result && !tab.error && !tab.running) {
+      if (tab.connectionId && state.connections.some((c) => c.id === tab.connectionId)) {
+        void loadTable(tab, tab.offset)
+      }
+    } else if (tab.kind === 'query' && tab.connectionId) {
+      const connSchema = schemaStateFor(tab.connectionId)
+      if (!tab.tables?.length && connSchema.tables.length && (!tab.schema || tab.schema === connSchema.activeSchema)) {
+        tab.tables = [...connSchema.tables]
+        tab.schemas = [...connSchema.schemas]
+      } else if (!tab.tables?.length && tab.id === state.activeTabId) {
+        void loadQueryTabContext(tab, tab.schema || connSchema.activeSchema || undefined)
+      }
+    }
+  }
+}
+
 function scheduleWorkspaceSwitch(nextId: string): void {
+  // Per-DB workbench tabs are bound strictly to their database — never switch or clear them on git workspace switch!
+  if (!IS_NAVIGATOR && workbenchScope) return
   if (!nextId || nextId === frameWorkspaceId) return
   if (workspaceSwitchTimer) window.clearTimeout(workspaceSwitchTimer)
   workspaceSwitchTimer = window.setTimeout(() => {
@@ -405,36 +677,53 @@ function scheduleWorkspaceSwitch(nextId: string): void {
   }, 100)
 }
 
-/** Auto-refresh CCloud config/projects, workspace-bound connection, sidebar view and isolated workbench tabs on switch. */
+/** Auto-refresh workspace-bound connection, sidebar view and legacy workbench tabs on real project switch (reusing worker cache when warm). */
 async function switchWorkspace(nextId: string): Promise<void> {
+  if (!IS_NAVIGATOR && workbenchScope) return
   if (!nextId || nextId === frameWorkspaceId) return
   const prevWorkspaceId = frameWorkspaceId
-  // 1. Save OLD workspace's tabs & unsaved SQL BEFORE changing frameWorkspaceId!
-  if (!IS_NAVIGATOR && uiReady) {
-    await flushWorkbenchSave(prevWorkspaceId)
+  const prevWbKey = IS_NAVIGATOR ? '' : activeWorkbenchKey()
+  if (uiReady) {
+    await flushSessionSave(prevWorkspaceId, prevWbKey)
+    if (!IS_NAVIGATOR) await flushWorkbenchSave(prevWorkspaceId, prevWbKey)
   }
   frameWorkspaceId = nextId
   const token = ++workspaceLoadToken
   const scope = { workspaceId: nextId }
   try {
-    const snapshot = await request('db.workspace.state', scope)
+    const hydrated = await request('db.session.hydrate', {
+      workspaceId: nextId,
+      ...(!IS_NAVIGATOR ? { workbenchKey: activeWorkbenchKey() } : {}),
+      surface: IS_NAVIGATOR ? 'navigator' : 'workbench'
+    })
     if (token !== workspaceLoadToken) return
-    state.connections = snapshot.connections
-    const targetConn = snapshot.workspaceActiveConnectionId
-      && snapshot.connections.some((c) => c.id === snapshot.workspaceActiveConnectionId)
-      ? snapshot.workspaceActiveConnectionId
-      : snapshot.activeId
-    const connectionChanged = targetConn !== state.activeId
-    state.activeId = targetConn
-    await loadPinnedDatabases()
-    if (token !== workspaceLoadToken) return
+    state.connections = hydrated.connections
+    state.rowLimit = hydrated.rowLimit
+    state.pinnedDatabases = new Set(hydrated.pinnedDatabases)
+    state.history = hydrated.history
+    state.activeId = hydrated.activeId
+    applyHydratedSchemasAndDetails(hydrated)
 
-    if (uiReady && state.activeId && (connectionChanged || !state.schemasByConn[state.activeId]?.schemas.length)) {
+    if (hydrated.ui?.expanded) {
+      state.expanded = new Set(hydrated.ui.expanded)
+    } else {
+      ensureDefaultExpandedForConnection(state.activeId)
+    }
+    if (hydrated.ui?.search !== undefined) {
+      state.search = hydrated.ui.search
+      const searchEl = document.getElementById('tree-search') as HTMLInputElement | null
+      if (searchEl) searchEl.value = state.search
+    }
+    state.selectedTable = hydrated.ui?.selectedTable ?? null
+
+    if (uiReady && state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
       void loadSchemaForConnection(state.activeId)
     }
 
     const dialog = state.dialog
     if (dialog?.kind === 'connection' && dialog.draft.engine === 'ccloud') {
+      const snapshot = await request('db.workspace.state', scope)
+      if (token !== workspaceLoadToken || state.dialog !== dialog) return
       dialog.ccloudProjects = snapshot.ccloudProjects
       if (!dialog.userPickedProject) {
         const defaultId = defaultCCloudProjectId(nextId, snapshot.ccloudProjects)
@@ -454,22 +743,19 @@ async function switchWorkspace(nextId: string): Promise<void> {
       }
     }
 
-    if (!IS_NAVIGATOR && uiReady && persist) {
-      try {
-        const answer = await request('db.workbench.load', scope)
-        if (token !== workspaceLoadToken) return
-        applyWorkbenchFile(answer.file ? normalizeWorkbench(answer.file) : emptyFile())
-        if (state.tabs.length === 0) newQuery()
-        else {
-          for (const tab of state.tabs) {
-            if (tab.kind === 'table') void loadTable(tab, tab.offset)
-            else if (tab.connectionId) void loadQueryTabContext(tab, tab.schema || undefined)
-          }
+    if (!IS_NAVIGATOR && uiReady) {
+      if (hydrated.ui?.tabs && hydrated.ui.tabs.length > 0) {
+        applyCachedTabs(hydrated.ui.tabs, hydrated.ui.activeTabId)
+        if (hydrated.ui.ddlDialog) {
+          state.dialog = { kind: 'ddl', ...hydrated.ui.ddlDialog, loading: false }
+        } else if (state.dialog?.kind === 'ddl') {
+          state.dialog = null
         }
-      } catch {
-        if (token !== workspaceLoadToken) return
-        applyWorkbenchFile(emptyFile())
-        newQuery()
+        ensureOpenTabsHydrated()
+      } else {
+        applyWorkbenchFile(hydrated.workbenchFile ? normalizeWorkbench(hydrated.workbenchFile) : emptyFile())
+        if (state.tabs.length === 0) newQuery()
+        else ensureOpenTabsHydrated()
       }
     }
     renderAll()
@@ -483,50 +769,129 @@ async function boot(): Promise<void> {
   state.editorMode = Boolean(orca.document)
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true
   applyLayout()
-  state.busy = true
-  state.bootLoading = '正在初始化工作台…'
-  renderAll()
+
+  // Resolve frameWorkspaceId AND customEditor document identity BEFORE hydrating or subscribing
+  // so every per-DB .dbstudio tab hydrates its exact isolated database immediately on mount/remount!
+  const [wsId, initialDoc] = await Promise.all([
+    readWorkspaceId(),
+    IS_NAVIGATOR ? Promise.resolve(null) : readEditorDocumentFile()
+  ])
+  frameWorkspaceId = wsId
+  workbenchScope = IS_NAVIGATOR ? null : scopeFromWorkbenchFile(initialDoc)
 
   orca.on('theme', () => {
     void syncOrcaTypography()
     q('app').dataset.theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
     renderAll()
   })
-  orca.plugin.on('db.changed', ({ connections, activeId }) => {
+  orca.plugin.on('db.changed', ({ connections, activeId, reason }) => {
+    const prevActive = state.activeId
     state.connections = connections
-    const activeChanged = activeId !== state.activeId
-    state.activeId = activeId
-    // Prune schema cache for deleted connections.
     const ids = new Set(connections.map((c) => c.id))
+    // Prune schema/detail caches for deleted connections.
     for (const key of Object.keys(state.schemasByConn)) {
       if (!ids.has(key)) delete state.schemasByConn[key]
+    }
+    for (const key of Object.keys(state.tableDetails)) {
+      const connId = key.split(':')[0] ?? ''
+      if (connId && !ids.has(connId)) delete state.tableDetails[key]
+    }
+    if (state.selectedTable?.connectionId && !ids.has(state.selectedTable.connectionId)) {
+      state.selectedTable = null
+    }
+    // Scoped per-DB workbench stays pinned strictly to its own database (never switched by another DB!).
+    if (!IS_NAVIGATOR && workbenchScope) {
+      state.activeId = ids.has(workbenchScope.connectionId) ? workbenchScope.connectionId : null
+      if (uiReady) renderAll()
+      return
+    }
+    const activeChanged = activeId !== prevActive
+    state.activeId = activeId
+    // Bind unattached empty query tabs when a new connection is saved/activated.
+    if (reason !== 'delete' && activeId) {
+      for (const tab of state.tabs) {
+        if (tab.kind === 'query' && !tab.connectionId) {
+          tab.connectionId = activeId
+        }
+      }
+    }
+    // Deleting a connection MUST NEVER auto-load/query another database!
+    if (reason === 'delete') {
+      if (uiReady) {
+        renderAll()
+        scheduleSessionSave()
+      }
+      return
     }
     if (uiReady && activeId && (activeChanged || !state.schemasByConn[activeId]?.schemas.length)) {
       void loadSchemaForConnection(activeId)
     } else if (uiReady) {
       renderAll()
     }
+    if (uiReady) scheduleSessionSave()
   })
   orca.plugin.on('db.pinnedDatabases', ({ keys }) => {
     state.pinnedDatabases = new Set(keys)
     renderSidebar()
   })
 
-  // Listen to BOTH worker broadcasts AND direct host frame events (deduplicated & debounced by workspaceId).
+  // Listen to BOTH worker broadcasts AND direct host frame events (strictly deduplicated by workspaceId).
   orca.plugin.on('db.workspaceChanged', (event) => {
     const nextId = event.workspaceId ?? ''
-    if (nextId) scheduleWorkspaceSwitch(nextId)
+    if (nextId && nextId !== frameWorkspaceId) scheduleWorkspaceSwitch(nextId)
   })
   try {
     orca.on('workspace.changed', (payload) => {
       const nextId = payload?.context?.workspaceId ?? ''
-      if (nextId) scheduleWorkspaceSwitch(nextId)
+      if (nextId && nextId !== frameWorkspaceId) scheduleWorkspaceSwitch(nextId)
     })
   } catch { /* older host or capability unavailable */ }
 
+  // If Orca reuses an editor frame for a different .dbstudio document, follow cleanly; ignore same-key replays!
+  if (!IS_NAVIGATOR && orca.document && typeof orca.document.onDidChange === 'function') {
+    orca.document.onDidChange((doc) => {
+      if (!uiReady || doc.content.kind !== 'text') return
+      const nextDoc = safeParse(doc.content.text)
+      const nextScope = scopeFromWorkbenchFile(nextDoc)
+      const nextKey = nextScope?.workbenchKey ?? (frameWorkspaceId ? `legacy:${frameWorkspaceId}` : 'legacy:default')
+      if (nextKey === activeWorkbenchKey()) return
+      void (async () => {
+        await flushSessionSave()
+        await flushWorkbenchSave()
+        workbenchScope = nextScope
+        const rehydrated = await request('db.session.hydrate', {
+          ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}),
+          workbenchKey: activeWorkbenchKey(),
+          ...(workbenchScope ? { connectionId: workbenchScope.connectionId, ...(workbenchScope.schema ? { schema: workbenchScope.schema } : {}) } : {}),
+          surface: 'workbench'
+        })
+        state.connections = rehydrated.connections
+        state.activeId = workbenchScope
+          ? (rehydrated.connections.some((c) => c.id === workbenchScope!.connectionId) ? workbenchScope.connectionId : null)
+          : rehydrated.activeId
+        applyHydratedSchemasAndDetails(rehydrated)
+        if (rehydrated.ui?.tabs && rehydrated.ui.tabs.length > 0) {
+          applyCachedTabs(rehydrated.ui.tabs, rehydrated.ui.activeTabId)
+          state.dialog = rehydrated.ui.ddlDialog ? { kind: 'ddl', ...rehydrated.ui.ddlDialog, loading: false } : null
+        } else {
+          const savedFile = rehydrated.workbenchFile ? normalizeWorkbench(rehydrated.workbenchFile) : nextDoc
+          applyWorkbenchFile(savedFile)
+          if (state.tabs.length === 0) newQuery()
+        }
+        ensureOpenTabsHydrated()
+        renderAll()
+      })()
+    })
+  }
+
   orca.plugin.on('db.openIntent', (intent) => {
     if (IS_NAVIGATOR || !intent?.id) return
-    if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return
+    const myKey = activeWorkbenchKey()
+    if (intent.workbenchKey) {
+      if (intent.workbenchKey !== myKey) return
+    } else if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) {
+      return
+    }
     if (!uiReady) {
       queuedIntents.push(intent)
       state.bootLoading = intentLoadingLabel(intent)
@@ -534,103 +899,168 @@ async function boot(): Promise<void> {
       return
     }
     void applyOpenIntent(intent)
-    void request('db.ackOpenIntent', { id: intent.id, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
+    void request('db.ackOpenIntent', {
+      id: intent.id,
+      workbenchKey: myKey,
+      ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {})
+    })
   })
 
-  frameWorkspaceId = await readWorkspaceId()
+  // Single fast IPC to hydrate from long-lived worker memory (0 DB/CLI queries, 0 loading flash!).
+  const hydrated = await request('db.session.hydrate', {
+    ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}),
+    ...(!IS_NAVIGATOR ? { workbenchKey: activeWorkbenchKey() } : {}),
+    ...(workbenchScope
+      ? { connectionId: workbenchScope.connectionId, ...(workbenchScope.schema ? { schema: workbenchScope.schema } : {}) }
+      : {}),
+    surface: IS_NAVIGATOR ? 'navigator' : 'workbench'
+  })
+  if (!frameWorkspaceId && hydrated.workspaceId) frameWorkspaceId = hydrated.workspaceId
+
+  state.connections = hydrated.connections
+  state.activeId = (!IS_NAVIGATOR && workbenchScope)
+    ? (hydrated.connections.some((c) => c.id === workbenchScope!.connectionId) ? workbenchScope.connectionId : null)
+    : hydrated.activeId
+  state.rowLimit = hydrated.rowLimit
+  state.pinnedDatabases = new Set(hydrated.pinnedDatabases)
+  state.history = hydrated.history
+  applyHydratedSchemasAndDetails(hydrated)
+
+  if (hydrated.ui?.expanded) {
+    state.expanded = new Set(hydrated.ui.expanded)
+  } else {
+    // Expand groups by default on first mount so connections are immediately visible.
+    for (const conn of state.connections) {
+      state.expanded.add(`g:${conn.group || '默认分组'}`)
+    }
+    ensureDefaultExpandedForConnection(state.activeId)
+  }
+  if (hydrated.ui?.search !== undefined) {
+    state.search = hydrated.ui.search
+    const searchEl = document.getElementById('tree-search') as HTMLInputElement | null
+    if (searchEl) searchEl.value = state.search
+  }
+  state.selectedTable = hydrated.ui?.selectedTable ?? null
+  if (!IS_NAVIGATOR && hydrated.ui) {
+    if (typeof hydrated.ui.sidebarCollapsed === 'boolean') state.sidebarCollapsed = hydrated.ui.sidebarCollapsed
+    if (typeof hydrated.ui.splitSidebar === 'number') state.splitSidebar = hydrated.ui.splitSidebar
+    if (typeof hydrated.ui.splitPane === 'number') state.splitPane = hydrated.ui.splitPane
+    applyLayout()
+  }
+
+  // Persist live UI snapshot immediately before frame hide/unmount; never reload on focus/visible!
+  window.addEventListener('pagehide', () => {
+    void flushSessionSave()
+    void flushWorkbenchSave()
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      void flushSessionSave()
+      void flushWorkbenchSave()
+    }
+  })
 
   if (IS_NAVIGATOR) {
     state.bootLoading = null
-    await loadPinnedDatabases()
-    await loadConnections()
+    state.busy = false
     uiReady = true
     renderAll()
+    // Only load schema when activeId is explicitly selected AND not already cached in worker memory.
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId)
+    }
     return
   }
 
-  // Peek the queued intent early so the first paint already names the target table.
-  let bootIntent: WorkbenchOpenIntent | null = null
-  try {
-    bootIntent = await request('db.takeOpenIntent', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
-  } catch { /* intent is best-effort */ }
-  if (bootIntent) {
-    state.bootLoading = intentLoadingLabel(bootIntent)
-    renderPane()
-  }
-
-  await loadPinnedDatabases()
-  await loadConnections()
-  const editorDocument = orca.document ?? null
-  await loadHistory()
-
-  // Workbench tab state lives in per-workspace plugin storage. We only READ the
-  // .dbstudio document (for legacy state) and never edit it, so Orca never marks
-  // workbench.dbstudio dirty or asks to save on close.
-  let savedFile: WorkbenchFile | null = null
-  try {
-    const answer = await request('db.workbench.load', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
-    if (answer.file) savedFile = normalizeWorkbench(answer.file)
-  } catch { /* fresh workspace */ }
-  if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === 'function') {
-    try {
-      const document = await editorDocument.get()
-      if (document.content.kind === 'text') {
-        const parsed = safeParse(document.content.text)
-        if (parsed.tabs.length > 0) savedFile = parsed
-      }
-    } catch { /* no legacy document content */ }
-  }
-  const initialFile = savedFile ?? emptyFile()
-  persist = (value) => {
+  persist = (value, immediate = false) => {
     pendingWorkbench = value
     pendingWorkbenchWorkspaceId = frameWorkspaceId
-    if (saveTimer) window.clearTimeout(saveTimer)
-    saveTimer = window.setTimeout(() => {
+    pendingWorkbenchKey = activeWorkbenchKey()
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = 0
+    }
+    const send = () => {
       saveTimer = 0
       const next = pendingWorkbench
       const ws = pendingWorkbenchWorkspaceId
+      const wbKey = pendingWorkbenchKey
       pendingWorkbench = null
       pendingWorkbenchWorkspaceId = ''
+      pendingWorkbenchKey = ''
       if (next) {
         void request('db.workbench.save', {
           file: next as unknown,
-          ...(ws ? { workspaceId: ws } : {})
+          ...(ws ? { workspaceId: ws } : {}),
+          ...(wbKey ? { workbenchKey: wbKey } : {})
         }).catch(() => {})
       }
-    }, 250)
+    }
+    if (immediate) send()
+    else saveTimer = window.setTimeout(send, 150)
   }
-  applyWorkbenchFile(initialFile)
-  for (const tab of state.tabs) {
-    if (tab.kind === 'table') void loadTable(tab, tab.offset)
-    else if (tab.connectionId) {
-      const connSchema = schemaStateFor(tab.connectionId)
-      if (!tab.tables?.length || tab.schema !== connSchema.activeSchema) {
-        void loadQueryTabContext(tab, tab.schema || connSchema.activeSchema || undefined)
+
+  const myKey = activeWorkbenchKey()
+  let bootIntent: WorkbenchOpenIntent | null = null
+  try {
+    bootIntent = await request('db.takeOpenIntent', {
+      workbenchKey: myKey,
+      ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {})
+    })
+  } catch { /* intent is best-effort */ }
+
+  const hasLiveTabs = Boolean(hydrated.ui?.tabs && hydrated.ui.tabs.length > 0)
+  if (hasLiveTabs) {
+    // Instant zero-query hydration from worker memory: tabs, results, SQL drafts, pagination, filters, DDL dialog!
+    applyCachedTabs(hydrated.ui!.tabs!, hydrated.ui!.activeTabId)
+    if (hydrated.ui!.ddlDialog && !bootIntent) {
+      state.dialog = { kind: 'ddl', ...hydrated.ui!.ddlDialog, loading: false }
+    }
+    // Safety net: if any table tab was interrupted mid-load before switching away, auto-load it (never show blank "无数据").
+    ensureOpenTabsHydrated()
+  } else {
+    let savedFile: WorkbenchFile | null = hydrated.workbenchFile ? normalizeWorkbench(hydrated.workbenchFile) : null
+    if ((!savedFile || savedFile.tabs.length === 0) && initialDoc && initialDoc.tabs.length > 0) {
+      savedFile = initialDoc
+    }
+    applyWorkbenchFile(savedFile ?? emptyFile())
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId, workbenchScope?.schema || undefined)
+    }
+    ensureOpenTabsHydrated()
+    // Cold worker fallback: restore an open DDL dialog if metadata was persisted.
+    if (savedFile?.ddlDialog && !bootIntent) {
+      const d = savedFile.ddlDialog
+      if (!d.connectionId || state.connections.some((c) => c.id === d.connectionId)) {
+        openDdlDialog(d.connectionId, d.schema, d.table)
       }
     }
   }
-  window.addEventListener('pagehide', () => {
-    void flushWorkbenchSave()
-  })
 
   uiReady = true
-  try {
-    const pending = bootIntent ?? await request('db.takeOpenIntent', frameWorkspaceId ? { workspaceId: frameWorkspaceId } : undefined)
-    if (pending) await applyOpenIntent(pending)
-  } catch { /* intent is best-effort */ }
-  for (const intent of queuedIntents.splice(0)) {
-    await applyOpenIntent(intent)
-    void request('db.ackOpenIntent', { id: intent.id, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
-  }
-
   state.bootLoading = null
   state.busy = false
-  if (state.tabs.length === 0) newQuery()
+  if (bootIntent) await applyOpenIntent(bootIntent)
+  for (const intent of queuedIntents.splice(0)) {
+    await applyOpenIntent(intent)
+    void request('db.ackOpenIntent', {
+      id: intent.id,
+      workbenchKey: myKey,
+      ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {})
+    })
+  }
+  if (state.tabs.length === 0 && (!workbenchScope || state.activeId)) newQuery()
   renderAll()
+  void flushSessionSave()
 }
 
 function openInWorkbench(intent: WorkbenchIntent): void {
-  request('db.openWorkbench', { intent, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
+  request('db.openWorkbench', {
+    intent,
+    ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}),
+    ...(intent.connectionId ? { connectionId: intent.connectionId } : {}),
+    ...('schema' in intent && intent.schema ? { schema: intent.schema } : {})
+  })
     .then((answer) => {
       if (!answer.ok) toast(answer.error, 'error')
     })
@@ -648,19 +1078,36 @@ async function applyOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
 }
 
 async function handleOpenIntent(intent: WorkbenchOpenIntent): Promise<void> {
-  const targetConnection = intent.connectionId ?? state.activeId
+  const targetConnection = workbenchScope?.connectionId ?? intent.connectionId ?? state.activeId
+  if (intent.kind === 'database') {
+    if (state.tabs.length === 0 && targetConnection) {
+      newQuery('SELECT 1;', intent.schema || workbenchScope?.schema)
+    } else {
+      ensureOpenTabsHydrated()
+      renderAll()
+    }
+    return
+  }
   if (intent.kind === 'table') {
+    const existing = state.tabs.find((t): t is TableTab =>
+      t.kind === 'table' && t.connectionId === targetConnection && t.schema === intent.schema && t.table === intent.table
+    )
+    if (existing) {
+      selectTab(existing.id)
+      if (!existing.result && !existing.running) void loadIntentTable(existing)
+      return
+    }
     const tab = openTable(intent.schema, intent.table, targetConnection, false)
     void loadIntentTable(tab)
     return
   }
-  if (intent.connectionId && intent.connectionId !== state.activeId) {
+  if (!workbenchScope && intent.connectionId && intent.connectionId !== state.activeId) {
     state.activeId = intent.connectionId
     await request('db.connections.active', { id: intent.connectionId, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
     await loadConnections()
   }
   if (intent.kind === 'query') {
-    const tab = newQuery(intent.sql || 'SELECT 1;')
+    const tab = newQuery(intent.sql || 'SELECT 1;', intent.schema || workbenchScope?.schema)
     if (intent.sql) { tab.title = '查询'; renderTabs(); renderPane() }
     return
   }
@@ -674,13 +1121,13 @@ async function loadIntentTable(tab: TableTab): Promise<void> {
   tab.error = null
   renderPane()
   try {
-    if (tab.connectionId && tab.connectionId !== state.activeId) {
+    if (!workbenchScope && tab.connectionId && tab.connectionId !== state.activeId) {
       state.activeId = tab.connectionId
       await request('db.connections.active', { id: tab.connectionId, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
-      await loadConnections()
     }
     const connId = tab.connectionId ?? state.activeId
-    if (connId) {
+    const conn = state.connections.find((c) => c.id === connId)
+    if (connId && conn?.engine !== 'ccloud') {
       const connSchema = schemaStateFor(connId)
       const info = connSchema.tables.find((item) => item.schema === tab.schema && item.name === tab.table)
       if (!info) {
@@ -699,16 +1146,24 @@ async function loadIntentTable(tab: TableTab): Promise<void> {
   }
 }
 
-function openDdlDialog(connectionId: string | null, schema: string, table: string): void {
-  state.dialog = { kind: 'ddl', schema, table, text: '', loading: true }
+function openDdlDialog(connectionId: string | null, schema: string, table: string, refresh = false): void {
+  state.dialog = { kind: 'ddl', schema, table, connectionId, text: '', loading: true }
   renderDialog()
-  void request('db.ddl', { schema, table, connectionId })
+  persistNow(true)
+  void request('db.ddl', {
+    schema,
+    table,
+    connectionId,
+    ...(refresh ? { refresh: true } : {}),
+    ...(!IS_NAVIGATOR ? { workbenchKey: activeWorkbenchKey() } : {})
+  })
     .then((answer) => {
       if (state.dialog?.kind !== 'ddl') return
       state.dialog = answer.ok
         ? { ...state.dialog, text: answer.ddl, loading: false }
         : { ...state.dialog, text: answer.error, loading: false }
       renderDialog()
+      void flushSessionSave()
     })
     .catch((error) => {
       if (state.dialog?.kind !== 'ddl') return
@@ -767,12 +1222,15 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
         rawResult: null
       }
     }
-    const schema = saved.schema ?? ''
+    const schema = saved.schema ?? workbenchScope?.schema ?? ''
     const table = saved.table ?? ''
     const info = connSchema.tables.find((item) => item.schema === schema && item.name === table)
     return {
       ...base, kind: 'table', schema, table,
-      columns: info?.columns ?? [], offset: 0, offsetStack: [], pageSize: 100,
+      columns: info?.columns ?? [],
+      offset: typeof saved.offset === 'number' && saved.offset >= 0 ? Math.floor(saved.offset) : 0,
+      offsetStack: [],
+      pageSize: typeof saved.pageSize === 'number' && saved.pageSize > 0 ? Math.floor(saved.pageSize) : 100,
       drafts: new Map(), deleted: new Set(), nextTemp: 1
     }
   })
@@ -784,7 +1242,7 @@ function applyWorkbenchFile(file: WorkbenchFile): void {
 
 // ---------------------------------------------------------------- data loading ----------------------------------------------------------------
 
-async function loadConnections(schema?: string): Promise<void> {
+async function loadConnections(schema?: string, refresh = false): Promise<void> {
   state.busy = true
   renderToolbar()
   try {
@@ -793,14 +1251,10 @@ async function loadConnections(schema?: string): Promise<void> {
     state.rowLimit = list.rowLimit
     const activeId = list.activeId && list.connections.some((item) => item.id === list.activeId)
       ? list.activeId
-      : (list.connections[0]?.id ?? null)
+      : null
     state.activeId = activeId
-    // Only notify the worker if the persisted activeId was stale/missing (avoids a duplicate db.changed burst on boot).
-    if (activeId !== list.activeId) {
-      await request('db.connections.active', { id: activeId, ...(frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}) })
-    }
     if (activeId) {
-      await loadSchemaForConnection(activeId, schema)
+      await loadSchemaForConnection(activeId, schema, refresh)
     } else {
       state.busy = false
       renderAll()
@@ -813,86 +1267,92 @@ async function loadConnections(schema?: string): Promise<void> {
 }
 
 /** Loads schemas/tables/objects for a specific connectionId into its isolated `schemasByConn[connectionId]` slot. */
-async function loadSchemaForConnection(connectionId: string | null, schema?: string): Promise<void> {
+async function loadSchemaForConnection(connectionId: string | null, schema?: string, refresh = false): Promise<void> {
   if (!connectionId) {
     state.busy = false
     renderAll()
     return
   }
-  const token = (schemaLoadTokens.get(connectionId) ?? 0) + 1
-  schemaLoadTokens.set(connectionId, token)
-  const existing = state.schemasByConn[connectionId] ?? emptySchemaState()
-  state.schemasByConn[connectionId] = { ...existing, loading: true, error: undefined }
-  if (connectionId === state.activeId) {
-    state.busy = true
-    renderToolbar()
-  }
-  renderSidebar()
-  try {
-    const answer = await request('db.schema', schema === undefined
-      ? { connectionId }
-      : { connectionId, schema })
-    if (schemaLoadTokens.get(connectionId) !== token) return
-    if (!answer.ok) {
-      state.schemasByConn[connectionId] = { ...existing, loading: false, error: answer.error }
-      toast(answer.error, 'error')
+  const dedupeKey = `${connectionId}:${schema ?? ''}:${refresh ? '1' : '0'}`
+  const existingFlight = inFlightSchemaLoads.get(dedupeKey)
+  if (existingFlight) return existingFlight
+
+  const run = (async () => {
+    const token = (schemaLoadTokens.get(connectionId) ?? 0) + 1
+    schemaLoadTokens.set(connectionId, token)
+    const existing = state.schemasByConn[connectionId] ?? emptySchemaState()
+    state.schemasByConn[connectionId] = { ...existing, loading: true, error: undefined }
+    if (connectionId === state.activeId) {
+      state.busy = true
+      renderToolbar()
+    }
+    renderSidebar()
+    try {
+      const answer = await request('db.schema', {
+        connectionId,
+        ...(schema !== undefined ? { schema } : {}),
+        ...(refresh ? { refresh: true } : {})
+      })
+      if (schemaLoadTokens.get(connectionId) !== token) return
+      if (!answer.ok) {
+        state.schemasByConn[connectionId] = { ...existing, loading: false, error: answer.error }
+        toast(answer.error, 'error')
+        if (connectionId === state.activeId) state.busy = false
+        renderAll()
+        return
+      }
+      state.schemasByConn[connectionId] = {
+        schemas: answer.schemas,
+        activeSchema: answer.activeSchema,
+        tables: answer.tables,
+        objects: answer.objects ?? { ...EMPTY_OBJECTS },
+        loading: false
+      }
+      if (refresh) {
+        for (const k of Object.keys(state.tableDetails)) {
+          if (k.startsWith(`${connectionId}:`)) delete state.tableDetails[k]
+        }
+        for (const k of Object.keys(state.tableDetailsErrors)) {
+          if (k.startsWith(`${connectionId}:`)) delete state.tableDetailsErrors[k]
+        }
+      }
+
+      ensureDefaultExpandedForConnection(connectionId)
+      if (connectionId === state.activeId) state.busy = false
+
+      const conn = state.connections.find((c) => c.id === connectionId)
+      for (const tab of state.tabs) {
+        if (tab.connectionId !== connectionId) continue
+        if (tab.kind === 'query') {
+          tab.schemas = [...answer.schemas]
+          if (!tab.schema) tab.schema = answer.activeSchema
+          if (tab.schema === answer.activeSchema) {
+            tab.tables = [...answer.tables]
+            const handle = editors.get(tab.id)
+            if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
+          }
+        } else {
+          const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table)
+          if (info && info.columns.length) tab.columns = info.columns
+          if (refresh && connectionId === state.activeId) void loadTable(tab, tab.offset)
+        }
+      }
+      renderAll()
+      scheduleSessionSave()
+    } catch (error) {
+      if (schemaLoadTokens.get(connectionId) !== token) return
+      state.schemasByConn[connectionId] = { ...existing, loading: false, error: message(error) }
+      toast(message(error), 'error')
       if (connectionId === state.activeId) state.busy = false
       renderAll()
-      return
     }
-    state.schemasByConn[connectionId] = {
-      schemas: answer.schemas,
-      activeSchema: answer.activeSchema,
-      tables: answer.tables,
-      objects: answer.objects ?? { ...EMPTY_OBJECTS },
-      loading: false
-    }
-    // Clear cached table details for this connection so refresh picks up fresh metadata.
-    for (const k of Object.keys(state.tableDetails)) {
-      if (k.startsWith(`${connectionId}:`)) delete state.tableDetails[k]
-    }
-    for (const k of Object.keys(state.tableDetailsErrors)) {
-      if (k.startsWith(`${connectionId}:`)) delete state.tableDetailsErrors[k]
-    }
+  })()
 
-    const conn = state.connections.find((c) => c.id === connectionId)
-    if (conn) {
-      state.expanded.add(`g:${conn.group || '默认分组'}`)
-      state.expanded.add(`c:${conn.id}`)
-      if (answer.activeSchema) {
-        state.expanded.add(`s:${conn.id}:${answer.activeSchema}`)
-        const tableCount = answer.tables.filter((table) => table.kind === 'table').length
-        const viewCount = answer.tables.filter((table) => table.kind === 'view').length
-        if (tableCount <= 50) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:tables`)
-        if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:views`)
-      }
-    }
-    if (connectionId === state.activeId) state.busy = false
-
-    // Sync tabs bound to this connection.
-    for (const tab of state.tabs) {
-      if (tab.connectionId !== connectionId) continue
-      if (tab.kind === 'query') {
-        tab.schemas = [...answer.schemas]
-        if (!tab.schema) tab.schema = answer.activeSchema
-        if (tab.schema === answer.activeSchema) {
-          tab.tables = [...answer.tables]
-          const handle = editors.get(tab.id)
-          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
-        }
-      } else {
-        const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table)
-        if (info && info.columns.length) tab.columns = info.columns
-        if (connectionId === state.activeId) void loadTable(tab, tab.offset)
-      }
-    }
-    renderAll()
-  } catch (error) {
-    if (schemaLoadTokens.get(connectionId) !== token) return
-    state.schemasByConn[connectionId] = { ...existing, loading: false, error: message(error) }
-    toast(message(error), 'error')
-    if (connectionId === state.activeId) state.busy = false
-    renderAll()
+  inFlightSchemaLoads.set(dedupeKey, run)
+  try {
+    await run
+  } finally {
+    if (inFlightSchemaLoads.get(dedupeKey) === run) inFlightSchemaLoads.delete(dedupeKey)
   }
 }
 
@@ -903,25 +1363,32 @@ function syncDiscoveredColumns(connectionId: string | null, schema: string, tabl
   if (entry) {
     let changed = false
     entry.tables = entry.tables.map((t) => {
-      if (t.schema === schema && t.name === table) {
+      if (t.name === table && (!schema || !t.schema || t.schema === schema)) {
         changed = true
-        return { ...t, columns }
+        return { ...t, columns: mergeColumnInfoLists(columns, t.columns) }
       }
       return t
     })
     if (changed) renderSidebar()
+  }
+  const detailKey = tableDetailKey(connectionId, schema, table)
+  if (state.tableDetails[detailKey]) {
+    state.tableDetails[detailKey] = {
+      ...state.tableDetails[detailKey],
+      columns: mergeColumnInfoLists(columns, state.tableDetails[detailKey].columns)
+    }
   }
   const conn = state.connections.find((c) => c.id === connectionId)
   for (const tab of state.tabs) {
     if (tab.connectionId !== connectionId) continue
     if (tab.kind === 'query' && (!tab.schema || tab.schema === schema)) {
       const idx = tab.tables.findIndex((t) => t.name === table)
-      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns }
+      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns: mergeColumnInfoLists(columns, tab.tables[idx].columns) }
       else tab.tables.push({ schema, name: table, kind: 'table', columns })
       const handle = editors.get(tab.id)
       if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
     } else if (tab.kind === 'table' && tab.schema === schema && tab.table === table) {
-      tab.columns = columns
+      tab.columns = mergeColumnInfoLists(columns, tab.columns)
     }
   }
 }
@@ -1078,7 +1545,8 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
       limit: tab.pageSize,
       offset,
       sort: tab.sort,
-      filters: filtersFor(tab)
+      filters: filtersFor(tab),
+      ...(!IS_NAVIGATOR ? { workbenchKey: activeWorkbenchKey(), tabId: tab.id } : {})
     })
     if (tab.loadId !== loadId) return
     if (answer.ok) {
@@ -1103,6 +1571,7 @@ async function loadTable(tab: TableTab, offset = tab.offset): Promise<void> {
   tab.running = false
   renderPane()
   renderStatus()
+  persistNow(true)
 }
 
 function tablesToNamespace(tables: TableInfo[], conn?: ConnectionMeta | null): Record<string, string[]> {
@@ -1161,7 +1630,8 @@ async function runQuery(tab: QueryTab, allowProduction = false): Promise<void> {
       sql,
       ...(querySchema ? { schema: querySchema } : {}),
       limit: state.rowLimit,
-      ...(allowProduction ? { allowProduction: true } : {})
+      ...(allowProduction ? { allowProduction: true } : {}),
+      ...(!IS_NAVIGATOR ? { workbenchKey: activeWorkbenchKey(), tabId: tab.id } : {})
     })
     if (tab.loadId !== loadId) return
     if (answer.ok) {
@@ -1198,33 +1668,45 @@ async function runQuery(tab: QueryTab, allowProduction = false): Promise<void> {
   tab.running = false
   renderPane()
   renderStatus()
+  persistNow(true)
 }
 
 // ---------------------------------------------------------------- tabs ----------------------------------------------------------------
 
-function newQuery(sql = 'SELECT 1;'): QueryTab {
-  const connection = activeConnection()
-  const connSchema = activeSchemaState()
-  const schema = (connSchema.activeSchema || connection?.database || '')
+function newQuery(sql = 'SELECT 1;', schemaOverride?: string): QueryTab {
+  const connId = workbenchScope?.connectionId ?? state.activeId
+  const connection = state.connections.find((c) => c.id === connId) ?? activeConnection()
+  const connSchema = schemaStateFor(connId)
+  const schema = schemaOverride || workbenchScope?.schema || connSchema.activeSchema || connection?.database || ''
   const tab: QueryTab = {
-    id: uid('q'), kind: 'query', title: '查询', connectionId: state.activeId,
+    id: uid('q'), kind: 'query', title: '查询', connectionId: connId,
     sql, schema, schemas: [...connSchema.schemas], tables: schema === connSchema.activeSchema ? [...connSchema.tables] : [],
     rawResult: null, result: null, error: null, sort: [], filters: {}, running: false, loadId: 0, selected: null
   }
   state.tabs.push(tab)
   state.activeTabId = tab.id
-  persistNow()
+  persistNow(true)
   renderAll()
   focusEditor(tab.id)
   return tab
 }
 
-function openTable(schema: string, name: string, connectionId: string | null = state.activeId, startLoad = true): TableTab {
-  const connSchema = schemaStateFor(connectionId)
+function openTable(schema: string, name: string, connectionId: string | null = workbenchScope?.connectionId ?? state.activeId, startLoad = true): TableTab {
+  const effectiveConnId = workbenchScope?.connectionId ?? connectionId
+  const existing = state.tabs.find((t): t is TableTab =>
+    t.kind === 'table' && t.connectionId === effectiveConnId && t.schema === schema && t.table === name
+  )
+  if (existing) {
+    state.selectedTable = { schema, table: name, connectionId: effectiveConnId }
+    selectTab(existing.id)
+    if (startLoad && !existing.result && !existing.running) void loadTable(existing, existing.offset)
+    return existing
+  }
+  const connSchema = schemaStateFor(effectiveConnId)
   const info = connSchema.tables.find((table) => table.schema === schema && table.name === name)
-  state.selectedTable = { schema, table: name, connectionId }
+  state.selectedTable = { schema, table: name, connectionId: effectiveConnId }
   const table: TableTab = {
-    id: uid('t'), kind: 'table', title: name, connectionId,
+    id: uid('t'), kind: 'table', title: name, connectionId: effectiveConnId,
     schema, table: name, columns: info?.columns ?? [], result: null, error: null,
     sort: [], filters: {}, offset: 0, offsetStack: [], pageSize: 100,
     drafts: new Map(), deleted: new Set(), nextTemp: 1,
@@ -1232,7 +1714,7 @@ function openTable(schema: string, name: string, connectionId: string | null = s
   }
   state.tabs.push(table)
   state.activeTabId = table.id
-  persistNow()
+  persistNow(true)
   collapseDrawerIfNarrow()
   renderAll()
   if (startLoad) void loadTable(table, 0)
@@ -1436,9 +1918,6 @@ function renderShell(): void {
             <button class="icon-btn" data-act="toggle-sidebar" title="折叠侧栏">‹</button>
           </div>
           <div class="tree" id="tree"></div>
-          <div class="sidebar-foot">
-            <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
-          </div>
         </aside>
         <div class="splitter-v" id="splitter-v" title="拖动调整宽度"></div>
         <div class="sidebar-backdrop" id="sidebar-backdrop" data-act="toggle-sidebar" title="关闭连接树"></div>
@@ -1478,21 +1957,31 @@ function renderToolbar(): void {
     q('toolbar').innerHTML = `
       <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
       <select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>
-      <span class="toolbar-sep"></span>
-      <button class="tool-btn" data-act="new-connection" title="新建连接">新建连接</button>
-      <button class="tool-btn" data-act="refresh" title="刷新数据库信息">刷新</button>
-      <div class="toolbar-spacer"></div>
-      ${state.busy ? '<span class="busy-dot" title="正在加载"></span>' : ''}
-      ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
+      <button class="primary-btn new-conn-btn" data-act="new-connection" title="新建数据库连接（MySQL / PostgreSQL / SQLite / CCloud）">＋ 新建连接</button>
+      <button class="icon-btn toolbar-icon-btn" data-act="refresh" title="刷新数据库信息" aria-label="刷新">↻</button>
+      ${state.busy ? '<span class="busy-dot" title="正在加载"></span>' : ''}`
     return
   }
+  const scopeBadgeHtml = workbenchScope
+    ? (active
+        ? `<div class="wb-scope-pill" title="${attr(workbenchScope.label)}">
+             ${treeIcon('database', 'node-icon db-icon')}
+             <span class="wb-scope-name">${esc(workbenchScope.label)}</span>
+             ${active.ccloud?.env ? `<span class="conn-tag env-${attr(ccloudEnvTone(active.ccloud.env))}">${esc(active.ccloud.env)}</span>` : ''}
+             ${active.readOnly ? '<span class="badge ro">只读</span>' : ''}
+             ${active.production ? `<span class="badge ${active.engine === 'ccloud' ? 'env-pro' : 'prod'}">生产</span>` : ''}
+           </div>`
+        : `<div class="wb-scope-pill wb-scope-missing" title="该数据库连接已被移除">
+             <span class="wb-scope-name">${esc(workbenchScope.label)}（已移除）</span>
+           </div>`)
+    : `<select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>`
   q('toolbar').innerHTML = `
     <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
-    <select class="conn-select" data-act="set-connection" title="当前连接">${options}</select>
+    ${scopeBadgeHtml}
     <span class="toolbar-sep"></span>
-    <button class="tool-btn" data-act="new-connection" title="新建连接">新建连接</button>
-    <button class="tool-btn" data-act="new-query" title="新建查询标签 (Ctrl+T)">新建查询</button>
-    <button class="tool-btn" data-act="refresh" title="刷新架构和数据">刷新</button>
+    ${workbenchScope ? '' : '<button class="tool-btn new-conn-btn" data-act="new-connection" title="新建连接（MySQL / PostgreSQL / SQLite / CCloud）">＋ 新建连接</button>'}
+    <button class="tool-btn" data-act="new-query" title="新建查询标签 (Ctrl+T)" ${workbenchScope && !active ? 'disabled' : ''}>新建查询</button>
+    <button class="tool-btn" data-act="refresh" title="刷新架构和数据" ${workbenchScope && !active ? 'disabled' : ''}>刷新</button>
     <button class="tool-btn secondary" data-act="export" title="导出当前结果">导出</button>
     <button class="tool-btn secondary" data-act="history" title="查询历史">历史</button>
     <button class="tool-btn secondary" data-act="transfer" title="表到表数据传输">数据传输</button>
@@ -1513,7 +2002,7 @@ function renderToolbar(): void {
       </div>
     </div>
     ${state.busy ? '<span class="busy-dot" title="正在加载"></span>' : ''}
-    ${active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>'}`
+    ${!workbenchScope ? (active ? `<span class="toolbar-conn ${active.readOnly ? 'ro' : ''}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">未连接</span>') : ''}`
 }
 
 const CCLOUD_ENV_LABEL: Record<string, string> = {
@@ -1536,21 +2025,33 @@ function renderSidebar(): void {
   for (const [group, connections] of groups) {
     const groupKey = `g:${group}`
     const open = state.expanded.has(groupKey)
+    const rendered = open ? connections.map((connection) => renderConnection(connection, term, group)).join('') : ''
+    let groupTone = ccloudGroupEnvTone(group)
+    if (!groupTone && connections.length > 0 && connections.every((c) => c.engine === 'ccloud')) {
+      const tones = new Set(
+        connections
+          .map((c) => ccloudEnvTone(c.ccloud?.env || (c.production ? 'pro' : '')))
+          .filter((tone) => tone !== 'neutral')
+      )
+      if (tones.size === 1) groupTone = [...tones][0]
+    }
     html.push(`
       <div class="tree-group">
-        <div class="tree-row group-row" data-act="toggle-group" data-key="${attr(groupKey)}">
+        <div class="tree-row group-row ${groupTone ? `env-group env-${attr(groupTone)}` : ''}" data-act="toggle-group" data-key="${attr(groupKey)}">
           <span class="twisty">${open ? '▾' : '▸'}</span>
+          ${groupTone ? `<span class="env-dot env-${attr(groupTone)}" aria-hidden="true"></span>` : ''}
           <span class="group-name">${esc(group)}</span>
           <span class="count">${connections.length}</span>
         </div>
-        ${open ? connections.map((connection) => renderConnection(connection, term)).join('') : ''}
+        ${open ? `<div class="tree-children group-children">${rendered}</div>` : ''}
       </div>`)
   }
   q('tree').innerHTML = html.length ? html.join('') : `
     <div class="tree-empty">
       <div class="tree-empty-icon">▤</div>
-      <div>尚无本地连接</div>
-      <button class="mini-btn" data-act="new-connection">＋ 新建连接</button>
+      <div>尚无数据库连接</div>
+      <div class="tree-empty-sub">支持 MySQL、PostgreSQL、SQLite 与 CCloud CLI</div>
+      <button class="primary-btn" data-act="new-connection">＋ 新建连接</button>
     </div>`
 }
 
@@ -1613,34 +2114,78 @@ function treeIcon(name: string, cls = ''): string {
   return `<span class="tree-icon ${cls}" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">${paths[name] ?? ''}</svg></span>`
 }
 
-function onTreeMouseOver(event: MouseEvent): void {
-  const target = event.target instanceof Element ? event.target.closest('.column-row') as HTMLElement | null : null
-  if (!target) return
-  const tip = document.getElementById('tree-tooltip')
-  if (!tip) return
-  const d = target.dataset
-  const items: Array<[string, string]> = [
-    ['名称', `${d.colName ?? ''} (${d.colType ?? ''})`],
-    ['可为空', d.colNullable === '1' ? '可为空' : '非空'],
-    ['索引', d.colKey || '无']
-  ]
-  if (d.colDefault) items.push(['默认值', d.colDefault])
-  if (d.colAuto === '1') items.push(['自增', '是'])
-  if (d.colComment) items.push(['注释', d.colComment])
-  tip.innerHTML = items.map(([key, value]) => `<div class="tt-row"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`).join('')
+function indexKindInfo(idx: TableIndexInfo): { short: string; full: string; cls: string } {
+  const rawType = (idx.type ?? '').toUpperCase()
+  if (idx.primary) return { short: '主键', full: '主键索引', cls: 'pk' }
+  if (rawType === 'FULLTEXT') return { short: '全文', full: '全文索引', cls: 'ft' }
+  if (rawType === 'SPATIAL') return { short: '空间', full: '空间索引', cls: 'ft' }
+  if (idx.unique) return { short: '唯一', full: '唯一索引', cls: 'uq' }
+  return { short: '普通', full: '普通索引', cls: '' }
+}
+
+function formatIndexColumns(idx: TableIndexInfo): string {
+  return idx.columns
+    .map((col) => {
+      const part = idx.columnParts?.[col]
+      return part ? `${col}(${part})` : col
+    })
+    .join(', ')
+}
+
+function positionTreeTooltip(tip: HTMLElement, target: HTMLElement): void {
+  tip.style.left = '0px'
+  tip.style.top = '0px'
   tip.hidden = false
   const rect = target.getBoundingClientRect()
   const tipRect = tip.getBoundingClientRect()
-  let left = rect.right + 8
-  if (left + tipRect.width > window.innerWidth - 8) left = Math.max(8, rect.left - tipRect.width - 8)
-  let top = rect.top
-  if (top + tipRect.height > window.innerHeight - 8) top = Math.max(8, window.innerHeight - tipRect.height - 8)
+  const margin = 8
+  // Place tooltip cleanly BELOW the hovered row (or ABOVE if near the bottom) so it NEVER obscures the row text!
+  let top = rect.bottom + 4
+  if (top + tipRect.height > window.innerHeight - margin) {
+    const above = rect.top - tipRect.height - 4
+    top = above >= margin ? above : Math.max(margin, window.innerHeight - tipRect.height - margin)
+  }
+  const maxLeft = Math.max(margin, window.innerWidth - tipRect.width - margin)
+  const left = Math.max(margin, Math.min(rect.left + 8, maxLeft))
   tip.style.left = `${left}px`
   tip.style.top = `${top}px`
 }
 
+function onTreeMouseOver(event: MouseEvent): void {
+  const el = event.target instanceof Element ? event.target : null
+  const colTarget = el?.closest('.column-row') as HTMLElement | null
+  const idxTarget = !colTarget ? (el?.closest('.index-row') as HTMLElement | null) : null
+  const target = colTarget ?? idxTarget
+  if (!target) return
+  const tip = document.getElementById('tree-tooltip')
+  if (!tip) return
+  const d = target.dataset
+  const items: Array<{ key: string; value: string; cls?: string }> = []
+  if (colTarget) {
+    items.push({ key: '名称', value: d.colName ?? '' })
+    if (d.colType) items.push({ key: '类型', value: d.colType })
+    items.push({ key: '可为空', value: d.colNullable === '1' ? '可为空' : '非空' })
+    items.push({ key: '默认值', value: d.colHasDefault === '1' ? (d.colDefault === '' ? "'' (空字符串)" : (d.colDefault ?? '')) : '无' })
+    items.push({ key: '索引/主键', value: d.colKey || '无' })
+    if (d.colAuto === '1') items.push({ key: '自增', value: '是' })
+    if (d.colCollation) items.push({ key: '排序规则', value: d.colCollation })
+    const remark = (d.colComment ?? '').trim()
+    items.push({ key: '备注', value: remark || '无', cls: remark ? 'tt-comment' : 'tt-muted' })
+  } else if (idxTarget) {
+    items.push({ key: '索引名', value: d.idxName ?? '' })
+    items.push({ key: '类型', value: d.idxKind || '普通索引' })
+    items.push({ key: '包含字段', value: d.idxCols || '无' })
+    if (d.idxMethod) items.push({ key: '方法', value: d.idxMethod })
+    if (d.idxComment) items.push({ key: '备注', value: d.idxComment, cls: 'tt-comment' })
+  }
+  tip.innerHTML = items.map(({ key, value, cls }) =>
+    `<div class="tt-row${cls ? ` ${cls}` : ''}"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`
+  ).join('')
+  positionTreeTooltip(tip, target)
+}
+
 function onTreeMouseOut(event: MouseEvent): void {
-  const target = event.target instanceof Element ? event.target.closest('.column-row') : null
+  const target = event.target instanceof Element ? event.target.closest('.column-row, .index-row') : null
   if (!target) return
   const related = event.relatedTarget as Node | null
   if (related && target.contains(related)) return
@@ -1681,7 +2226,7 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
     && state.selectedTable?.table === table.name
   const detailKey = tableDetailKey(connection.id, table.schema, table.name)
   const details = state.tableDetails[detailKey]
-  const effectiveCols = table.columns.length ? table.columns : (details?.columns ?? [])
+  const effectiveCols = mergeColumnInfoLists(table.columns, details?.columns)
   const columns = effectiveCols.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term))
   const loading = state.tableDetailsLoading.has(detailKey)
   const error = state.tableDetailsErrors[detailKey]
@@ -1698,15 +2243,17 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
         <span class="node-label">${label}</span>
         <span class="cat-count">${countText}</span>
       </div>
-      ${open ? content : ''}`
+      ${open ? `<div class="tree-children leaf-children">${content}</div>` : ''}`
   }
-  const metaRow = (icon: string, cls: string, label: string, sub: string, tag = ''): string => `
-    <div class="tree-row meta-row" title="${attr(label)} ${attr(sub)}">
+  const metaRow = (icon: string, cls: string, label: string, sub: string, tag = '', tagCls = '', extraClass = '', dataAttrs = ''): string => `
+    <div class="tree-row meta-row ${extraClass}" ${extraClass.includes('index-row') ? '' : `title="${attr(label)}${sub ? ` ${attr(sub)}` : ''}"`} ${dataAttrs}>
       <span class="twisty blank"></span>
       ${treeIcon(icon, `cat-icon small ${cls}`)}
-      <span class="node-label">${esc(label)}</span>
-      ${tag ? `<span class="meta-tag">${esc(tag)}</span>` : ''}
-      <span class="meta-sub" title="${attr(sub)}">${esc(sub)}</span>
+      <span class="meta-main">
+        <span class="meta-name">${esc(label)}</span>
+        ${tag ? `<span class="meta-tag ${tagCls}">${esc(tag)}</span>` : ''}
+        ${sub ? `<span class="meta-sub">${esc(sub)}</span>` : ''}
+      </span>
     </div>`
   const emptyRow = (text: string): string => `<div class="tree-row muted-row">${text}</div>`
   const pending = loading ? emptyRow('加载元数据…') : error ? emptyRow(`加载失败：${esc(error)}`) : emptyRow('— 暂无数据 —')
@@ -1714,10 +2261,12 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
     ? columns.map((column) => {
         const info = columnKeyInfo(column, details)
         const keyLabel = info.labels.join('、') || '无'
+        const hasDefault = column.defaultValue !== undefined && column.defaultValue !== null
         return `
         <div class="tree-row column-row" data-col-name="${attr(column.name)}" data-col-type="${attr(column.type)}"
              data-col-nullable="${column.nullable ? '1' : '0'}" data-col-key="${attr(keyLabel)}"
-             data-col-default="${attr(column.defaultValue ?? '')}" data-col-auto="${column.autoIncrement ? '1' : '0'}"
+             data-col-has-default="${hasDefault ? '1' : '0'}" data-col-default="${attr(hasDefault ? String(column.defaultValue) : '')}"
+             data-col-auto="${column.autoIncrement ? '1' : '0'}" data-col-collation="${attr(column.collation ?? '')}"
              data-col-comment="${attr(column.comment ?? '')}">
           <span class="twisty blank"></span>
           ${treeIcon(info.icon, `col-marker ${info.cls}`)}
@@ -1728,8 +2277,12 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
       }).join('')
     : (loading ? emptyRow('加载字段…') : emptyRow('无字段'))
   const indexesContent = details
-    ? (details.indexes.length ? details.indexes.map((idx) =>
-        metaRow('key', 'cat-indexes', idx.name, idx.columns.join(', '), idx.primary ? '主键' : idx.unique ? '唯一' : '索引')).join('') : emptyRow('无索引'))
+    ? (details.indexes.length ? details.indexes.map((idx) => {
+        const kind = indexKindInfo(idx)
+        const colsText = formatIndexColumns(idx)
+        const dataAttrs = `data-idx-name="${attr(idx.name)}" data-idx-kind="${attr(kind.full)}" data-idx-cols="${attr(colsText)}" data-idx-method="${attr(idx.type ?? '')}" data-idx-comment="${attr(idx.comment ?? '')}"`
+        return metaRow('key', 'cat-indexes', idx.name, colsText ? `(${colsText})` : '', kind.short, kind.cls, 'index-row', dataAttrs)
+      }).join('') : emptyRow('无索引'))
     : pending
   const fkContent = details
     ? (details.foreignKeys.length ? details.foreignKeys.map((fk) =>
@@ -1756,11 +2309,13 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
       <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="查看表 DDL">DDL</button>
     </div>
     ${tableOpen ? `
-      ${category('fields', '字段', 'fields', 'cat-fields', effectiveCols.length || (loading ? undefined : 0), fieldsContent)}
-      ${category('indexes', '索引', 'key', 'cat-indexes', details?.indexes.length, indexesContent)}
-      ${category('fks', '外键', 'link', 'cat-fks', details?.foreignKeys.length, fkContent)}
-      ${category('triggers', '触发器', 'trigger', 'cat-triggers', details?.triggers.length, triggerContent)}
-      ${category('partitions', '分区', 'partition', 'cat-partitions', details?.partitions.length, partitionContent)}
+      <div class="tree-children table-children">
+        ${category('fields', '字段', 'fields', 'cat-fields', effectiveCols.length || (loading ? undefined : 0), fieldsContent)}
+        ${category('indexes', '索引', 'key', 'cat-indexes', details?.indexes.length, indexesContent)}
+        ${category('fks', '外键', 'link', 'cat-fks', details?.foreignKeys.length, fkContent)}
+        ${category('triggers', '触发器', 'trigger', 'cat-triggers', details?.triggers.length, triggerContent)}
+        ${category('partitions', '分区', 'partition', 'cat-partitions', details?.partitions.length, partitionContent)}
+      </div>
     ` : ''}`
 }
 
@@ -1770,14 +2325,17 @@ function renderSchemaNode(connection: ConnectionMeta, connSchema: ConnSchemaStat
   const schemaOpen = state.expanded.has(schemaKey)
   const pinKey = `${connection.id}:${schema}`
   const pinned = state.pinnedDatabases.has(pinKey)
-  const pinButton = `<button class="row-btn pin-btn ${pinned ? 'pinned' : ''}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? '取消置顶数据库' : '置顶数据库'}">${treeIcon('pin')}</button>`
+  const openDbButton = IS_NAVIGATOR
+    ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="打开该数据库的独立工作台页面">工作台</button>`
+    : ''
+  const pinButton = `<button class="row-btn pin-btn ${pinned ? 'pinned always-visible' : ''}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? '取消置顶数据库' : '置顶数据库'}">${treeIcon('pin')}</button>`
   if (!active) {
     if (term && !schema.toLowerCase().includes(term)) return ''
     return `
-      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="切换到该数据库 / Schema">
+      <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="点击展开并打开该数据库的独立工作台">
         <span class="twisty">${schemaOpen ? '▾' : '▸'}</span>${treeIcon('database', 'node-icon db-icon')}
         <span class="node-label">${esc(schema)}</span>
-        ${pinButton}
+        <span class="row-actions">${openDbButton}${pinButton}</span>
       </div>`
   }
   const tableList = connSchema.tables.filter((table) => table.kind === 'table' && tableMatches(table, term))
@@ -1796,42 +2354,79 @@ function renderSchemaNode(connection: ConnectionMeta, connSchema: ConnSchemaStat
         <span class="node-label">${label}</span>
         ${count === undefined ? '' : `<span class="cat-count">${count}</span>`}
       </div>
-      ${open ? content : ''}`
+      ${open ? `<div class="tree-children cat-children">${content}</div>` : ''}`
   }
   const objRows = (items: SchemaObjects['procedures'], icon: string, cls: string): string => items.length
     ? items.map((item) => `
         <div class="tree-row meta-row" title="${attr(item.name)} ${attr(item.detail ?? '')}">
           <span class="twisty blank"></span>
           ${treeIcon(icon, `cat-icon small ${cls}`)}
-          <span class="node-label">${esc(item.name)}</span>
-          ${item.detail ? `<span class="meta-sub">${esc(item.detail)}</span>` : ''}
+          <span class="meta-main">
+            <span class="meta-name">${esc(item.name)}</span>
+            ${item.detail ? `<span class="meta-sub">${esc(item.detail)}</span>` : ''}
+          </span>
         </div>`).join('')
     : `<div class="tree-row muted-row">— 暂无 —</div>`
   const tableContent = tableList.length ? tableList.map((table) => renderTableNode(table, connection, term)).join('') : `<div class="tree-row muted-row">— 无匹配表 —</div>`
   const viewContent = viewList.length ? viewList.map((table) => renderTableNode(table, connection, term)).join('') : `<div class="tree-row muted-row">— 无匹配视图 —</div>`
   return `
-    <div class="tree-row schema-row ${active ? 'active' : ''}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="展开 / 收起数据库对象">
+    <div class="tree-row schema-row ${active ? 'active' : ''}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="数据库：${attr(schema)}（点击打开独立工作台，点箭头收起）">
       <span class="twisty">${schemaOpen ? '▾' : '▸'}</span>${treeIcon('database', 'node-icon db-icon')}
       <span class="node-label">${esc(schema)}</span>
-      ${active ? '<span class="badge">当前</span>' : ''}
-      ${pinButton}
+      <span class="row-actions">${openDbButton}${pinButton}</span>
     </div>
     ${active && schemaOpen ? `
-      ${category('tables', '表', 'table', 'cat-tables', allTables, tableContent, Boolean(term))}
-      ${category('views', '视图', 'view', 'cat-views', allViews, viewContent, Boolean(term))}
-      ${category('procedures', '存储过程', 'procedure', 'cat-procs', objects.procedures.length, objRows(objects.procedures, 'procedure', 'cat-procs'))}
-      ${category('functions', '函数', 'function', 'cat-funcs', objects.functions.length, objRows(objects.functions, 'function', 'cat-funcs'))}
-      ${category('triggers', '触发器', 'trigger', 'cat-triggers', objects.triggers.length, objRows(objects.triggers, 'trigger', 'cat-triggers'))}
-      ${category('events', '事件', 'event', 'cat-events', objects.events.length, objRows(objects.events, 'event', 'cat-events'))}
-      <div class="tree-row action-row" data-act="new-query" data-connection="${attr(connection.id)}" title="新建查询">
-        <span class="twisty blank"></span>${treeIcon('query', 'cat-icon cat-query')}
-        <span class="node-label">查询</span>
+      <div class="tree-children schema-children">
+        ${category('tables', '表', 'table', 'cat-tables', allTables, tableContent, Boolean(term))}
+        ${category('views', '视图', 'view', 'cat-views', allViews, viewContent, Boolean(term))}
+        ${category('procedures', '存储过程', 'procedure', 'cat-procs', objects.procedures.length, objRows(objects.procedures, 'procedure', 'cat-procs'))}
+        ${category('functions', '函数', 'function', 'cat-funcs', objects.functions.length, objRows(objects.functions, 'function', 'cat-funcs'))}
+        ${category('triggers', '触发器', 'trigger', 'cat-triggers', objects.triggers.length, objRows(objects.triggers, 'trigger', 'cat-triggers'))}
+        ${category('events', '事件', 'event', 'cat-events', objects.events.length, objRows(objects.events, 'event', 'cat-events'))}
+        <div class="tree-row action-row" data-act="new-query" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="新建查询">
+          <span class="twisty blank"></span>${treeIcon('query', 'cat-icon cat-query')}
+          <span class="node-label">查询</span>
+        </div>
       </div>
     ` : ''}`
 }
 
+/**
+ * Decluttered connection row indicators: suppresses redundant CCloud / 只读 / 生产 pills
+ * when the parent group header (e.g. `CCloud · pro` / `CCloud · test`) already conveys them.
+ */
+function connectionIndicators(connection: ConnectionMeta, groupName: string): { html: string; title: string } {
+  const groupLower = groupName.toLowerCase()
+  const groupHasCCloud = groupLower.includes('ccloud')
+  const parts: string[] = []
+  const metaNotes: string[] = [connection.name]
+  if (connection.engine === 'ccloud') {
+    const envRaw = connection.ccloud?.env || (connection.production ? 'pro' : 'unknown')
+    const tone = ccloudEnvTone(envRaw)
+    const envLabel = CCLOUD_ENV_LABEL[envRaw] ?? envRaw
+    metaNotes.push(`CCloud (${envRaw}) · 只读`)
+    if (connection.production) metaNotes.push('生产环境')
+    if (!groupHasCCloud) {
+      parts.push(`<span class="conn-tag env-${attr(tone)}">CCloud · ${esc(envRaw)}</span>`)
+    } else if (tone !== 'neutral') {
+      parts.push(`<span class="env-dot env-${attr(tone)}" title="${attr(`${envLabel} · 只读`)}"></span>`)
+    }
+  } else {
+    metaNotes.push(connection.engine.toUpperCase())
+    if (connection.production) {
+      metaNotes.push('生产保护')
+      parts.push('<span class="conn-tag prod">生产</span>')
+    }
+    if (connection.readOnly) {
+      metaNotes.push('只读')
+      parts.push('<span class="conn-tag muted">只读</span>')
+    }
+  }
+  return { html: parts.join(''), title: metaNotes.join(' · ') }
+}
+
 /** Each connection renders ONLY its own `schemasByConn[connection.id]` — never the active connection's tables. */
-function renderConnection(connection: ConnectionMeta, term: string): string {
+function renderConnection(connection: ConnectionMeta, term: string, groupName = ''): string {
   const key = `c:${connection.id}`
   const open = state.expanded.has(key)
   const active = connection.id === state.activeId
@@ -1855,21 +2450,25 @@ function renderConnection(connection: ConnectionMeta, term: string): string {
       : orderedSchemas.length
         ? orderedSchemas.map((schema) => renderSchemaNode(connection, connSchema, schema, term)).join('')
         : '<div class="tree-row muted-row">点击展开加载数据库</div>'
+  const indicator = connectionIndicators(connection, groupName || connection.group || '')
+  const connColor = connection.engine === 'ccloud'
+    ? ccloudEnvColorToken(connection.ccloud?.env || (connection.production ? 'pro' : ''))
+    : (connection.color || 'accent')
   return `
     <div class="tree-connection" data-conn-id="${attr(connection.id)}">
-      <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}">
+      <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}" title="${attr(indicator.title)}">
         <span class="twisty">${open ? '▾' : '▸'}</span>
-        ${treeIcon('connection', `node-icon conn-icon c-${connection.color || 'accent'}`)}
+        ${treeIcon('connection', `node-icon conn-icon c-${connColor}`)}
         <span class="node-label">${esc(connection.name)}</span>
-        ${connection.engine === 'ccloud' ? '<span class="badge ccloud">CCloud</span>' : ''}
-        ${connection.pinned ? '<span class="badge pin">置顶</span>' : ''}
-        ${connection.readOnly ? '<span class="badge ro">只读</span>' : ''}
-        ${connection.production ? '<span class="badge prod">生产</span>' : ''}
-        <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="切换置顶">${connection.pinned ? '★' : '☆'}</button>
-        ${connection.engine === 'ccloud' ? '' : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>`}
-        <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="从列表移除连接">×</button>
+        ${indicator.html}
+        <span class="row-actions ${connection.pinned ? 'has-pinned' : ''}">
+          ${IS_NAVIGATOR && isSingleDbMeta(connection) ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(connSchema.activeSchema || connection.database || '')}" title="打开该数据库的独立工作台页面">工作台</button>` : ''}
+          <button class="row-btn pin-star ${connection.pinned ? 'pinned always-visible' : ''}" data-act="toggle-pin" data-id="${attr(connection.id)}" title="${connection.pinned ? '取消置顶' : '置顶连接'}">${connection.pinned ? '★' : '☆'}</button>
+          ${connection.engine === 'ccloud' ? '' : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>`}
+          <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="从列表移除连接">×</button>
+        </span>
       </div>
-      ${open ? bodyHtml : ''}
+      ${open ? `<div class="tree-children conn-children">${bodyHtml}</div>` : ''}
     </div>`
 }
 
@@ -1887,6 +2486,15 @@ function renderTabs(): void {
 
 function renderPane(): void {
   const pane = q('panes')
+  if (!IS_NAVIGATOR && workbenchScope && !state.connections.some((c) => c.id === workbenchScope!.connectionId)) {
+    pane.innerHTML = `
+      <div class="welcome">
+        <div class="welcome-title">${esc(workbenchScope.label)}</div>
+        <div class="welcome-sub">该数据库连接已从列表移除。可关闭此工作台标签页，或在右侧 DB Studio 面板重新添加连接。</div>
+      </div>`
+    renderStatus()
+    return
+  }
   const tab = activeTab()
   if (!tab) {
     if (state.bootLoading) {
@@ -1896,11 +2504,11 @@ function renderPane(): void {
     }
     pane.innerHTML = `
       <div class="welcome">
-        <div class="welcome-title">DB Studio 工作台</div>
-        <div class="welcome-sub">新建查询编写 SQL，或从左侧连接树双击一张表开始浏览数据。</div>
+        <div class="welcome-title">${workbenchScope ? esc(workbenchScope.label) : 'DB Studio 工作台'}</div>
+        <div class="welcome-sub">新建查询编写 SQL，或从 DB Studio 连接树点击表的数据按钮开始浏览数据。</div>
         <div class="welcome-actions">
           <button class="primary-btn" data-act="new-query">＋ 新建查询</button>
-          <button class="tool-btn" data-act="new-connection">新建连接</button>
+          ${workbenchScope ? '' : '<button class="tool-btn" data-act="new-connection">新建连接</button>'}
         </div>
       </div>`
     renderStatus()
@@ -1911,7 +2519,16 @@ function renderPane(): void {
     const connection = connectionFor(tab)
     const connSchema = schemaStateFor(tab.connectionId)
     const querySchemas = tab.schemas?.length ? tab.schemas : connSchema.schemas
-    const selectedSchema = tab.schema || connSchema.activeSchema
+    const selectedSchema = tab.schema || workbenchScope?.schema || connSchema.activeSchema
+    const queryConnHtml = workbenchScope
+      ? `<span class="pane-target">${esc(connection?.name ?? workbenchScope.label)}${selectedSchema && selectedSchema !== connection?.name ? ` · ${esc(selectedSchema)}` : ''}</span>`
+      : `<select class="mini-select query-conn-select" data-act="set-query-connection" title="查询连接">
+           ${state.connections.map((item) => `<option value="${attr(item.id)}" ${item.id === tab.connectionId ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}
+           ${!connection ? '<option value="" selected>未连接</option>' : ''}
+         </select>
+         <select class="mini-select query-schema-select" data-act="set-query-schema" title="查询数据库 / Schema">
+           ${querySchemas.map((name) => `<option value="${attr(name)}" ${name === selectedSchema ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+         </select>`
     pane.innerHTML = `
       <div class="pane query-pane" data-tab="${attr(tab.id)}">
         <div class="editor-section" style="height:${Math.round(state.splitPane * 100)}%">
@@ -1919,13 +2536,7 @@ function renderPane(): void {
             <button class="primary-btn" data-act="execute" ${tab.running ? 'disabled' : ''}>▶ 执行</button>
             <span class="pane-hint">选中部分执行 · Ctrl/Cmd+Enter</span>
             <span class="pane-spacer"></span>
-            <select class="mini-select query-conn-select" data-act="set-query-connection" title="查询连接">
-              ${state.connections.map((item) => `<option value="${attr(item.id)}" ${item.id === tab.connectionId ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}
-              ${!connection ? '<option value="" selected>未连接</option>' : ''}
-            </select>
-            <select class="mini-select query-schema-select" data-act="set-query-schema" title="查询数据库 / Schema">
-              ${querySchemas.map((name) => `<option value="${attr(name)}" ${name === selectedSchema ? 'selected' : ''}>${esc(name)}</option>`).join('')}
-            </select>
+            ${queryConnHtml}
             <select class="mini-select" data-act="set-row-limit" title="行上限">
               ${[50, 200, 500, 1000].map((limit) => `<option value="${limit}" ${limit === state.rowLimit ? 'selected' : ''}>${limit} 行</option>`).join('')}
             </select>
@@ -1957,8 +2568,9 @@ function renderPane(): void {
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
+        ${connection?.ccloud?.env ? `<span class="badge env-${attr(ccloudEnvTone(connection.ccloud.env))}">${esc(connection.ccloud.env)}</span>` : ''}
         ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
-        ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
+        ${connection?.production ? `<span class="badge ${connection.engine === 'ccloud' ? 'env-pro' : 'prod'}">生产</span>` : ''}
         ${canEdit ? '<span class="pane-hint">双击单元格编辑</span>' : ''}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">刷新</button>
@@ -2000,7 +2612,7 @@ function mountEditor(tab: QueryTab): void {
     handle = createEditor(host, tab.sql, engine,
       (sql) => {
         tab.sql = sql
-        persistNow()
+        persistNow(false)
       },
       () => void runQuery(tab),
       namespace,
@@ -2027,9 +2639,10 @@ function gridHtml(tab: Tab, _canEdit: boolean): string {
     const info = columnInfos.get(name)
     const type = info?.type ?? types[index] ?? ''
     const key = info?.key === 'PK' ? '<span class="col-pk">PK</span>' : ''
-    const comment = info?.comment ? `<span class="col-comment" title="${attr(info.comment)}">${esc(info.comment)}</span>` : ''
+    const comment = info?.comment ? `<span class="col-comment" title="备注：${attr(info.comment)}">${esc(info.comment)}</span>` : ''
+    const titleParts = [name, type, info?.comment ? `备注：${info.comment}` : ''].filter(Boolean).join(' · ')
     return `
-      <th data-act="sort-column" data-col="${attr(name)}" title="${attr(name)} · ${attr(type)}">
+      <th data-act="sort-column" data-col="${attr(name)}" title="${attr(titleParts)}">
         <span class="col-head-top"><span class="col-name">${esc(name)}</span>${key}<span class="sort-ind">${sortIndicator(tab.sort, name)}</span></span>
         <span class="col-head-sub"><span class="col-type">${esc(type)}</span>${comment}</span>
       </th>`
@@ -2123,6 +2736,7 @@ function renderDialog(): void {
     case 'ddl':
       body = `<div class="dialog-head"><h3>DDL · ${esc(dialog.schema)}.${esc(dialog.table)}</h3>
         <span class="pane-spacer"></span>
+        <button class="mini-btn" data-act="refresh-ddl" ${dialog.loading ? 'disabled' : ''}>刷新</button>
         <button class="mini-btn" data-act="copy-ddl">复制</button>
         <button class="icon-btn" data-act="close-dialog">×</button></div>
         <div class="dialog-body"><pre class="code-block">${dialog.loading ? '加载中…' : esc(dialog.text)}</pre></div>`
@@ -2204,6 +2818,7 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
   const key = ccloudResourceKey(item)
   const selected = key === selectedKey
   const envLabel = CCLOUD_ENV_LABEL[item.env] ?? item.env
+  const envTone = ccloudEnvTone(item.env)
   const pills = (reasons ?? []).map((reason) =>
     `<span class="ccloud-pill tier-${attr(tier ?? 'other')}">${esc(reason)}</span>`
   ).join('')
@@ -2217,9 +2832,9 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
       data-act="ccloud-select-resource" data-key="${attr(key)}">
       <div class="ccloud-card-top">
         <span class="ccloud-card-name">${esc(item.name)}</span>
-        <span class="ccloud-pill env-${attr(item.env)}">${esc(envLabel)}</span>
+        <span class="ccloud-pill env-${attr(item.env)} env-tone-${attr(envTone)}">${esc(envLabel)}</span>
         <span class="ccloud-pill">${esc(item.resourceType)}</span>
-        ${item.production ? '<span class="ccloud-pill env-pro">生产只读</span>' : ''}
+        ${item.production ? '<span class="ccloud-pill env-pro env-tone-pro">生产只读</span>' : ''}
       </div>
       <div class="ccloud-card-sub">${esc(subParts.join(' · '))}</div>
       ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ''}
@@ -2399,6 +3014,7 @@ function bindEvents(): void {
   search?.addEventListener('input', (event) => {
     state.search = (event.target as HTMLInputElement).value
     renderSidebar()
+    scheduleSessionSave()
   })
 }
 
@@ -2575,20 +3191,41 @@ function onClick(event: MouseEvent): void {
       break
     }
     case 'new-query': {
-      const connId = element.dataset.connection || state.activeId
-      if (IS_NAVIGATOR) openInWorkbench({ kind: 'query', connectionId: connId })
+      const connId = element.dataset.connection || workbenchScope?.connectionId || state.activeId
+      const schema = element.dataset.schema || workbenchScope?.schema || undefined
+      if (IS_NAVIGATOR) openInWorkbench({ kind: 'query', connectionId: connId, ...(schema ? { schema } : {}) })
       else {
-        const qTab = newQuery()
-        if (connId && connId !== qTab.connectionId) {
+        const qTab = newQuery('SELECT 1;', schema)
+        if (!workbenchScope && connId && connId !== qTab.connectionId) {
           qTab.connectionId = connId
-          void loadQueryTabContext(qTab)
+          void loadQueryTabContext(qTab, schema)
         }
+      }
+      break
+    }
+    case 'open-database': {
+      const connId = element.dataset.connection || state.activeId
+      const schema = element.dataset.schema || undefined
+      if (IS_NAVIGATOR && connId) {
+        openInWorkbench({ kind: 'database', connectionId: connId, ...(schema ? { schema } : {}) })
       }
       break
     }
     case 'close-tab': closeTab(id); break
     case 'select-tab': selectTab(id); break
-    case 'refresh': void loadConnections(activeSchemaState().activeSchema || undefined); break
+    case 'refresh': {
+      if (!IS_NAVIGATOR && workbenchScope) {
+        void loadSchemaForConnection(workbenchScope.connectionId, workbenchScope.schema || undefined, true)
+      } else {
+        void loadConnections(activeSchemaState().activeSchema || undefined, true)
+      }
+      break
+    }
+    case 'refresh-ddl':
+      if (state.dialog?.kind === 'ddl') {
+        openDdlDialog(state.dialog.connectionId, state.dialog.schema, state.dialog.table, true)
+      }
+      break
     case 'refresh-table':
       if (tableTab) {
         tableTab.offsetStack = []
@@ -2610,17 +3247,26 @@ function onClick(event: MouseEvent): void {
       const connId = element.dataset.connection || state.activeId
       const schema = element.dataset.schema ?? ''
       const key = element.dataset.key ?? ''
+      const clickedTwisty = event.target instanceof Element && Boolean(event.target.closest('.twisty'))
       const opening = !state.expanded.has(key)
-      if (opening) state.expanded.add(key)
-      else state.expanded.delete(key)
+      if (opening || clickedTwisty) {
+        if (opening) state.expanded.add(key)
+        else state.expanded.delete(key)
+      }
       const connSchema = schemaStateFor(connId)
       if (connId && schema && schema !== connSchema.activeSchema) {
         void loadSchemaForConnection(connId, schema).then(() => {
           state.expanded.add(key)
           renderSidebar()
+          scheduleSessionSave()
         })
       } else {
         renderSidebar()
+        scheduleSessionSave()
+      }
+      // Clicking a database row in Navigator (outside the twisty) opens/focuses that DB's independent workbench!
+      if (IS_NAVIGATOR && !clickedTwisty && connId && schema) {
+        openInWorkbench({ kind: 'database', connectionId: connId, schema })
       }
       break
     }
@@ -2641,6 +3287,7 @@ function onClick(event: MouseEvent): void {
       if (state.expanded.has(key)) state.expanded.delete(key)
       else state.expanded.add(key)
       renderSidebar()
+      scheduleSessionSave()
       break
     }
     case 'toggle-table-cat': {
@@ -2653,12 +3300,12 @@ function onClick(event: MouseEvent): void {
       const tableName = element.dataset.table
       if (opening && schema && tableName) {
         const tableInfo = schemaStateFor(connId).tables.find((t) => t.schema === schema && t.name === tableName)
-        // Always fetch metadata if non-fields category OR if fields are empty (lazy CCloud tables!).
         if (element.dataset.cat !== 'fields' || !tableInfo?.columns.length) {
           ensureTableDetails(connId, schema, tableName)
         }
       }
       renderSidebar()
+      scheduleSessionSave()
       break
     }
     case 'toggle-group': {
@@ -2666,6 +3313,7 @@ function onClick(event: MouseEvent): void {
       if (state.expanded.has(key)) state.expanded.delete(key)
       else state.expanded.add(key)
       renderSidebar()
+      scheduleSessionSave()
       break
     }
     case 'toggle-connection': {
@@ -2674,11 +3322,11 @@ function onClick(event: MouseEvent): void {
       const opening = !state.expanded.has(key)
       if (opening) state.expanded.add(key)
       else state.expanded.delete(key)
-      // Lazily load this specific connection's own schemas without touching other connections.
       if (opening && connId && !state.schemasByConn[connId]?.schemas.length && !state.schemasByConn[connId]?.loading) {
         void loadSchemaForConnection(connId)
       }
       renderSidebar()
+      scheduleSessionSave()
       break
     }
     case 'toggle-table': {
@@ -2698,20 +3346,22 @@ function onClick(event: MouseEvent): void {
         ensureTableDetails(connId, element.dataset.schema, element.dataset.name)
       }
       renderSidebar()
+      scheduleSessionSave()
       break
     }
     case 'toggle-pin': {
-      void request('db.connections.list').then(async (list) => {
-        const meta = list.connections.find((connection) => connection.id === id)
-        if (!meta) return
-        const res = await request('db.connections.save', {
-          id, connection: { ...meta, pinned: !meta.pinned }
-        })
+      const meta = state.connections.find((connection) => connection.id === id)
+      if (!meta) break
+      void request('db.connections.save', {
+        id, connection: { ...meta, pinned: !meta.pinned }
+      }).then((res) => {
         if (!res.ok) {
           toast(`置顶失败：${res.error}`, 'error')
           return
         }
-        await loadConnections()
+        if (res.connections) state.connections = res.connections
+        renderAll()
+        scheduleSessionSave()
       }).catch((error) => toast(`置顶失败：${message(error)}`, 'error'))
       break
     }
@@ -2837,6 +3487,7 @@ function onClick(event: MouseEvent): void {
       state.dialog = null
       confirmAction = null
       renderDialog()
+      persistNow(true)
       break
     case 'confirm-yes': {
       const action = confirmAction
@@ -2908,6 +3559,17 @@ function emptyResult(): QueryResult {
 function onDblClick(event: MouseEvent): void {
   const element = actionOf(event.target)
   if (!element) return
+  if (element.dataset.act === 'toggle-table') {
+    const schema = element.dataset.schema
+    const name = element.dataset.name
+    const connId = element.dataset.connection || state.activeId
+    if (schema && name) {
+      state.selectedTable = { schema, table: name, connectionId: connId }
+      if (IS_NAVIGATOR) openInWorkbench({ kind: 'table', connectionId: connId, schema, table: name })
+      else openTable(schema, name, connId)
+    }
+    return
+  }
   if (element.dataset.act === 'cell-click') {
     const isNull = element.dataset.null === '1'
     const value = element.dataset.value ?? ''
@@ -3268,7 +3930,23 @@ async function saveConnection(dialog: Extract<Dialog, { kind: 'connection' }>): 
     })
     if (!answer.ok) { dialog.notice = `保存失败：${answer.error}`; renderDialog(); return }
     state.dialog = null
-    await loadConnections()
+    if (answer.connections) {
+      state.connections = answer.connections
+      state.activeId = answer.activeId ?? answer.connection.id
+      state.expanded.add(`g:${answer.connection.group || '默认分组'}`)
+      for (const tab of state.tabs) {
+        if (tab.kind === 'query' && !tab.connectionId && state.activeId) {
+          tab.connectionId = state.activeId
+        }
+      }
+      renderAll()
+      if (state.activeId && (!state.schemasByConn[state.activeId]?.schemas.length || dialog.id)) {
+        void loadSchemaForConnection(state.activeId)
+      }
+    } else {
+      await loadConnections()
+    }
+    scheduleSessionSave()
     toast(answer.reused ? `已切换到已有连接：${answer.connection.name}` : '连接已保存', 'success')
   } catch (error) {
     dialog.notice = `保存失败：${message(error)}`
@@ -3278,10 +3956,10 @@ async function saveConnection(dialog: Extract<Dialog, { kind: 'connection' }>): 
 
 async function deleteConnection(id: string): Promise<void> {
   try {
-    await request('db.connections.delete', { id })
+    const res = await request('db.connections.delete', { id })
     delete state.schemasByConn[id]
     for (const key of [...state.expanded]) {
-      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`cat:${id}:`) ||
+      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`dc:${id}:`) ||
           key.startsWith(`t:${id}:`) || key.startsWith(`tc:${id}:`)) {
         state.expanded.delete(key)
       }
@@ -3294,7 +3972,11 @@ async function deleteConnection(id: string): Promise<void> {
     }
     if (state.selectedTable?.connectionId === id) state.selectedTable = null
     state.dialog = null
-    await loadConnections()
+    // Passively update connections & activeId without auto-reloading/querying any remaining database!
+    state.connections = res.connections
+    state.activeId = res.activeId
+    renderAll()
+    scheduleSessionSave()
     toast('连接已移除', 'success')
   } catch (error) {
     toast(message(error), 'error')
