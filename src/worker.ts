@@ -1,9 +1,10 @@
 // DB Studio worker: all database access happens here; the panel only sends protocol requests.
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fsp, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { ConnectionStore } from './connections-store'
-import { DEFAULT_PORT, validateConnectionInput } from './connections'
+import { DEFAULT_PORT, ccloudEnvColor, validateCCloudHandoff, validateConnectionInput } from './connections'
 import {
   buildCCloudEnvironmentGroups,
   ccloudEnvs,
@@ -14,6 +15,7 @@ import {
   extractRepoTableNames,
   getCachedCCloudObserveDeps,
   mapCCloudConfig,
+  normalizeCCloudEnv,
   readCCloudConfig,
   runCCloudCli,
   scanLocalConfigClues,
@@ -25,6 +27,7 @@ import type {
   CachedSchemaSnapshot,
   CachedTabSnapshot,
   CCloudConfigResponse,
+  CCloudHandoffResponse,
   CCloudProbeMatch,
   CCloudProbeResponse,
   CCloudProject,
@@ -32,6 +35,7 @@ import type {
   CCloudRepoConfig,
   CCloudResolveResponse,
   ColumnInfo,
+  ConnectionInput,
   ConnectionMeta,
   DdlResponse,
   EditResponse,
@@ -892,6 +896,7 @@ const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
 const ddlCache = new Map<string, { at: number; ddl: string }>()
 const schemasListCache = new Map<string, { at: number; schemas: string[]; activeSchema?: string }>()
+const inFlightSchemaRequests = new Map<string, Promise<SchemaResponse | { ok: false; error: string }>>()
 const tableResultCache = new Map<string, {
   at: number
   connectionId: string
@@ -1283,6 +1288,9 @@ function tableItemCacheKey(connectionId: string, schema: string, table: string):
 function dropTableCache(connectionId: string): void {
   const prefix = `${connectionId}:`
   schemasListCache.delete(connectionId)
+  for (const key of [...inFlightSchemaRequests.keys()]) {
+    if (key.startsWith(prefix)) inFlightSchemaRequests.delete(key)
+  }
   dropTableResultCache(connectionId)
   for (const key of [...tableCache.keys()]) {
     if (key.startsWith(prefix)) tableCache.delete(key)
@@ -1544,6 +1552,7 @@ export async function deactivate(): Promise<void> {
   schemaObjectsCache.clear()
   ddlCache.clear()
   schemasListCache.clear()
+  inFlightSchemaRequests.clear()
   tableResultCache.clear()
   queryResultCache.clear()
   navigatorUiSnapshots.clear()
@@ -1877,7 +1886,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (forceRefresh) {
         dropTableCache(meta.id)
       }
-      return await pool.run(config, async (driver) => {
+      const flightKey = `${meta.id}:${requestedSchema ?? ''}`
+      if (!forceRefresh) {
+        const existingFlight = inFlightSchemaRequests.get(flightKey)
+        if (existingFlight) return await existingFlight
+      }
+      const runLoad = pool.run(config, async (driver) => {
         // CCloud MySQL-family resources are pre-bound to one single database; never pass display names as cross-DB schema.
         if (meta.engine === 'ccloud' && !isCCloudPg) {
           const fallbackSchema = meta.database || meta.name || 'default'
@@ -1893,7 +1907,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
           schemasListCache.set(meta.id, { at: Date.now(), schemas: [resolvedSchema], activeSchema: resolvedSchema })
           const objects = await objectsFor(meta, driver, resolvedSchema, forceRefresh)
-          return { ok: true, schemas: [resolvedSchema], activeSchema: resolvedSchema, tables, objects }
+          return { ok: true as const, schemas: [resolvedSchema], activeSchema: resolvedSchema, tables, objects }
         }
         // Standard MySQL connections configured with a database show that database.
         if (meta.engine === 'mysql' && meta.database) {
@@ -1901,7 +1915,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           const tables = (await tablesFor(meta, driver, activeSchema, forceRefresh)).slice(0, 1000)
           const objects = await objectsFor(meta, driver, activeSchema, forceRefresh)
           schemasListCache.set(meta.id, { at: Date.now(), schemas: [activeSchema], activeSchema })
-          return { ok: true, schemas: [activeSchema], activeSchema, tables, objects }
+          return { ok: true as const, schemas: [activeSchema], activeSchema, tables, objects }
         }
         const cachedSchemas = !forceRefresh ? schemasListCache.get(meta.id) : undefined
         const schemas = (cachedSchemas && isFresh(cachedSchemas.at)) ? cachedSchemas.schemas : await driver.listSchemas()
@@ -1910,13 +1924,21 @@ export default function activate(orca: OrcaWorkerApi): void {
           ?? (savedSchema && schemas.includes(savedSchema) ? savedSchema : undefined)
           ?? (configured && schemas.includes(configured) ? configured : schemas[0])
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
-        if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
+        if (!activeSchema) return { ok: true as const, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
         schemasListCache.set(meta.id, { at: Date.now(), schemas: ordered, activeSchema })
         const tables = (await tablesFor(meta, driver, activeSchema, forceRefresh)).slice(0, 1000)
         const objects = await objectsFor(meta, driver, activeSchema, forceRefresh)
-        return { ok: true, schemas: ordered, activeSchema, tables, objects }
+        return { ok: true as const, schemas: ordered, activeSchema, tables, objects }
       })
+      if (!forceRefresh) inFlightSchemaRequests.set(flightKey, runLoad)
+      try {
+        return await runLoad
+      } finally {
+        if (inFlightSchemaRequests.get(flightKey) === runLoad) {
+          inFlightSchemaRequests.delete(flightKey)
+        }
+      }
     } catch (error) {
       return { ok: false, error: sanitizeErrorMessage(error, secret ? [secret] : []) }
     }
@@ -2438,6 +2460,157 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceStateCache.clear()
     }
     return { ok: true, matches, probed: poolCandidates.length, repoTables }
+  })
+
+  // Idempotent CCloud Hub `.dbstudio` handoff ingestion: strictly validates, strips secrets/unknown fields,
+  // upserts a read-only CCloud connection without clobbering caches or open tabs, and broadcasts `db.changed`.
+  orca.panels.handle('db.ccloud.handoff', async (rawInput): Promise<CCloudHandoffResponse> => {
+    await migration
+    try {
+      const validated = validateCCloudHandoff(rawInput?.handoff)
+      if (!validated.ok) return { ok: false, error: validated.error }
+      const handoff = validated.handoff
+
+      const normDb = (value?: string | null) => (value ?? '').trim().toLowerCase()
+      const targetDb = normDb(handoff.database)
+      const existingList = await store.list()
+      const existing =
+        existingList.find((item) =>
+          item.engine === 'ccloud'
+          && item.ccloud?.clusterId === handoff.clusterId
+          && item.ccloud?.resourceId === handoff.resourceId
+          && (
+            normDb(item.database) === targetDb
+            || normDb(schemasListCache.get(item.id)?.activeSchema) === targetDb
+          )
+        )
+        ?? existingList.find((item) =>
+          item.engine === 'ccloud'
+          && item.ccloud?.clusterId === handoff.clusterId
+          && item.ccloud?.resourceId === handoff.resourceId
+          && !normDb(item.database)
+        )
+
+      const normalizedEnv = handoff.env
+        ? normalizeCCloudEnv(handoff.env)
+        : (existing?.ccloud?.env ? normalizeCCloudEnv(existing.ccloud.env) : 'unknown')
+      const envColor = ccloudEnvColor(normalizedEnv)
+      const envGroup = `CCloud · ${normalizedEnv}`
+      const isProduction = Boolean(existing?.production || normalizedEnv === 'pro')
+
+      let repoPath = existing?.ccloud?.repoPath?.trim()
+      if (!repoPath) {
+        const wsId = workspaceIdFromInput(rawInput)
+        const local = await localWorkspaceRows(orca)
+        const match = (wsId ? local.find((row) => row.id === wsId) : undefined) ?? local[0]
+        repoPath = match?.path?.trim() || homedir()
+      }
+
+      const fallbackName = handoff.name
+        || (normalizedEnv !== 'unknown' ? `${handoff.database} (${normalizedEnv})` : handoff.database)
+
+      let meta: ConnectionMeta
+      let mutated = false
+
+      if (existing) {
+        const existingGroup = existing.group?.trim()
+        const nextGroup = existingGroup && existingGroup !== 'CCloud · unknown' ? existingGroup : envGroup
+        const nextColor = existing.color && existing.color !== 'neutral' ? existing.color : envColor
+        const nextInput: ConnectionInput = {
+          engine: 'ccloud',
+          name: existing.name.trim() || fallbackName,
+          color: nextColor,
+          readOnly: true,
+          ...(existing.pinned ? { pinned: true } : {}),
+          ...(isProduction ? { production: true } : {}),
+          group: nextGroup,
+          ...(handoff.host || existing.host ? { host: handoff.host ?? existing.host } : {}),
+          ...(handoff.port !== undefined ? { port: handoff.port } : existing.port !== undefined ? { port: existing.port } : {}),
+          database: handoff.database,
+          ccloud: {
+            repoPath,
+            clusterId: handoff.clusterId,
+            resourceId: handoff.resourceId,
+            ...(existing.ccloud?.psdcloudId ? { psdcloudId: existing.ccloud.psdcloudId } : {}),
+            resourceType: handoff.resourceType,
+            env: normalizedEnv,
+            ...(existing.ccloud?.repoName ? { repoName: existing.ccloud.repoName } : {}),
+            ...(handoff.appName || existing.ccloud?.appName ? { appName: handoff.appName ?? existing.ccloud?.appName } : {}),
+            ...(handoff.instanceId || existing.ccloud?.instanceId ? { instanceId: handoff.instanceId ?? existing.ccloud?.instanceId } : {})
+          }
+        }
+        const validatedConn = validateConnectionInput(nextInput)
+        if (!validatedConn.ok) return { ok: false, error: validatedConn.error }
+        const candidateMeta: ConnectionMeta = { ...validatedConn.connection, id: existing.id }
+        mutated = JSON.stringify(existing) !== JSON.stringify(candidateMeta)
+        if (mutated) {
+          meta = await store.save({ id: existing.id, connection: validatedConn.connection }, randomUUID)
+          workspaceStateCache.clear()
+          const targetChanged =
+            (existing.ccloud?.resourceType ?? '') !== (meta.ccloud?.resourceType ?? '')
+            || (normDb(existing.database) !== '' && normDb(existing.database) !== normDb(meta.database))
+          if (targetChanged) {
+            await pool.evict(meta.id)
+            dropTableCache(meta.id)
+          }
+        } else {
+          meta = existing
+        }
+      } else {
+        const nextInput: ConnectionInput = {
+          engine: 'ccloud',
+          name: fallbackName,
+          color: envColor,
+          readOnly: true,
+          ...(isProduction ? { production: true } : {}),
+          group: envGroup,
+          ...(handoff.host ? { host: handoff.host } : {}),
+          ...(handoff.port !== undefined ? { port: handoff.port } : {}),
+          database: handoff.database,
+          ccloud: {
+            repoPath,
+            clusterId: handoff.clusterId,
+            resourceId: handoff.resourceId,
+            resourceType: handoff.resourceType,
+            env: normalizedEnv,
+            ...(handoff.appName ? { appName: handoff.appName } : {}),
+            ...(handoff.instanceId ? { instanceId: handoff.instanceId } : {})
+          }
+        }
+        meta = await store.save({ connection: nextInput }, randomUUID)
+        workspaceStateCache.clear()
+        mutated = true
+      }
+
+      const [connections, activeId] = await Promise.all([store.list(), store.activeId()])
+      if (mutated) {
+        changed(orca, connections, activeId, 'save')
+      }
+
+      const singleDb = isSingleDbConnection(meta)
+      const effectiveSchema = handoff.database
+        || meta.database?.trim()
+        || ((meta.ccloud?.resourceType ?? '').toLowerCase() === 'postgresql' ? 'public' : '')
+      const workbenchKey = workbenchKeyFor(meta.id, effectiveSchema, singleDb)
+      const connName = meta.name.trim() || meta.database?.trim() || meta.engine
+      const genericSchema = /^(?:public|main)$/i.test(effectiveSchema)
+      const label = singleDb
+        ? connName
+        : (effectiveSchema ? (genericSchema ? `${connName} (${effectiveSchema})` : `${effectiveSchema} · ${connName}`) : connName)
+
+      return {
+        ok: true,
+        connection: meta,
+        reused: Boolean(existing),
+        workbenchKey,
+        schema: effectiveSchema,
+        label,
+        connections,
+        activeId
+      }
+    } catch (error) {
+      return { ok: false, error: sanitizeErrorMessage(error) }
+    }
   })
 
   // Lightweight workspace state: fetches host lists ONCE, parses local YAML from cache, never spawns CLI or writes disk.

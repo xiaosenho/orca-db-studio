@@ -515,9 +515,13 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .checks { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; font-size: var(--db-font-md); }
 .checks label { display: flex; align-items: center; gap: 4px; }
 .code-block {
-  margin: 8px 0 0; padding: 10px; max-height: 320px; overflow: auto;
+  margin: 8px 0 0; padding: 12px 14px; max-height: 60vh; overflow: auto;
   background: var(--orca-background); border: 1px solid var(--orca-border); border-radius: var(--orca-radius);
-  font-family: var(--db-font-mono); font-size: var(--db-font-md); line-height: 1.55; white-space: pre-wrap; word-break: break-all;
+  font-family: var(--db-font-mono); font-size: var(--db-font-md); line-height: 1.6;
+  white-space: pre-wrap; word-break: normal; overflow-wrap: break-word; tab-size: 2;
+}
+.code-block.ddl-code {
+  white-space: pre; overflow-x: auto; word-break: normal; overflow-wrap: normal;
 }
 .history-list { max-height: 58vh; }
 .history-item { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 7px 8px; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--orca-border); }

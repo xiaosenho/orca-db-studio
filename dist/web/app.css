@@ -1542,17 +1542,25 @@ button:disabled {
 }
 .code-block {
   margin: 8px 0 0;
-  padding: 10px;
-  max-height: 320px;
+  padding: 12px 14px;
+  max-height: 60vh;
   overflow: auto;
   background: var(--orca-background);
   border: 1px solid var(--orca-border);
   border-radius: var(--orca-radius);
   font-family: var(--db-font-mono);
   font-size: var(--db-font-md);
-  line-height: 1.55;
+  line-height: 1.6;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: break-word;
+  tab-size: 2;
+}
+.code-block.ddl-code {
+  white-space: pre;
+  overflow-x: auto;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 .history-list {
   max-height: 58vh;

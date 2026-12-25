@@ -22968,6 +22968,92 @@ function parseJsonRows(text) {
   return { columns, rows };
 }
 
+// src/connections.ts
+var CCLOUD_HANDOFF_SQL_TYPES = [
+  "MySQL",
+  "PolarDB",
+  "Oceanbase",
+  "EdgeMySQL",
+  "PostgreSQL"
+];
+var CCLOUD_HANDOFF_SQL_TYPE_SET = new Set(CCLOUD_HANDOFF_SQL_TYPES);
+function cleanStringNoNull(value, max = 512) {
+  const cleaned = cleanString(value, max);
+  if (!cleaned || cleaned.includes("\0")) return void 0;
+  return cleaned;
+}
+function validateCCloudHandoff(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "\u65E0\u6548\u7684 CCloud handoff \u6570\u636E\u3002" };
+  }
+  const v = raw;
+  if (v.version !== 1) {
+    return { ok: false, error: "\u4E0D\u652F\u6301\u7684 CCloud handoff \u7248\u672C\uFF08\u4EC5\u652F\u6301 version = 1\uFF09\u3002" };
+  }
+  if (v.source !== "ccloud-hub") {
+    return { ok: false, error: "\u4E0D\u652F\u6301\u7684 CCloud handoff \u6765\u6E90\uFF08\u4EC5\u652F\u6301 ccloud-hub\uFF09\u3002" };
+  }
+  if (typeof v.clusterId !== "number" || !Number.isSafeInteger(v.clusterId) || v.clusterId <= 0) {
+    return { ok: false, error: "\u65E0\u6548\u7684 CCloud clusterId\uFF08\u9700\u4E3A\u6B63\u6574\u6570\uFF09\u3002" };
+  }
+  if (typeof v.resourceId !== "number" || !Number.isSafeInteger(v.resourceId) || v.resourceId <= 0) {
+    return { ok: false, error: "\u65E0\u6548\u7684 CCloud resourceId\uFF08\u9700\u4E3A\u6B63\u6574\u6570\uFF09\u3002" };
+  }
+  if (typeof v.resourceType !== "string" || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.resourceType)) {
+    return { ok: false, error: "\u4E0D\u652F\u6301\u7684 CCloud \u8D44\u6E90\u7C7B\u578B\uFF08\u4EC5\u652F\u6301 MySQL/PolarDB/Oceanbase/EdgeMySQL/PostgreSQL\uFF09\u3002" };
+  }
+  const database = cleanStringNoNull(v.database, 128);
+  if (!database) {
+    return { ok: false, error: "CCloud handoff \u7F3A\u5C11\u6709\u6548\u7684\u6570\u636E\u5E93\u540D\u79F0\uFF08database\uFF09\u3002" };
+  }
+  const name2 = cleanStringNoNull(v.name, 80);
+  const env = cleanStringNoNull(v.env, 32);
+  const host = cleanStringNoNull(v.host, 255);
+  const port = typeof v.port === "number" && Number.isInteger(v.port) && v.port >= 1 && v.port <= 65535 ? v.port : void 0;
+  const appName = cleanStringNoNull(v.appName, 120);
+  const instanceId = cleanStringNoNull(v.instanceId, 120);
+  const requestedAt = typeof v.requestedAt === "number" && Number.isFinite(v.requestedAt) && v.requestedAt > 0 ? v.requestedAt : void 0;
+  return {
+    ok: true,
+    handoff: {
+      version: 1,
+      source: "ccloud-hub",
+      clusterId: v.clusterId,
+      resourceId: v.resourceId,
+      resourceType: v.resourceType,
+      database,
+      ...name2 ? { name: name2 } : {},
+      ...env ? { env } : {},
+      ...host ? { host } : {},
+      ...port !== void 0 ? { port } : {},
+      ...appName ? { appName } : {},
+      ...instanceId ? { instanceId } : {},
+      ...requestedAt !== void 0 ? { requestedAt } : {}
+    }
+  };
+}
+function extractCCloudHandoffFromDocument(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { present: false };
+  const doc2 = raw;
+  if (!Object.prototype.hasOwnProperty.call(doc2, "ccloudHandoff") || doc2.ccloudHandoff === void 0) {
+    return { present: false };
+  }
+  const validated = validateCCloudHandoff(doc2.ccloudHandoff);
+  if (!validated.ok) return { present: true, ok: false, error: validated.error };
+  const dbKey = cleanStringNoNull(doc2.dbKey, 256);
+  return {
+    present: true,
+    ok: true,
+    handoff: validated.handoff,
+    ...dbKey ? { dbKey } : {}
+  };
+}
+function cleanString(value, max = 512) {
+  if (typeof value !== "string") return void 0;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, max) : void 0;
+}
+
 // src/web/app.ts
 var EMPTY_OBJECTS = { procedures: [], functions: [], triggers: [], events: [] };
 var DEFAULT_DRAFT = {
@@ -23422,13 +23508,13 @@ async function readWorkspaceId() {
   }
   return "";
 }
-async function readEditorDocumentFile() {
+async function readEditorDocumentRaw() {
   const editorDocument = orca.document ?? null;
   if (!editorDocument || typeof editorDocument.get !== "function") return null;
   try {
     const doc2 = await editorDocument.get();
     if (doc2.content.kind === "text") {
-      return safeParse(doc2.content.text);
+      return safeParseRaw(doc2.content.text);
     }
   } catch {
   }
@@ -23444,6 +23530,39 @@ function scopeFromWorkbenchFile(doc2) {
     label: typeof doc2.label === "string" && doc2.label.trim() ? doc2.label.trim() : doc2.schema || doc2.connectionId,
     ...doc2.engine ? { engine: doc2.engine } : {}
   };
+}
+async function resolveDocumentWorkbenchScope(rawDoc) {
+  const extracted = extractCCloudHandoffFromDocument(rawDoc);
+  if (extracted.present) {
+    if (!extracted.ok) {
+      return { scope: null, doc: emptyFile(), handoffError: extracted.error, fromHandoff: true };
+    }
+    try {
+      const answer = await request("db.ccloud.handoff", {
+        handoff: extracted.handoff,
+        ...extracted.dbKey ? { dbKey: extracted.dbKey } : {},
+        ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {}
+      });
+      if (!answer.ok) {
+        return { scope: null, doc: emptyFile(), handoffError: answer.error, fromHandoff: true };
+      }
+      return {
+        scope: {
+          workbenchKey: answer.workbenchKey,
+          connectionId: answer.connection.id,
+          schema: answer.schema,
+          label: answer.label,
+          engine: answer.connection.engine
+        },
+        doc: normalizeWorkbench(rawDoc),
+        fromHandoff: true
+      };
+    } catch (error) {
+      return { scope: null, doc: emptyFile(), handoffError: message(error), fromHandoff: true };
+    }
+  }
+  const normalized = normalizeWorkbench(rawDoc);
+  return { scope: scopeFromWorkbenchFile(normalized), doc: normalized };
 }
 function ensureOpenTabsHydrated() {
   for (const tab of state.tabs) {
@@ -23558,12 +23677,21 @@ async function boot() {
   state.editorMode = Boolean(orca.document);
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
-  const [wsId, initialDoc] = await Promise.all([
+  const [wsId, initialRawDoc] = await Promise.all([
     readWorkspaceId(),
-    IS_NAVIGATOR ? Promise.resolve(null) : readEditorDocumentFile()
+    IS_NAVIGATOR ? Promise.resolve(null) : readEditorDocumentRaw()
   ]);
   frameWorkspaceId = wsId;
-  workbenchScope = IS_NAVIGATOR ? null : scopeFromWorkbenchFile(initialDoc);
+  let initialDoc = null;
+  let initialHandoffError;
+  if (!IS_NAVIGATOR) {
+    const resolvedDoc = await resolveDocumentWorkbenchScope(initialRawDoc);
+    workbenchScope = resolvedDoc.scope;
+    initialDoc = resolvedDoc.doc;
+    initialHandoffError = resolvedDoc.handoffError;
+  } else {
+    workbenchScope = null;
+  }
   orca.on("theme", () => {
     void syncOrcaTypography();
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
@@ -23571,8 +23699,16 @@ async function boot() {
   });
   orca.plugin.on("db.changed", ({ connections, activeId, reason }) => {
     const prevActive = state.activeId;
+    const prevIds = new Set(state.connections.map((c) => c.id));
     state.connections = connections;
     const ids = new Set(connections.map((c) => c.id));
+    if (reason === "save") {
+      for (const conn of connections) {
+        if (!prevIds.has(conn.id)) {
+          state.expanded.add(`g:${conn.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
+        }
+      }
+    }
     for (const key of Object.keys(state.schemasByConn)) {
       if (!ids.has(key)) delete state.schemasByConn[key];
     }
@@ -23629,11 +23765,27 @@ async function boot() {
   if (!IS_NAVIGATOR && orca.document && typeof orca.document.onDidChange === "function") {
     orca.document.onDidChange((doc2) => {
       if (!uiReady || doc2.content.kind !== "text") return;
-      const nextDoc = safeParse(doc2.content.text);
-      const nextScope = scopeFromWorkbenchFile(nextDoc);
-      const nextKey = nextScope?.workbenchKey ?? (frameWorkspaceId ? `legacy:${frameWorkspaceId}` : "legacy:default");
-      if (nextKey === activeWorkbenchKey()) return;
+      const nextRaw = safeParseRaw(doc2.content.text);
       void (async () => {
+        const resolvedNext = await resolveDocumentWorkbenchScope(nextRaw);
+        if (resolvedNext.handoffError) {
+          toast(resolvedNext.handoffError, "error");
+          return;
+        }
+        const nextDoc = resolvedNext.doc;
+        const nextScope = resolvedNext.scope;
+        const nextKey = nextScope?.workbenchKey ?? (frameWorkspaceId ? `legacy:${frameWorkspaceId}` : "legacy:default");
+        if (nextKey === activeWorkbenchKey()) {
+          if (resolvedNext.fromHandoff && nextScope) {
+            workbenchScope = nextScope;
+            state.activeId = nextScope.connectionId;
+            if (!state.schemasByConn[nextScope.connectionId]?.schemas.length) {
+              void loadSchemaForConnection(nextScope.connectionId, nextScope.schema || void 0);
+            }
+            renderAll();
+          }
+          return;
+        }
         await flushSessionSave();
         await flushWorkbenchSave();
         workbenchScope = nextScope;
@@ -23646,6 +23798,7 @@ async function boot() {
         state.connections = rehydrated.connections;
         state.activeId = workbenchScope ? rehydrated.connections.some((c) => c.id === workbenchScope.connectionId) ? workbenchScope.connectionId : null : rehydrated.activeId;
         applyHydratedSchemasAndDetails(rehydrated);
+        ensureDefaultExpandedForConnection(state.activeId);
         if (rehydrated.ui?.tabs && rehydrated.ui.tabs.length > 0) {
           applyCachedTabs(rehydrated.ui.tabs, rehydrated.ui.activeTabId);
           state.dialog = rehydrated.ui.ddlDialog ? { kind: "ddl", ...rehydrated.ui.ddlDialog, loading: false } : null;
@@ -23653,6 +23806,9 @@ async function boot() {
           const savedFile = rehydrated.workbenchFile ? normalizeWorkbench(rehydrated.workbenchFile) : nextDoc;
           applyWorkbenchFile(savedFile);
           if (state.tabs.length === 0) newQuery();
+        }
+        if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+          void loadSchemaForConnection(state.activeId, workbenchScope?.schema || void 0);
         }
         ensureOpenTabsHydrated();
         renderAll();
@@ -23776,6 +23932,9 @@ async function boot() {
     if (hydrated.ui.ddlDialog && !bootIntent) {
       state.dialog = { kind: "ddl", ...hydrated.ui.ddlDialog, loading: false };
     }
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId, workbenchScope?.schema || void 0);
+    }
     ensureOpenTabsHydrated();
   } else {
     let savedFile = hydrated.workbenchFile ? normalizeWorkbench(hydrated.workbenchFile) : null;
@@ -23797,6 +23956,7 @@ async function boot() {
   uiReady = true;
   state.bootLoading = null;
   state.busy = false;
+  if (initialHandoffError) toast(initialHandoffError, "error");
   if (bootIntent) await applyOpenIntent(bootIntent);
   for (const intent of queuedIntents.splice(0)) {
     await applyOpenIntent(intent);
@@ -23924,13 +24084,13 @@ function openDdlDialog(connectionId, schema, table, refresh = false) {
 function emptyFile() {
   return { version: 1, tabs: [], activeTabId: null };
 }
-function safeParse(text) {
+function safeParseRaw(text) {
   try {
     const value = JSON.parse(text);
-    if (value && Array.isArray(value.tabs)) return value;
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
   } catch {
   }
-  return emptyFile();
+  return null;
 }
 function normalizeWorkbench(value) {
   if (value && typeof value === "object" && Array.isArray(value.tabs)) {
@@ -25411,7 +25571,7 @@ function renderDialog() {
         <button class="mini-btn" data-act="refresh-ddl" ${dialog.loading ? "disabled" : ""}>\u5237\u65B0</button>
         <button class="mini-btn" data-act="copy-ddl">\u590D\u5236</button>
         <button class="icon-btn" data-act="close-dialog">\xD7</button></div>
-        <div class="dialog-body"><pre class="code-block">${dialog.loading ? "\u52A0\u8F7D\u4E2D\u2026" : esc(dialog.text)}</pre></div>`;
+        <div class="dialog-body"><pre class="code-block ddl-code">${dialog.loading ? "\u52A0\u8F7D\u4E2D\u2026" : esc(dialog.text)}</pre></div>`;
       break;
     case "export":
       body = `<div class="dialog-head"><h3>\u5BFC\u51FA\u7ED3\u679C</h3><button class="icon-btn" data-act="close-dialog">\xD7</button></div>

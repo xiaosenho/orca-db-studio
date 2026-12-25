@@ -1,5 +1,22 @@
 // Pure connection metadata helpers. No host APIs, no secrets in stored objects.
-import type { CCloudConnectionInfo, ConnectionInput, ConnectionMeta, Engine } from './protocol'
+import type {
+  CCloudConnectionInfo,
+  CCloudHandoff,
+  CCloudHandoffResourceType,
+  ConnectionInput,
+  ConnectionMeta,
+  Engine
+} from './protocol'
+
+export const CCLOUD_HANDOFF_SQL_TYPES = [
+  'MySQL',
+  'PolarDB',
+  'Oceanbase',
+  'EdgeMySQL',
+  'PostgreSQL'
+] as const
+
+const CCLOUD_HANDOFF_SQL_TYPE_SET = new Set<string>(CCLOUD_HANDOFF_SQL_TYPES)
 
 export const STORAGE_CONNECTIONS = 'db-studio.connections'
 export const STORAGE_ACTIVE = 'db-studio.active'
@@ -48,8 +65,120 @@ export function validateCCloudInfo(raw: unknown): { ok: true; ccloud: CCloudConn
       ...(psdcloudId !== undefined ? { psdcloudId } : {}),
       resourceType,
       ...(cleanString(v.env, 32) ? { env: cleanString(v.env, 32) } : {}),
-      ...(cleanString(v.repoName, 120) ? { repoName: cleanString(v.repoName, 120) } : {})
+      ...(cleanString(v.repoName, 120) ? { repoName: cleanString(v.repoName, 120) } : {}),
+      ...(cleanString(v.appName, 120) ? { appName: cleanString(v.appName, 120) } : {}),
+      ...(cleanString(v.instanceId, 120) ? { instanceId: cleanString(v.instanceId, 120) } : {})
     }
+  }
+}
+
+function cleanStringNoNull(value: unknown, max = 512): string | undefined {
+  const cleaned = cleanString(value, max)
+  if (!cleaned || cleaned.includes('\0')) return undefined
+  return cleaned
+}
+
+/** Normalizes a CCloud environment token (dev / test / uat / pro / stress / unknown). */
+export function normalizeCCloudEnvName(value: unknown): string {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (!raw) return 'unknown'
+  if (raw === 'pro' || raw === 'prod' || raw === 'production') return 'pro'
+  if (raw === 'uat' || raw === 'pre' || raw === 'gray' || raw === 'grey' || raw === 'staging' || raw === 'stage') return 'uat'
+  if (raw === 'fat' || raw === 'fatone' || raw === 'test' || raw === 'qa' || raw === 'testing' || raw === 'sit' || /^fat[a-z0-9_-]*$/.test(raw)) return 'test'
+  if (raw === 'dev' || raw === 'develop' || raw === 'development' || /^dev[\d_-]*$/.test(raw)) return 'dev'
+  if (raw === 'stress' || raw === 'perf' || raw === 'load') return 'stress'
+  return raw
+}
+
+/** Maps a CCloud environment name to its connection color token (dev=green, test/fat/fatone/uat=red, pro/prod=blue). */
+export function ccloudEnvColor(env?: string | null): (typeof COLORS)[number] {
+  const normalized = normalizeCCloudEnvName(env)
+  if (normalized === 'dev') return 'success'
+  if (normalized === 'test' || normalized === 'uat') return 'danger'
+  if (normalized === 'pro') return 'accent'
+  return 'neutral'
+}
+
+/** Strictly validates a CCloud Hub `.dbstudio` handoff payload and strips all unexpected/secret fields. */
+export function validateCCloudHandoff(
+  raw: unknown
+): { ok: true; handoff: CCloudHandoff } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: '无效的 CCloud handoff 数据。' }
+  }
+  const v = raw as Record<string, unknown>
+  if (v.version !== 1) {
+    return { ok: false, error: '不支持的 CCloud handoff 版本（仅支持 version = 1）。' }
+  }
+  if (v.source !== 'ccloud-hub') {
+    return { ok: false, error: '不支持的 CCloud handoff 来源（仅支持 ccloud-hub）。' }
+  }
+  if (typeof v.clusterId !== 'number' || !Number.isSafeInteger(v.clusterId) || v.clusterId <= 0) {
+    return { ok: false, error: '无效的 CCloud clusterId（需为正整数）。' }
+  }
+  if (typeof v.resourceId !== 'number' || !Number.isSafeInteger(v.resourceId) || v.resourceId <= 0) {
+    return { ok: false, error: '无效的 CCloud resourceId（需为正整数）。' }
+  }
+  if (typeof v.resourceType !== 'string' || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.resourceType)) {
+    return { ok: false, error: '不支持的 CCloud 资源类型（仅支持 MySQL/PolarDB/Oceanbase/EdgeMySQL/PostgreSQL）。' }
+  }
+  const database = cleanStringNoNull(v.database, 128)
+  if (!database) {
+    return { ok: false, error: 'CCloud handoff 缺少有效的数据库名称（database）。' }
+  }
+
+  const name = cleanStringNoNull(v.name, 80)
+  const env = cleanStringNoNull(v.env, 32)
+  const host = cleanStringNoNull(v.host, 255)
+  const port = typeof v.port === 'number' && Number.isInteger(v.port) && v.port >= 1 && v.port <= 65535
+    ? v.port
+    : undefined
+  const appName = cleanStringNoNull(v.appName, 120)
+  const instanceId = cleanStringNoNull(v.instanceId, 120)
+  const requestedAt = typeof v.requestedAt === 'number' && Number.isFinite(v.requestedAt) && v.requestedAt > 0
+    ? v.requestedAt
+    : undefined
+
+  return {
+    ok: true,
+    handoff: {
+      version: 1,
+      source: 'ccloud-hub',
+      clusterId: v.clusterId,
+      resourceId: v.resourceId,
+      resourceType: v.resourceType as CCloudHandoffResourceType,
+      database,
+      ...(name ? { name } : {}),
+      ...(env ? { env } : {}),
+      ...(host ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(appName ? { appName } : {}),
+      ...(instanceId ? { instanceId } : {}),
+      ...(requestedAt !== undefined ? { requestedAt } : {})
+    }
+  }
+}
+
+/** Detects and strictly validates `ccloudHandoff` on a parsed `.dbstudio` JSON object. */
+export function extractCCloudHandoffFromDocument(
+  raw: unknown
+):
+  | { present: false }
+  | { present: true; ok: true; handoff: CCloudHandoff; dbKey?: string }
+  | { present: true; ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { present: false }
+  const doc = raw as Record<string, unknown>
+  if (!Object.prototype.hasOwnProperty.call(doc, 'ccloudHandoff') || doc.ccloudHandoff === undefined) {
+    return { present: false }
+  }
+  const validated = validateCCloudHandoff(doc.ccloudHandoff)
+  if (!validated.ok) return { present: true, ok: false, error: validated.error }
+  const dbKey = cleanStringNoNull(doc.dbKey, 256)
+  return {
+    present: true,
+    ok: true,
+    handoff: validated.handoff,
+    ...(dbKey ? { dbKey } : {})
   }
 }
 
@@ -93,6 +222,12 @@ export function validateConnectionInput(
     ccloud = validated.ccloud
     host = cleanString(input.host, 255)
     database = cleanString(input.database, 128)
+    if (input.port !== undefined && input.port !== null && input.port !== '') {
+      const portValue = Number(input.port)
+      if (Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535) {
+        port = portValue
+      }
+    }
   } else if (engine === 'sqlite') {
     sqlitePath = cleanString(input.sqlitePath, 1024)
     if (!sqlitePath) return { ok: false, error: 'SQLite file path is required (use :memory: for a temp database).' }
@@ -138,7 +273,7 @@ export function withPassword(meta: ConnectionMeta, password?: string): Connectio
 
 export function defaultConnectionLabel(meta: ConnectionMeta): string {
   if (meta.engine === 'sqlite') return meta.sqlitePath ?? meta.name
-  if (meta.engine === 'ccloud') return `${meta.ccloud?.repoName ?? 'CCloud'} / ${meta.ccloud?.resourceType ?? ''} #${meta.ccloud?.resourceId ?? ''}`
+  if (meta.engine === 'ccloud') return `${meta.ccloud?.appName ?? meta.ccloud?.repoName ?? 'CCloud'} / ${meta.ccloud?.resourceType ?? ''} #${meta.ccloud?.resourceId ?? ''}`
   return `${meta.username ?? ''}@${meta.host ?? ''}:${meta.port ?? DEFAULT_PORT[meta.engine]}${meta.database ? '/' + meta.database : ''}`
 }
 

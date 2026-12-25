@@ -557,7 +557,7 @@ export function normalizeCCloudEnv(value: unknown): string {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : ''
   if (raw === 'pro' || raw === 'prod' || raw === 'production') return 'pro'
   if (raw === 'uat' || raw === 'pre' || raw === 'gray' || raw === 'grey' || raw === 'staging' || raw === 'stage') return 'uat'
-  if (raw === 'fat' || raw === 'test' || raw === 'qa' || raw === 'testing' || raw === 'sit') return 'test'
+  if (raw === 'fat' || raw === 'fatone' || raw === 'test' || raw === 'qa' || raw === 'testing' || raw === 'sit' || /^fat[a-z0-9_-]*$/.test(raw)) return 'test'
   if (raw === 'dev' || raw === 'develop' || raw === 'development') return 'dev'
   if (raw === 'stress' || raw === 'perf' || raw === 'load') return 'stress'
   return raw || 'unknown'
