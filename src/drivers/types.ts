@@ -28,6 +28,8 @@ export interface DatabaseDriver {
   listTables(schema: string): Promise<TableInfo[]>
   /** Optional lazy column discovery for drivers whose listTables omits columns. */
   describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
+  /** Optional indicator that the most recent describeTable result included full column metadata (e.g. Comment). */
+  hasFullColumnMetadata?(schema: string, table: string): boolean
   /** Optional real database name resolved dynamically by single-DB drivers (e.g. CCloud MySQL). */
   resolvedDatabase?(): string | undefined
   /** Switches the session's default schema/database for unqualified queries. */

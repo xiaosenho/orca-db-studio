@@ -3,8 +3,9 @@
 import './styles.css'
 import { createEditor, syncOrcaTypography, watchOrcaTypography, type EditorHandle } from './editor'
 import {
-  attr, ccloudProjectHint, ccloudTieredResources, copyText, defaultCCloudProjectId, esc, parseFilter, request,
-  saveFile, shapeResult, toast, uid, toCsv, toJson, toSqlInserts, parseCsv, parseJsonRows
+  attr, ccloudEnvColorToken, ccloudEnvTone, ccloudGroupEnvTone, ccloudProjectHint, ccloudTieredResources, copyText,
+  defaultCCloudProjectId, esc, mergeColumnInfoLists, parseFilter, request, saveFile, shapeResult, toast, uid, toCsv,
+  toJson, toSqlInserts, parseCsv, parseJsonRows
 } from './util'
 import type {
   CachedTabSnapshot, Cell, CCloudConfigResponse, CCloudProject, CCloudRankedResource, CCloudResourceCandidate, ColumnInfo, ConnectionMeta,
@@ -320,10 +321,11 @@ function buildConnectionInput(draft: FormDraft, ccloudConfig: CCloudConfigRespon
     const resource = ccloudSelectedResource(draft, ccloudConfig)
     if (!ccloudConfig || !resource) throw new Error('请先选择项目，并在其 .ccloud.yml 中选择一个数据库')
     const env = resource.env || 'unknown'
+    const envColor = ccloudEnvColorToken(env)
     return {
       engine: 'ccloud' as const,
       name: draft.name.trim() || resource.name,
-      color: (resource.production || env === 'pro') && draft.color === 'accent' ? 'danger' : draft.color,
+      color: draft.color === DEFAULT_DRAFT.color ? envColor : draft.color,
       readOnly: true,
       pinned: draft.pinned,
       production: Boolean(resource.production || env === 'pro'),
@@ -1361,25 +1363,32 @@ function syncDiscoveredColumns(connectionId: string | null, schema: string, tabl
   if (entry) {
     let changed = false
     entry.tables = entry.tables.map((t) => {
-      if (t.schema === schema && t.name === table) {
+      if (t.name === table && (!schema || !t.schema || t.schema === schema)) {
         changed = true
-        return { ...t, columns }
+        return { ...t, columns: mergeColumnInfoLists(columns, t.columns) }
       }
       return t
     })
     if (changed) renderSidebar()
+  }
+  const detailKey = tableDetailKey(connectionId, schema, table)
+  if (state.tableDetails[detailKey]) {
+    state.tableDetails[detailKey] = {
+      ...state.tableDetails[detailKey],
+      columns: mergeColumnInfoLists(columns, state.tableDetails[detailKey].columns)
+    }
   }
   const conn = state.connections.find((c) => c.id === connectionId)
   for (const tab of state.tabs) {
     if (tab.connectionId !== connectionId) continue
     if (tab.kind === 'query' && (!tab.schema || tab.schema === schema)) {
       const idx = tab.tables.findIndex((t) => t.name === table)
-      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns }
+      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns: mergeColumnInfoLists(columns, tab.tables[idx].columns) }
       else tab.tables.push({ schema, name: table, kind: 'table', columns })
       const handle = editors.get(tab.id)
       if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType)
     } else if (tab.kind === 'table' && tab.schema === schema && tab.table === table) {
-      tab.columns = columns
+      tab.columns = mergeColumnInfoLists(columns, tab.columns)
     }
   }
 }
@@ -1958,9 +1967,9 @@ function renderToolbar(): void {
         ? `<div class="wb-scope-pill" title="${attr(workbenchScope.label)}">
              ${treeIcon('database', 'node-icon db-icon')}
              <span class="wb-scope-name">${esc(workbenchScope.label)}</span>
-             ${active.ccloud?.env ? `<span class="conn-tag muted">${esc(active.ccloud.env)}</span>` : ''}
+             ${active.ccloud?.env ? `<span class="conn-tag env-${attr(ccloudEnvTone(active.ccloud.env))}">${esc(active.ccloud.env)}</span>` : ''}
              ${active.readOnly ? '<span class="badge ro">只读</span>' : ''}
-             ${active.production ? '<span class="badge prod">生产</span>' : ''}
+             ${active.production ? `<span class="badge ${active.engine === 'ccloud' ? 'env-pro' : 'prod'}">生产</span>` : ''}
            </div>`
         : `<div class="wb-scope-pill wb-scope-missing" title="该数据库连接已被移除">
              <span class="wb-scope-name">${esc(workbenchScope.label)}（已移除）</span>
@@ -2017,10 +2026,20 @@ function renderSidebar(): void {
     const groupKey = `g:${group}`
     const open = state.expanded.has(groupKey)
     const rendered = open ? connections.map((connection) => renderConnection(connection, term, group)).join('') : ''
+    let groupTone = ccloudGroupEnvTone(group)
+    if (!groupTone && connections.length > 0 && connections.every((c) => c.engine === 'ccloud')) {
+      const tones = new Set(
+        connections
+          .map((c) => ccloudEnvTone(c.ccloud?.env || (c.production ? 'pro' : '')))
+          .filter((tone) => tone !== 'neutral')
+      )
+      if (tones.size === 1) groupTone = [...tones][0]
+    }
     html.push(`
       <div class="tree-group">
-        <div class="tree-row group-row" data-act="toggle-group" data-key="${attr(groupKey)}">
+        <div class="tree-row group-row ${groupTone ? `env-group env-${attr(groupTone)}` : ''}" data-act="toggle-group" data-key="${attr(groupKey)}">
           <span class="twisty">${open ? '▾' : '▸'}</span>
+          ${groupTone ? `<span class="env-dot env-${attr(groupTone)}" aria-hidden="true"></span>` : ''}
           <span class="group-name">${esc(group)}</span>
           <span class="count">${connections.length}</span>
         </div>
@@ -2114,6 +2133,8 @@ function formatIndexColumns(idx: TableIndexInfo): string {
 }
 
 function positionTreeTooltip(tip: HTMLElement, target: HTMLElement): void {
+  tip.style.left = '0px'
+  tip.style.top = '0px'
   tip.hidden = false
   const rect = target.getBoundingClientRect()
   const tipRect = tip.getBoundingClientRect()
@@ -2139,24 +2160,27 @@ function onTreeMouseOver(event: MouseEvent): void {
   const tip = document.getElementById('tree-tooltip')
   if (!tip) return
   const d = target.dataset
-  const items: Array<[string, string]> = []
+  const items: Array<{ key: string; value: string; cls?: string }> = []
   if (colTarget) {
-    items.push(['名称', d.colName ?? ''])
-    if (d.colType) items.push(['类型', d.colType])
-    items.push(['可为空', d.colNullable === '1' ? '可为空' : '非空'])
-    items.push(['默认值', d.colHasDefault === '1' ? (d.colDefault === '' ? "'' (空字符串)" : (d.colDefault ?? '')) : '无'])
-    items.push(['索引/主键', d.colKey || '无'])
-    if (d.colAuto === '1') items.push(['自增', '是'])
-    if (d.colCollation) items.push(['排序规则', d.colCollation])
-    if (d.colComment) items.push(['注释', d.colComment])
+    items.push({ key: '名称', value: d.colName ?? '' })
+    if (d.colType) items.push({ key: '类型', value: d.colType })
+    items.push({ key: '可为空', value: d.colNullable === '1' ? '可为空' : '非空' })
+    items.push({ key: '默认值', value: d.colHasDefault === '1' ? (d.colDefault === '' ? "'' (空字符串)" : (d.colDefault ?? '')) : '无' })
+    items.push({ key: '索引/主键', value: d.colKey || '无' })
+    if (d.colAuto === '1') items.push({ key: '自增', value: '是' })
+    if (d.colCollation) items.push({ key: '排序规则', value: d.colCollation })
+    const remark = (d.colComment ?? '').trim()
+    items.push({ key: '备注', value: remark || '无', cls: remark ? 'tt-comment' : 'tt-muted' })
   } else if (idxTarget) {
-    items.push(['索引名', d.idxName ?? ''])
-    items.push(['类型', d.idxKind || '普通索引'])
-    items.push(['包含字段', d.idxCols || '无'])
-    if (d.idxMethod) items.push(['方法', d.idxMethod])
-    if (d.idxComment) items.push(['注释', d.idxComment])
+    items.push({ key: '索引名', value: d.idxName ?? '' })
+    items.push({ key: '类型', value: d.idxKind || '普通索引' })
+    items.push({ key: '包含字段', value: d.idxCols || '无' })
+    if (d.idxMethod) items.push({ key: '方法', value: d.idxMethod })
+    if (d.idxComment) items.push({ key: '备注', value: d.idxComment, cls: 'tt-comment' })
   }
-  tip.innerHTML = items.map(([key, value]) => `<div class="tt-row"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`).join('')
+  tip.innerHTML = items.map(({ key, value, cls }) =>
+    `<div class="tt-row${cls ? ` ${cls}` : ''}"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`
+  ).join('')
   positionTreeTooltip(tip, target)
 }
 
@@ -2202,7 +2226,7 @@ function renderTableNode(table: TableInfo, connection: ConnectionMeta, term: str
     && state.selectedTable?.table === table.name
   const detailKey = tableDetailKey(connection.id, table.schema, table.name)
   const details = state.tableDetails[detailKey]
-  const effectiveCols = table.columns.length ? table.columns : (details?.columns ?? [])
+  const effectiveCols = mergeColumnInfoLists(table.columns, details?.columns)
   const columns = effectiveCols.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term))
   const loading = state.tableDetailsLoading.has(detailKey)
   const error = state.tableDetailsErrors[detailKey]
@@ -2374,18 +2398,18 @@ function renderSchemaNode(connection: ConnectionMeta, connSchema: ConnSchemaStat
 function connectionIndicators(connection: ConnectionMeta, groupName: string): { html: string; title: string } {
   const groupLower = groupName.toLowerCase()
   const groupHasCCloud = groupLower.includes('ccloud')
-  const groupHasPro = /(?:^|[\s·_-])pro(?:d|duction)?(?:$|[\s·_-])|生产/.test(groupLower)
   const parts: string[] = []
   const metaNotes: string[] = [connection.name]
   if (connection.engine === 'ccloud') {
-    metaNotes.push(`CCloud (${connection.ccloud?.env ?? 'unknown'}) · 只读`)
+    const envRaw = connection.ccloud?.env || (connection.production ? 'pro' : 'unknown')
+    const tone = ccloudEnvTone(envRaw)
+    const envLabel = CCLOUD_ENV_LABEL[envRaw] ?? envRaw
+    metaNotes.push(`CCloud (${envRaw}) · 只读`)
     if (connection.production) metaNotes.push('生产环境')
     if (!groupHasCCloud) {
-      parts.push(`<span class="conn-tag muted">CCloud${connection.production ? ' · 生产' : ''}</span>`)
-    } else if (connection.production && !groupHasPro) {
-      parts.push('<span class="env-dot prod" title="生产只读"></span>')
-    } else if (connection.production) {
-      parts.push('<span class="env-dot prod" title="生产只读"></span>')
+      parts.push(`<span class="conn-tag env-${attr(tone)}">CCloud · ${esc(envRaw)}</span>`)
+    } else if (tone !== 'neutral') {
+      parts.push(`<span class="env-dot env-${attr(tone)}" title="${attr(`${envLabel} · 只读`)}"></span>`)
     }
   } else {
     metaNotes.push(connection.engine.toUpperCase())
@@ -2427,11 +2451,14 @@ function renderConnection(connection: ConnectionMeta, term: string, groupName = 
         ? orderedSchemas.map((schema) => renderSchemaNode(connection, connSchema, schema, term)).join('')
         : '<div class="tree-row muted-row">点击展开加载数据库</div>'
   const indicator = connectionIndicators(connection, groupName || connection.group || '')
+  const connColor = connection.engine === 'ccloud'
+    ? ccloudEnvColorToken(connection.ccloud?.env || (connection.production ? 'pro' : ''))
+    : (connection.color || 'accent')
   return `
     <div class="tree-connection" data-conn-id="${attr(connection.id)}">
       <div class="tree-row conn-row ${active ? 'active' : ''}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}" title="${attr(indicator.title)}">
         <span class="twisty">${open ? '▾' : '▸'}</span>
-        ${treeIcon('connection', `node-icon conn-icon c-${connection.color || 'accent'}`)}
+        ${treeIcon('connection', `node-icon conn-icon c-${connColor}`)}
         <span class="node-label">${esc(connection.name)}</span>
         ${indicator.html}
         <span class="row-actions ${connection.pinned ? 'has-pinned' : ''}">
@@ -2541,8 +2568,9 @@ function renderPane(): void {
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
+        ${connection?.ccloud?.env ? `<span class="badge env-${attr(ccloudEnvTone(connection.ccloud.env))}">${esc(connection.ccloud.env)}</span>` : ''}
         ${connection?.readOnly ? '<span class="badge ro">只读连接</span>' : ''}
-        ${connection?.production ? '<span class="badge prod">生产</span>' : ''}
+        ${connection?.production ? `<span class="badge ${connection.engine === 'ccloud' ? 'env-pro' : 'prod'}">生产</span>` : ''}
         ${canEdit ? '<span class="pane-hint">双击单元格编辑</span>' : ''}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">刷新</button>
@@ -2611,9 +2639,10 @@ function gridHtml(tab: Tab, _canEdit: boolean): string {
     const info = columnInfos.get(name)
     const type = info?.type ?? types[index] ?? ''
     const key = info?.key === 'PK' ? '<span class="col-pk">PK</span>' : ''
-    const comment = info?.comment ? `<span class="col-comment" title="${attr(info.comment)}">${esc(info.comment)}</span>` : ''
+    const comment = info?.comment ? `<span class="col-comment" title="备注：${attr(info.comment)}">${esc(info.comment)}</span>` : ''
+    const titleParts = [name, type, info?.comment ? `备注：${info.comment}` : ''].filter(Boolean).join(' · ')
     return `
-      <th data-act="sort-column" data-col="${attr(name)}" title="${attr(name)} · ${attr(type)}">
+      <th data-act="sort-column" data-col="${attr(name)}" title="${attr(titleParts)}">
         <span class="col-head-top"><span class="col-name">${esc(name)}</span>${key}<span class="sort-ind">${sortIndicator(tab.sort, name)}</span></span>
         <span class="col-head-sub"><span class="col-type">${esc(type)}</span>${comment}</span>
       </th>`
@@ -2789,6 +2818,7 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
   const key = ccloudResourceKey(item)
   const selected = key === selectedKey
   const envLabel = CCLOUD_ENV_LABEL[item.env] ?? item.env
+  const envTone = ccloudEnvTone(item.env)
   const pills = (reasons ?? []).map((reason) =>
     `<span class="ccloud-pill tier-${attr(tier ?? 'other')}">${esc(reason)}</span>`
   ).join('')
@@ -2802,9 +2832,9 @@ function ccloudResourceCard(entry: CCloudRankedResource, selectedKey: string): s
       data-act="ccloud-select-resource" data-key="${attr(key)}">
       <div class="ccloud-card-top">
         <span class="ccloud-card-name">${esc(item.name)}</span>
-        <span class="ccloud-pill env-${attr(item.env)}">${esc(envLabel)}</span>
+        <span class="ccloud-pill env-${attr(item.env)} env-tone-${attr(envTone)}">${esc(envLabel)}</span>
         <span class="ccloud-pill">${esc(item.resourceType)}</span>
-        ${item.production ? '<span class="ccloud-pill env-pro">生产只读</span>' : ''}
+        ${item.production ? '<span class="ccloud-pill env-pro env-tone-pro">生产只读</span>' : ''}
       </div>
       <div class="ccloud-card-sub">${esc(subParts.join(' · '))}</div>
       ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ''}

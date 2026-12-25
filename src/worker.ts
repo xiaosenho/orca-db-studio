@@ -887,6 +887,7 @@ async function ccloudResolveForWorkspace(
 }
 
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
+const columnCache = new Map<string, { at: number; columns: ColumnInfo[]; hasFullMeta: boolean }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
 const ddlCache = new Map<string, { at: number; ddl: string }>()
@@ -1164,6 +1165,15 @@ function upsertWorkbenchQueryResult(
   }
 }
 
+function pickRicherColumns(primary?: ColumnInfo[], fallback?: ColumnInfo[]): ColumnInfo[] | undefined {
+  if (!primary?.length) return fallback?.length ? fallback : primary
+  if (!fallback?.length) return primary
+  const primaryComments = primary.filter((c) => Boolean(c.comment)).length
+  const fallbackComments = fallback.filter((c) => Boolean(c.comment)).length
+  if (fallbackComments > primaryComments) return fallback
+  return primary
+}
+
 /** Merges incoming UI tabs without clobbering already-cached results with null from stale in-flight saves. */
 function mergeCachedTabs(
   existingTabs: CachedTabSnapshot[] | undefined,
@@ -1175,7 +1185,10 @@ function mergeCachedTabs(
   return incomingTabs.map((tab) => {
     const prev = existingById.get(tab.id)
     if (tab.kind === 'table') {
-      if (tab.result || tab.error) return tab
+      const mergedCols = pickRicherColumns(tab.columns, prev?.columns)
+      if (tab.result || tab.error) {
+        return mergedCols && mergedCols !== tab.columns ? { ...tab, columns: mergedCols } : tab
+      }
       if (
         prev?.kind === 'table'
         && prev.result
@@ -1187,7 +1200,7 @@ function mergeCachedTabs(
         && canonicalSortKey(prev.sort) === canonicalSortKey(tab.sort)
         && canonicalFilterKey(prev.filters) === canonicalFilterKey(tab.filters)
       ) {
-        return { ...tab, result: prev.result, columns: tab.columns?.length ? tab.columns : prev.columns }
+        return { ...tab, result: prev.result, columns: mergedCols }
       }
       if (tab.connectionId && tab.schema && tab.table) {
         const hit = findCachedTableResult(
@@ -1200,14 +1213,15 @@ function mergeCachedTabs(
           tab.filters
         )
         if (hit) {
+          const cols = pickRicherColumns(mergedCols, hit.columns)
           return {
             ...tab,
             result: hit.result,
-            ...(hit.columns?.length && !tab.columns?.length ? { columns: hit.columns } : {})
+            ...(cols?.length ? { columns: cols } : {})
           }
         }
       }
-      return tab
+      return mergedCols && mergedCols !== tab.columns ? { ...tab, columns: mergedCols } : tab
     }
     // Query tab: preserve cached result if SQL matches and incoming has no result/error.
     if (!tab.result && !tab.error) {
@@ -1273,6 +1287,9 @@ function dropTableCache(connectionId: string): void {
   for (const key of [...tableCache.keys()]) {
     if (key.startsWith(prefix)) tableCache.delete(key)
   }
+  for (const key of [...columnCache.keys()]) {
+    if (key.startsWith(prefix)) columnCache.delete(key)
+  }
   for (const key of [...tableDetailsCache.keys()]) {
     if (key.startsWith(prefix)) tableDetailsCache.delete(key)
   }
@@ -1286,6 +1303,9 @@ function dropTableCache(connectionId: string): void {
 
 function dropSchemaSubCaches(connectionId: string, schema: string): void {
   const prefix = `${connectionId}:${schema}:`
+  for (const key of [...columnCache.keys()]) {
+    if (key.startsWith(prefix)) columnCache.delete(key)
+  }
   for (const key of [...tableDetailsCache.keys()]) {
     if (key.startsWith(prefix)) tableDetailsCache.delete(key)
   }
@@ -1298,32 +1318,71 @@ function isFresh(at: number, ttl = METADATA_CACHE_TTL): boolean {
   return Date.now() - at < ttl
 }
 
-function cachedColumnsFor(connectionId: string, schema: string, table: string): ColumnInfo[] | undefined {
+function cachedColumnsFor(
+  connectionId: string,
+  schema: string,
+  table: string,
+  requireFullMeta = false
+): ColumnInfo[] | undefined {
+  const colHit = columnCache.get(tableItemCacheKey(connectionId, schema, table))
+  if (colHit && isFresh(colHit.at) && colHit.columns.length > 0) {
+    if (!requireFullMeta || colHit.hasFullMeta) return colHit.columns
+  }
   const listHit = tableCache.get(tableCacheKey(connectionId, schema))
   if (listHit && isFresh(listHit.at)) {
     const found = listHit.tables.find((item) => item.name === table)
-    if (found && found.columns.length > 0) return found.columns
+    if (found && found.columns.length > 0) {
+      if (!requireFullMeta || !colHit || colHit.hasFullMeta) return found.columns
+    }
   }
   const detailHit = tableDetailsCache.get(tableItemCacheKey(connectionId, schema, table))
   if (detailHit && isFresh(detailHit.at) && detailHit.details.columns?.length) {
-    return detailHit.details.columns
+    if (!requireFullMeta || !colHit || colHit.hasFullMeta) return detailHit.details.columns
   }
   return undefined
 }
 
-function cacheColumnsFor(connectionId: string, schema: string, table: string, columns: ColumnInfo[]): void {
+function cacheColumnsFor(
+  connectionId: string,
+  schema: string,
+  table: string,
+  columns: ColumnInfo[],
+  hasFullMeta = true
+): void {
   if (!columns.length) return
+  const itemKey = tableItemCacheKey(connectionId, schema, table)
+  const existingCol = columnCache.get(itemKey)
+  // Never overwrite fresh full-metadata columns (with Comment/Collation) with a degraded DESCRIBE fallback!
+  if (existingCol && isFresh(existingCol.at) && existingCol.hasFullMeta && !hasFullMeta) {
+    return
+  }
+  columnCache.delete(itemKey)
+  columnCache.set(itemKey, { at: Date.now(), columns, hasFullMeta })
+  if (columnCache.size > 500) {
+    const oldest = columnCache.keys().next().value
+    if (oldest) columnCache.delete(oldest)
+  }
+  // Update tableCache ONLY if a full table list is already cached (never poison tableCache with a 1-table entry).
   const key = tableCacheKey(connectionId, schema)
   const cached = tableCache.get(key)
   if (cached) {
-    const hasTable = cached.tables.some((item) => item.name === table)
-    cached.tables = hasTable
-      ? cached.tables.map((item) => item.name === table ? { ...item, columns } : item)
-      : [...cached.tables, { schema, name: table, kind: 'table', columns }]
-    cached.at = Date.now()
-  } else {
-    tableCache.set(key, { at: Date.now(), tables: [{ schema, name: table, kind: 'table', columns }] })
+    cached.tables = cached.tables.map((item) => item.name === table ? { ...item, columns } : item)
   }
+  const detailHit = tableDetailsCache.get(itemKey)
+  if (detailHit && isFresh(detailHit.at) && hasFullMeta) {
+    detailHit.details = { ...detailHit.details, columns }
+  }
+}
+
+function mergeCachedColumnsIntoTables(connectionId: string, schema: string, tables: TableInfo[]): TableInfo[] {
+  return tables.map((table) => {
+    if (table.columns.length > 0) return table
+    const colHit = columnCache.get(tableItemCacheKey(connectionId, schema, table.name))
+    if (colHit && isFresh(colHit.at) && colHit.columns.length > 0) {
+      return { ...table, columns: colHit.columns }
+    }
+    return table
+  })
 }
 
 function cachedDetailsFor(connectionId: string, schema: string, table: string): TableDetails | undefined {
@@ -1357,34 +1416,39 @@ async function tablesFor(
 ): Promise<TableInfo[]> {
   const key = tableCacheKey(meta.id, schema)
   const hit = tableCache.get(key)
-  if (!force && hit && isFresh(hit.at)) return hit.tables
-  const tables = await driver.listTables(schema)
+  if (!force && hit && isFresh(hit.at)) return mergeCachedColumnsIntoTables(meta.id, schema, hit.tables)
+  if (force) {
+    dropSchemaSubCaches(meta.id, schema)
+  }
+  const tables = mergeCachedColumnsIntoTables(meta.id, schema, await driver.listTables(schema))
   tableCache.set(key, { at: Date.now(), tables })
   if (tableCache.size > 100) {
     const oldest = [...tableCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
     if (oldest) tableCache.delete(oldest[0])
-  }
-  if (force) {
-    dropSchemaSubCaches(meta.id, schema)
   }
   return tables
 }
 
 async function ensureCCloudColumns(
   meta: ConnectionMeta,
-  driver: { listTables(schema: string): Promise<TableInfo[]>; describeTable?(schema: string, table: string): Promise<ColumnInfo[]> },
+  driver: {
+    listTables(schema: string): Promise<TableInfo[]>
+    describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
+    hasFullColumnMetadata?(schema: string, table: string): boolean
+  },
   schema: string,
   table: string,
   force = false
 ): Promise<ColumnInfo[] | undefined> {
   if (meta.engine !== 'ccloud' || !driver.describeTable) return undefined
   if (!force) {
-    const cached = cachedColumnsFor(meta.id, schema, table)
+    const cached = cachedColumnsFor(meta.id, schema, table, true)
     if (cached?.length) return cached
   }
   const columns = await driver.describeTable(schema, table)
   if (columns.length) {
-    cacheColumnsFor(meta.id, schema, table, columns)
+    const hasFullMeta = driver.hasFullColumnMetadata ? driver.hasFullColumnMetadata(schema, table) : true
+    cacheColumnsFor(meta.id, schema, table, columns, hasFullMeta)
   }
   return columns
 }
@@ -1395,6 +1459,7 @@ async function detailsFor(
     listTables(schema: string): Promise<TableInfo[]>
     tableDetails(schema: string, table: string): Promise<TableDetails>
     describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
+    hasFullColumnMetadata?(schema: string, table: string): boolean
   },
   schema: string,
   table: string,
@@ -1404,8 +1469,8 @@ async function detailsFor(
   const hit = tableDetailsCache.get(key)
   if (!force && hit && isFresh(hit.at)) return hit.details
   if (meta.engine === 'ccloud' && driver.describeTable) {
-    // Run SHOW INDEX and lazy DESCRIBE in parallel when columns are not yet cached.
-    const existingCols = !force ? cachedColumnsFor(meta.id, schema, table) : undefined
+    // Run SHOW INDEX and lazy SHOW FULL COLUMNS in parallel when full-metadata columns are not yet cached.
+    const existingCols = !force ? cachedColumnsFor(meta.id, schema, table, true) : undefined
     const [details, columns] = await Promise.all([
       driver.tableDetails(schema, table),
       existingCols?.length
@@ -1474,6 +1539,7 @@ export async function deactivate(): Promise<void> {
     workspaceChangeTimer = null
   }
   tableCache.clear()
+  columnCache.clear()
   tableDetailsCache.clear()
   schemaObjectsCache.clear()
   ddlCache.clear()
@@ -1817,7 +1883,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           const fallbackSchema = meta.database || meta.name || 'default'
           const rawTables = (await tablesFor(meta, driver, fallbackSchema, forceRefresh)).slice(0, 1000)
           const resolvedSchema = driver.resolvedDatabase?.() || rawTables[0]?.schema || fallbackSchema
-          const tables = rawTables.map((t) => (t.schema === resolvedSchema ? t : { ...t, schema: resolvedSchema }))
+          const tables = mergeCachedColumnsIntoTables(
+            meta.id,
+            resolvedSchema,
+            rawTables.map((t) => (t.schema === resolvedSchema ? t : { ...t, schema: resolvedSchema }))
+          )
           if (resolvedSchema !== fallbackSchema) {
             tableCache.set(tableCacheKey(meta.id, resolvedSchema), { at: Date.now(), tables })
           }
@@ -1918,7 +1988,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const result = await pool.run(config, async (driver) => {
         if (config.engine === 'ccloud') {
           // Never spawn a wasted SHOW FULL TABLES on cold db.table for CCloud (listTables returns columns: []).
-          let columns = cachedColumnsFor(meta.id, schema, table)
+          let columns = cachedColumnsFor(meta.id, schema, table, true)
           const needsColumnWhitelist = Boolean(sort?.length || filters?.length)
           if (!columns?.length && driver.describeTable) {
             if (needsColumnWhitelist) {
@@ -2457,7 +2527,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       schemasByConn[conn.id] = {
         schemas: [...listHit.schemas],
         activeSchema,
-        tables: tablesHit.tables.slice(0, 1000),
+        tables: mergeCachedColumnsIntoTables(conn.id, activeSchema, tablesHit.tables.slice(0, 1000)),
         objects: (objHit && isFresh(objHit.at)) ? objHit.objects : emptyObjects(),
         at: Math.min(listHit.at, tablesHit.at)
       }

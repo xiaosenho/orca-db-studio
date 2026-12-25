@@ -22605,6 +22605,48 @@ function createEditor(parent, initialSql, engine, onChange2, onRun, initialSchem
 }
 
 // src/web/util.ts
+function ccloudEnvTone(env) {
+  const raw = (env ?? "").trim().toLowerCase();
+  if (!raw) return "neutral";
+  if (raw === "dev" || raw === "develop" || raw === "development" || /^dev[\d_-]*$/.test(raw)) return "dev";
+  if (raw === "test" || raw === "testing" || raw === "fat" || raw === "fatone" || /^fat[a-z0-9_-]*$/.test(raw) || raw === "uat" || raw === "pre" || raw === "qa" || raw === "sit" || raw === "gray" || raw === "grey" || raw === "staging" || raw === "stage") {
+    return "test";
+  }
+  if (raw === "pro" || raw === "prod" || raw === "production" || /^pro(?:d)?[\d_-]*$/.test(raw)) return "pro";
+  return "neutral";
+}
+function ccloudEnvColorToken(env) {
+  const tone = ccloudEnvTone(env);
+  if (tone === "dev") return "success";
+  if (tone === "test") return "danger";
+  if (tone === "pro") return "accent";
+  return "neutral";
+}
+function ccloudGroupEnvTone(groupName) {
+  const raw = (groupName ?? "").trim().toLowerCase();
+  if (!raw.includes("ccloud")) return null;
+  const match = /(?:^|[\s·:/_-])(dev(?:elop(?:ment)?)?|fatone|fat[a-z0-9_-]*|test(?:ing)?|uat|pre|qa|sit|pro(?:d|duction)?)(?:$|[\s·:/_-])/i.exec(raw);
+  if (!match?.[1]) return null;
+  const tone = ccloudEnvTone(match[1]);
+  return tone === "neutral" ? null : tone;
+}
+function mergeColumnInfoLists(primary, secondary) {
+  if (!primary.length) return secondary?.length ? [...secondary] : [];
+  if (!secondary?.length) return primary;
+  const byName = new Map(secondary.map((col) => [col.name, col]));
+  return primary.map((col) => {
+    const extra = byName.get(col.name);
+    if (!extra) return col;
+    return {
+      ...extra,
+      ...col,
+      ...col.comment || extra.comment ? { comment: col.comment || extra.comment } : {},
+      ...col.collation || extra.collation ? { collation: col.collation || extra.collation } : {},
+      defaultValue: col.defaultValue !== void 0 && col.defaultValue !== null ? col.defaultValue : extra.defaultValue,
+      key: col.key || extra.key
+    };
+  });
+}
 function defaultCCloudProjectId(frameWorkspaceId2, projects) {
   return frameWorkspaceId2 && projects.some((item) => item.id === frameWorkspaceId2) ? frameWorkspaceId2 : "";
 }
@@ -23103,10 +23145,11 @@ function buildConnectionInput(draft, ccloudConfig = null) {
     const resource = ccloudSelectedResource(draft, ccloudConfig);
     if (!ccloudConfig || !resource) throw new Error("\u8BF7\u5148\u9009\u62E9\u9879\u76EE\uFF0C\u5E76\u5728\u5176 .ccloud.yml \u4E2D\u9009\u62E9\u4E00\u4E2A\u6570\u636E\u5E93");
     const env = resource.env || "unknown";
+    const envColor = ccloudEnvColorToken(env);
     return {
       engine: "ccloud",
       name: draft.name.trim() || resource.name,
-      color: (resource.production || env === "pro") && draft.color === "accent" ? "danger" : draft.color,
+      color: draft.color === DEFAULT_DRAFT.color ? envColor : draft.color,
       readOnly: true,
       pinned: draft.pinned,
       production: Boolean(resource.production || env === "pro"),
@@ -24057,25 +24100,32 @@ function syncDiscoveredColumns(connectionId, schema, table, columns) {
   if (entry) {
     let changed = false;
     entry.tables = entry.tables.map((t2) => {
-      if (t2.schema === schema && t2.name === table) {
+      if (t2.name === table && (!schema || !t2.schema || t2.schema === schema)) {
         changed = true;
-        return { ...t2, columns };
+        return { ...t2, columns: mergeColumnInfoLists(columns, t2.columns) };
       }
       return t2;
     });
     if (changed) renderSidebar();
+  }
+  const detailKey = tableDetailKey(connectionId, schema, table);
+  if (state.tableDetails[detailKey]) {
+    state.tableDetails[detailKey] = {
+      ...state.tableDetails[detailKey],
+      columns: mergeColumnInfoLists(columns, state.tableDetails[detailKey].columns)
+    };
   }
   const conn = state.connections.find((c) => c.id === connectionId);
   for (const tab of state.tabs) {
     if (tab.connectionId !== connectionId) continue;
     if (tab.kind === "query" && (!tab.schema || tab.schema === schema)) {
       const idx = tab.tables.findIndex((t2) => t2.name === table);
-      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns };
+      if (idx >= 0) tab.tables[idx] = { ...tab.tables[idx], columns: mergeColumnInfoLists(columns, tab.tables[idx].columns) };
       else tab.tables.push({ schema, name: table, kind: "table", columns });
       const handle = editors.get(tab.id);
       if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType);
     } else if (tab.kind === "table" && tab.schema === schema && tab.table === table) {
-      tab.columns = columns;
+      tab.columns = mergeColumnInfoLists(columns, tab.columns);
     }
   }
 }
@@ -24647,9 +24697,9 @@ function renderToolbar() {
   const scopeBadgeHtml = workbenchScope ? active ? `<div class="wb-scope-pill" title="${attr(workbenchScope.label)}">
              ${treeIcon("database", "node-icon db-icon")}
              <span class="wb-scope-name">${esc(workbenchScope.label)}</span>
-             ${active.ccloud?.env ? `<span class="conn-tag muted">${esc(active.ccloud.env)}</span>` : ""}
+             ${active.ccloud?.env ? `<span class="conn-tag env-${attr(ccloudEnvTone(active.ccloud.env))}">${esc(active.ccloud.env)}</span>` : ""}
              ${active.readOnly ? '<span class="badge ro">\u53EA\u8BFB</span>' : ""}
-             ${active.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
+             ${active.production ? `<span class="badge ${active.engine === "ccloud" ? "env-pro" : "prod"}">\u751F\u4EA7</span>` : ""}
            </div>` : `<div class="wb-scope-pill wb-scope-missing" title="\u8BE5\u6570\u636E\u5E93\u8FDE\u63A5\u5DF2\u88AB\u79FB\u9664">
              <span class="wb-scope-name">${esc(workbenchScope.label)}\uFF08\u5DF2\u79FB\u9664\uFF09</span>
            </div>` : `<select class="conn-select" data-act="set-connection" title="\u5F53\u524D\u8FDE\u63A5">${options}</select>`;
@@ -24707,10 +24757,18 @@ function renderSidebar() {
     const groupKey = `g:${group}`;
     const open = state.expanded.has(groupKey);
     const rendered = open ? connections.map((connection) => renderConnection(connection, term, group)).join("") : "";
+    let groupTone = ccloudGroupEnvTone(group);
+    if (!groupTone && connections.length > 0 && connections.every((c) => c.engine === "ccloud")) {
+      const tones = new Set(
+        connections.map((c) => ccloudEnvTone(c.ccloud?.env || (c.production ? "pro" : ""))).filter((tone) => tone !== "neutral")
+      );
+      if (tones.size === 1) groupTone = [...tones][0];
+    }
     html.push(`
       <div class="tree-group">
-        <div class="tree-row group-row" data-act="toggle-group" data-key="${attr(groupKey)}">
+        <div class="tree-row group-row ${groupTone ? `env-group env-${attr(groupTone)}` : ""}" data-act="toggle-group" data-key="${attr(groupKey)}">
           <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
+          ${groupTone ? `<span class="env-dot env-${attr(groupTone)}" aria-hidden="true"></span>` : ""}
           <span class="group-name">${esc(group)}</span>
           <span class="count">${connections.length}</span>
         </div>
@@ -24792,6 +24850,8 @@ function formatIndexColumns(idx) {
   }).join(", ");
 }
 function positionTreeTooltip(tip, target) {
+  tip.style.left = "0px";
+  tip.style.top = "0px";
   tip.hidden = false;
   const rect = target.getBoundingClientRect();
   const tipRect = tip.getBoundingClientRect();
@@ -24817,22 +24877,25 @@ function onTreeMouseOver(event) {
   const d = target.dataset;
   const items = [];
   if (colTarget) {
-    items.push(["\u540D\u79F0", d.colName ?? ""]);
-    if (d.colType) items.push(["\u7C7B\u578B", d.colType]);
-    items.push(["\u53EF\u4E3A\u7A7A", d.colNullable === "1" ? "\u53EF\u4E3A\u7A7A" : "\u975E\u7A7A"]);
-    items.push(["\u9ED8\u8BA4\u503C", d.colHasDefault === "1" ? d.colDefault === "" ? "'' (\u7A7A\u5B57\u7B26\u4E32)" : d.colDefault ?? "" : "\u65E0"]);
-    items.push(["\u7D22\u5F15/\u4E3B\u952E", d.colKey || "\u65E0"]);
-    if (d.colAuto === "1") items.push(["\u81EA\u589E", "\u662F"]);
-    if (d.colCollation) items.push(["\u6392\u5E8F\u89C4\u5219", d.colCollation]);
-    if (d.colComment) items.push(["\u6CE8\u91CA", d.colComment]);
+    items.push({ key: "\u540D\u79F0", value: d.colName ?? "" });
+    if (d.colType) items.push({ key: "\u7C7B\u578B", value: d.colType });
+    items.push({ key: "\u53EF\u4E3A\u7A7A", value: d.colNullable === "1" ? "\u53EF\u4E3A\u7A7A" : "\u975E\u7A7A" });
+    items.push({ key: "\u9ED8\u8BA4\u503C", value: d.colHasDefault === "1" ? d.colDefault === "" ? "'' (\u7A7A\u5B57\u7B26\u4E32)" : d.colDefault ?? "" : "\u65E0" });
+    items.push({ key: "\u7D22\u5F15/\u4E3B\u952E", value: d.colKey || "\u65E0" });
+    if (d.colAuto === "1") items.push({ key: "\u81EA\u589E", value: "\u662F" });
+    if (d.colCollation) items.push({ key: "\u6392\u5E8F\u89C4\u5219", value: d.colCollation });
+    const remark = (d.colComment ?? "").trim();
+    items.push({ key: "\u5907\u6CE8", value: remark || "\u65E0", cls: remark ? "tt-comment" : "tt-muted" });
   } else if (idxTarget) {
-    items.push(["\u7D22\u5F15\u540D", d.idxName ?? ""]);
-    items.push(["\u7C7B\u578B", d.idxKind || "\u666E\u901A\u7D22\u5F15"]);
-    items.push(["\u5305\u542B\u5B57\u6BB5", d.idxCols || "\u65E0"]);
-    if (d.idxMethod) items.push(["\u65B9\u6CD5", d.idxMethod]);
-    if (d.idxComment) items.push(["\u6CE8\u91CA", d.idxComment]);
+    items.push({ key: "\u7D22\u5F15\u540D", value: d.idxName ?? "" });
+    items.push({ key: "\u7C7B\u578B", value: d.idxKind || "\u666E\u901A\u7D22\u5F15" });
+    items.push({ key: "\u5305\u542B\u5B57\u6BB5", value: d.idxCols || "\u65E0" });
+    if (d.idxMethod) items.push({ key: "\u65B9\u6CD5", value: d.idxMethod });
+    if (d.idxComment) items.push({ key: "\u5907\u6CE8", value: d.idxComment, cls: "tt-comment" });
   }
-  tip.innerHTML = items.map(([key, value]) => `<div class="tt-row"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`).join("");
+  tip.innerHTML = items.map(
+    ({ key, value, cls }) => `<div class="tt-row${cls ? ` ${cls}` : ""}"><span class="tt-key">${esc(key)}</span><span class="tt-val">${esc(value)}</span></div>`
+  ).join("");
   positionTreeTooltip(tip, target);
 }
 function onTreeMouseOut(event) {
@@ -24872,7 +24935,7 @@ function renderTableNode(table, connection, term) {
   const tableSelected = state.selectedTable?.connectionId === connection.id && state.selectedTable?.schema === table.schema && state.selectedTable?.table === table.name;
   const detailKey = tableDetailKey(connection.id, table.schema, table.name);
   const details = state.tableDetails[detailKey];
-  const effectiveCols = table.columns.length ? table.columns : details?.columns ?? [];
+  const effectiveCols = mergeColumnInfoLists(table.columns, details?.columns);
   const columns = effectiveCols.filter((column) => !term || table.name.toLowerCase().includes(term) || column.name.toLowerCase().includes(term));
   const loading = state.tableDetailsLoading.has(detailKey);
   const error = state.tableDetailsErrors[detailKey];
@@ -25021,18 +25084,18 @@ function renderSchemaNode(connection, connSchema, schema, term) {
 function connectionIndicators(connection, groupName) {
   const groupLower = groupName.toLowerCase();
   const groupHasCCloud = groupLower.includes("ccloud");
-  const groupHasPro = /(?:^|[\s·_-])pro(?:d|duction)?(?:$|[\s·_-])|生产/.test(groupLower);
   const parts = [];
   const metaNotes = [connection.name];
   if (connection.engine === "ccloud") {
-    metaNotes.push(`CCloud (${connection.ccloud?.env ?? "unknown"}) \xB7 \u53EA\u8BFB`);
+    const envRaw = connection.ccloud?.env || (connection.production ? "pro" : "unknown");
+    const tone = ccloudEnvTone(envRaw);
+    const envLabel = CCLOUD_ENV_LABEL[envRaw] ?? envRaw;
+    metaNotes.push(`CCloud (${envRaw}) \xB7 \u53EA\u8BFB`);
     if (connection.production) metaNotes.push("\u751F\u4EA7\u73AF\u5883");
     if (!groupHasCCloud) {
-      parts.push(`<span class="conn-tag muted">CCloud${connection.production ? " \xB7 \u751F\u4EA7" : ""}</span>`);
-    } else if (connection.production && !groupHasPro) {
-      parts.push('<span class="env-dot prod" title="\u751F\u4EA7\u53EA\u8BFB"></span>');
-    } else if (connection.production) {
-      parts.push('<span class="env-dot prod" title="\u751F\u4EA7\u53EA\u8BFB"></span>');
+      parts.push(`<span class="conn-tag env-${attr(tone)}">CCloud \xB7 ${esc(envRaw)}</span>`);
+    } else if (tone !== "neutral") {
+      parts.push(`<span class="env-dot env-${attr(tone)}" title="${attr(`${envLabel} \xB7 \u53EA\u8BFB`)}"></span>`);
     }
   } else {
     metaNotes.push(connection.engine.toUpperCase());
@@ -25066,11 +25129,12 @@ function renderConnection(connection, term, groupName = "") {
   });
   const bodyHtml = connSchema.loading && orderedSchemas.length === 0 ? '<div class="tree-row muted-row">\u6B63\u5728\u52A0\u8F7D\u6570\u636E\u5E93\u2026</div>' : connSchema.error && orderedSchemas.length === 0 ? `<div class="tree-row muted-row">\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(connSchema.error)}</div>` : orderedSchemas.length ? orderedSchemas.map((schema) => renderSchemaNode(connection, connSchema, schema, term)).join("") : '<div class="tree-row muted-row">\u70B9\u51FB\u5C55\u5F00\u52A0\u8F7D\u6570\u636E\u5E93</div>';
   const indicator = connectionIndicators(connection, groupName || connection.group || "");
+  const connColor = connection.engine === "ccloud" ? ccloudEnvColorToken(connection.ccloud?.env || (connection.production ? "pro" : "")) : connection.color || "accent";
   return `
     <div class="tree-connection" data-conn-id="${attr(connection.id)}">
       <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}" title="${attr(indicator.title)}">
         <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
-        ${treeIcon("connection", `node-icon conn-icon c-${connection.color || "accent"}`)}
+        ${treeIcon("connection", `node-icon conn-icon c-${connColor}`)}
         <span class="node-label">${esc(connection.name)}</span>
         ${indicator.html}
         <span class="row-actions ${connection.pinned ? "has-pinned" : ""}">
@@ -25174,8 +25238,9 @@ function renderPane() {
     <div class="pane table-pane" data-tab="${attr(tab.id)}">
       <div class="pane-bar">
         <span class="table-title">${esc(tab.schema)}.${esc(tab.table)}</span>
+        ${connection?.ccloud?.env ? `<span class="badge env-${attr(ccloudEnvTone(connection.ccloud.env))}">${esc(connection.ccloud.env)}</span>` : ""}
         ${connection?.readOnly ? '<span class="badge ro">\u53EA\u8BFB\u8FDE\u63A5</span>' : ""}
-        ${connection?.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
+        ${connection?.production ? `<span class="badge ${connection.engine === "ccloud" ? "env-pro" : "prod"}">\u751F\u4EA7</span>` : ""}
         ${canEdit ? '<span class="pane-hint">\u53CC\u51FB\u5355\u5143\u683C\u7F16\u8F91</span>' : ""}
         <span class="pane-spacer"></span>
         <button class="mini-btn" data-act="refresh-table">\u5237\u65B0</button>
@@ -25246,9 +25311,10 @@ function gridHtml(tab, _canEdit) {
     const info = columnInfos.get(name2);
     const type = info?.type ?? types2[index] ?? "";
     const key = info?.key === "PK" ? '<span class="col-pk">PK</span>' : "";
-    const comment2 = info?.comment ? `<span class="col-comment" title="${attr(info.comment)}">${esc(info.comment)}</span>` : "";
+    const comment2 = info?.comment ? `<span class="col-comment" title="\u5907\u6CE8\uFF1A${attr(info.comment)}">${esc(info.comment)}</span>` : "";
+    const titleParts = [name2, type, info?.comment ? `\u5907\u6CE8\uFF1A${info.comment}` : ""].filter(Boolean).join(" \xB7 ");
     return `
-      <th data-act="sort-column" data-col="${attr(name2)}" title="${attr(name2)} \xB7 ${attr(type)}">
+      <th data-act="sort-column" data-col="${attr(name2)}" title="${attr(titleParts)}">
         <span class="col-head-top"><span class="col-name">${esc(name2)}</span>${key}<span class="sort-ind">${sortIndicator(tab.sort, name2)}</span></span>
         <span class="col-head-sub"><span class="col-type">${esc(type)}</span>${comment2}</span>
       </th>`;
@@ -25421,6 +25487,7 @@ function ccloudResourceCard(entry, selectedKey) {
   const key = ccloudResourceKey(item);
   const selected = key === selectedKey;
   const envLabel = CCLOUD_ENV_LABEL[item.env] ?? item.env;
+  const envTone = ccloudEnvTone(item.env);
   const pills = (reasons ?? []).map(
     (reason) => `<span class="ccloud-pill tier-${attr(tier ?? "other")}">${esc(reason)}</span>`
   ).join("");
@@ -25434,9 +25501,9 @@ function ccloudResourceCard(entry, selectedKey) {
       data-act="ccloud-select-resource" data-key="${attr(key)}">
       <div class="ccloud-card-top">
         <span class="ccloud-card-name">${esc(item.name)}</span>
-        <span class="ccloud-pill env-${attr(item.env)}">${esc(envLabel)}</span>
+        <span class="ccloud-pill env-${attr(item.env)} env-tone-${attr(envTone)}">${esc(envLabel)}</span>
         <span class="ccloud-pill">${esc(item.resourceType)}</span>
-        ${item.production ? '<span class="ccloud-pill env-pro">\u751F\u4EA7\u53EA\u8BFB</span>' : ""}
+        ${item.production ? '<span class="ccloud-pill env-pro env-tone-pro">\u751F\u4EA7\u53EA\u8BFB</span>' : ""}
       </div>
       <div class="ccloud-card-sub">${esc(subParts.join(" \xB7 "))}</div>
       ${pills ? `<div class="ccloud-card-reasons">${pills}</div>` : ""}

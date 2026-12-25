@@ -1,7 +1,69 @@
 // Small helpers for the workbench: escaping, exports, client-side result shaping and host bridge.
 import type {
-  CCloudConfigResponse, CCloudProject, CCloudRankedResource, Cell, FilterSpec, QueryResult, SortSpec
+  CCloudConfigResponse, CCloudProject, CCloudRankedResource, Cell, ColumnInfo, FilterSpec, QueryResult, SortSpec
 } from '../protocol'
+
+export type CCloudEnvTone = 'dev' | 'test' | 'pro' | 'neutral'
+export type ConnectionColorToken = 'accent' | 'success' | 'warning' | 'danger' | 'neutral'
+
+/**
+ * Unified CCloud environment color mapping:
+ * - dev / develop / development -> 'dev' (green)
+ * - test / fat / fatone / uat / pre / qa / sit / gray / grey / staging -> 'test' (red)
+ * - pro / prod / production -> 'pro' (blue)
+ */
+export function ccloudEnvTone(env?: string | null): CCloudEnvTone {
+  const raw = (env ?? '').trim().toLowerCase()
+  if (!raw) return 'neutral'
+  if (raw === 'dev' || raw === 'develop' || raw === 'development' || /^dev[\d_-]*$/.test(raw)) return 'dev'
+  if (
+    raw === 'test' || raw === 'testing' || raw === 'fat' || raw === 'fatone' || /^fat[a-z0-9_-]*$/.test(raw) ||
+    raw === 'uat' || raw === 'pre' || raw === 'qa' || raw === 'sit' || raw === 'gray' || raw === 'grey' ||
+    raw === 'staging' || raw === 'stage'
+  ) {
+    return 'test'
+  }
+  if (raw === 'pro' || raw === 'prod' || raw === 'production' || /^pro(?:d)?[\d_-]*$/.test(raw)) return 'pro'
+  return 'neutral'
+}
+
+/** Maps a CCloud environment name to its connection icon/accent color token. */
+export function ccloudEnvColorToken(env?: string | null): ConnectionColorToken {
+  const tone = ccloudEnvTone(env)
+  if (tone === 'dev') return 'success'
+  if (tone === 'test') return 'danger'
+  if (tone === 'pro') return 'accent'
+  return 'neutral'
+}
+
+/** Extracts the CCloud environment tone from a sidebar group name such as `CCloud · dev` / `CCloud · fat` / `CCloud · pro`. */
+export function ccloudGroupEnvTone(groupName?: string | null): CCloudEnvTone | null {
+  const raw = (groupName ?? '').trim().toLowerCase()
+  if (!raw.includes('ccloud')) return null
+  const match = /(?:^|[\s·:/_-])(dev(?:elop(?:ment)?)?|fatone|fat[a-z0-9_-]*|test(?:ing)?|uat|pre|qa|sit|pro(?:d|duction)?)(?:$|[\s·:/_-])/i.exec(raw)
+  if (!match?.[1]) return null
+  const tone = ccloudEnvTone(match[1])
+  return tone === 'neutral' ? null : tone
+}
+
+/** Merges two column lists by name so comments/collation/defaults from detailed metadata are never masked. */
+export function mergeColumnInfoLists(primary: ColumnInfo[], secondary?: ColumnInfo[]): ColumnInfo[] {
+  if (!primary.length) return secondary?.length ? [...secondary] : []
+  if (!secondary?.length) return primary
+  const byName = new Map(secondary.map((col) => [col.name, col]))
+  return primary.map((col) => {
+    const extra = byName.get(col.name)
+    if (!extra) return col
+    return {
+      ...extra,
+      ...col,
+      ...(col.comment || extra.comment ? { comment: col.comment || extra.comment } : {}),
+      ...(col.collation || extra.collation ? { collation: col.collation || extra.collation } : {}),
+      defaultValue: col.defaultValue !== undefined && col.defaultValue !== null ? col.defaultValue : extra.defaultValue,
+      key: col.key || extra.key
+    }
+  })
+}
 
 /** Only default to the focused workspace; never auto-select an arbitrary first CCloud project. */
 export function defaultCCloudProjectId(frameWorkspaceId: string, projects: CCloudProject[]): string {

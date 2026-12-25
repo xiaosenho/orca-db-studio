@@ -56,9 +56,15 @@ export class CCloudDriver implements DatabaseDriver {
   private config: DriverConfig | null = null
   private currentSchema = ''
   private boundDatabase = ''
+  private fullMetaTables = new Set<string>()
 
   resolvedDatabase(): string | undefined {
     return this.boundDatabase || undefined
+  }
+
+  hasFullColumnMetadata(schema: string, table: string): boolean {
+    const key = `${schema || this.currentSchema}:${table}`
+    return this.fullMetaTables.has(key)
   }
 
   private isPostgres(): boolean {
@@ -188,14 +194,19 @@ export class CCloudDriver implements DatabaseDriver {
   }
 
   private async describeColumns(schema: string, table: string): Promise<ColumnInfo[]> {
+    const metaKey = `${schema || this.currentSchema}:${table}`
     if (this.isPostgres()) {
       const pgSchema = schema || 'public'
       const [colRes, pkRes] = await Promise.all([
         this.run(
-          `SELECT column_name, udt_name, data_type, is_nullable, column_default ` +
-          `FROM information_schema.columns ` +
-          `WHERE table_schema = ${sqlString(pgSchema, 'postgres')} AND table_name = ${sqlString(table, 'postgres')} ` +
-          `ORDER BY ordinal_position`
+          `SELECT c.column_name, c.udt_name, c.data_type, c.is_nullable, c.column_default, d.description AS column_comment ` +
+          `FROM information_schema.columns c ` +
+          `LEFT JOIN pg_namespace n ON n.nspname = c.table_schema ` +
+          `LEFT JOIN pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name ` +
+          `LEFT JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name AND NOT a.attisdropped ` +
+          `LEFT JOIN pg_description d ON d.objoid = cls.oid AND d.objsubid = a.attnum ` +
+          `WHERE c.table_schema = ${sqlString(pgSchema, 'postgres')} AND c.table_name = ${sqlString(table, 'postgres')} ` +
+          `ORDER BY c.ordinal_position`
         ),
         this.run(
           `SELECT a.attname AS column_name FROM pg_index i ` +
@@ -211,16 +222,23 @@ export class CCloudDriver implements DatabaseDriver {
       const dataIdx = resultColumn(colRes, ['data_type'])
       const nullIdx = resultColumn(colRes, ['is_nullable'])
       const defIdx = resultColumn(colRes, ['column_default'])
+      const commentIdx = resultColumn(colRes, ['column_comment', 'comment', 'description'])
       const pkSet = new Set(pkRes.rows.map((r) => String(r[0] ?? '').trim()).filter(Boolean))
+      if (commentIdx >= 0) this.fullMetaTables.add(metaKey)
+      else this.fullMetaTables.delete(metaKey)
       return colRes.rows.map((row) => {
         const name = String(row[nameIdx] ?? '').trim()
         const type = String((udtIdx >= 0 && row[udtIdx]) || (dataIdx >= 0 && row[dataIdx]) || '')
         const def = defIdx >= 0 && row[defIdx] !== null && row[defIdx] !== undefined ? String(row[defIdx]) : null
+        const comment = commentIdx >= 0 && row[commentIdx] !== null && row[commentIdx] !== undefined
+          ? String(row[commentIdx]).trim()
+          : ''
         return {
           name,
           type,
           nullable: nullIdx >= 0 ? String(row[nullIdx] ?? '').toUpperCase() === 'YES' : true,
           key: pkSet.has(name) ? 'PK' : '',
+          ...(comment ? { comment } : {}),
           defaultValue: def,
           autoIncrement: /nextval\(/i.test(def ?? '')
         }
@@ -249,23 +267,36 @@ export class CCloudDriver implements DatabaseDriver {
     const defaultIdx = resultColumn(result, ['default'])
     const extraIdx = resultColumn(result, ['extra'])
     const commentIdx = resultColumn(result, ['comment'])
+    if (commentIdx >= 0) this.fullMetaTables.add(metaKey)
+    else this.fullMetaTables.delete(metaKey)
     const cell = (row: (string | number | boolean | null)[], idx: number): string =>
       idx >= 0 && row[idx] !== null && row[idx] !== undefined ? String(row[idx]) : ''
-    return result.rows.map((row) => {
+    const columns: ColumnInfo[] = []
+    for (const row of result.rows) {
+      const name = cell(row, fieldIdx).trim()
+      const type = cell(row, typeIdx).trim()
       const comment = cell(row, commentIdx).trim()
+      // Handle wrapped multiline comment continuation rows when ASCII output lacks inner row borders.
+      if (!name && !type && !cell(row, nullIdx).trim() && comment && columns.length > 0) {
+        const prev = columns[columns.length - 1]
+        prev.comment = prev.comment ? `${prev.comment}\n${comment}` : comment
+        continue
+      }
+      if (!name) continue
       const collation = cell(row, collationIdx).trim()
       const rawKey = cell(row, keyIdx).toUpperCase()
-      return {
-        name: cell(row, fieldIdx),
-        type: cell(row, typeIdx),
+      columns.push({
+        name,
+        type,
         nullable: cell(row, nullIdx).toUpperCase() === 'YES',
         key: rawKey === 'PRI' ? 'PK' : rawKey === 'UNI' ? 'UNI' : rawKey === 'MUL' ? 'MUL' : '',
         ...(comment ? { comment } : {}),
         ...(collation && collation.toUpperCase() !== 'NULL' ? { collation } : {}),
         defaultValue: defaultIdx >= 0 && row[defaultIdx] !== null && row[defaultIdx] !== undefined ? cell(row, defaultIdx) : null,
         autoIncrement: /auto_increment/i.test(cell(row, extraIdx))
-      }
-    }).filter((column) => column.name)
+      })
+    }
+    return columns
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {

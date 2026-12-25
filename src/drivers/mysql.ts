@@ -96,11 +96,14 @@ export class MysqlDriver implements DatabaseDriver {
     const columnRows = columnResult as unknown as ColumnRow[]
     const tables = new Map<string, TableInfo>()
     for (const row of tableRows) {
+      const tableComment = row.TABLE_COMMENT !== undefined && row.TABLE_COMMENT !== null
+        ? String(row.TABLE_COMMENT).trim()
+        : ''
       tables.set(row.TABLE_NAME, {
         schema,
         name: row.TABLE_NAME,
         kind: String(row.TABLE_TYPE ?? '').toUpperCase().includes('VIEW') ? 'view' : 'table',
-        ...(row.TABLE_COMMENT ? { comment: row.TABLE_COMMENT } : {}),
+        ...(tableComment ? { comment: tableComment } : {}),
         columns: []
       })
     }
@@ -110,13 +113,19 @@ export class MysqlDriver implements DatabaseDriver {
         table = { schema, name: row.TABLE_NAME, kind: 'table', columns: [] }
         tables.set(row.TABLE_NAME, table)
       }
+      const colComment = row.COLUMN_COMMENT !== undefined && row.COLUMN_COMMENT !== null
+        ? String(row.COLUMN_COMMENT).trim()
+        : ''
+      const collation = row.COLLATION_NAME !== undefined && row.COLLATION_NAME !== null
+        ? String(row.COLLATION_NAME).trim()
+        : ''
       const column: ColumnInfo = {
         name: row.COLUMN_NAME,
         type: row.COLUMN_TYPE,
         nullable: row.IS_NULLABLE === 'YES',
         key: row.COLUMN_KEY === 'PRI' ? 'PK' : row.COLUMN_KEY === 'UNI' ? 'UNI' : row.COLUMN_KEY === 'MUL' ? 'MUL' : '',
-        ...(row.COLUMN_COMMENT ? { comment: row.COLUMN_COMMENT } : {}),
-        ...(row.COLLATION_NAME ? { collation: row.COLLATION_NAME } : {}),
+        ...(colComment ? { comment: colComment } : {}),
+        ...(collation ? { collation } : {}),
         defaultValue: row.COLUMN_DEFAULT ?? null,
         autoIncrement: /auto_increment/i.test(row.EXTRA ?? '')
       }

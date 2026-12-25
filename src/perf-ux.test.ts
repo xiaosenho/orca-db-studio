@@ -930,13 +930,168 @@ test('Task 3: SHOW FULL COLUMNS parses comments/defaults/collation in 1 CLI call
     assert.match(cssSrc, /\.tree-tooltip \.tt-val\s*\{[^}]*white-space:\s*pre-wrap/)
     assert.match(appSrc, /function positionTreeTooltip\(/)
     assert.match(appSrc, /rect\.bottom \+ 4/)
-    assert.match(appSrc, /\['索引名', d\.idxName/)
-    assert.match(appSrc, /\['包含字段', d\.idxCols/)
-    assert.match(appSrc, /\['排序规则', d\.colCollation\]/)
+    assert.match(appSrc, /key:\s*'索引名'/)
+    assert.match(appSrc, /key:\s*'包含字段'/)
+    assert.match(appSrc, /key:\s*'排序规则'/)
+    assert.match(appSrc, /key:\s*'备注'/)
     assert.match(appSrc, /ensureOpenTabsHydrated\(\)/)
   } finally {
     await worker.deactivate()
     restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Real CCloud SHOW FULL COLUMNS Chinese comments: db.table -> db.schema -> db.tableMeta cache reuse, non-poisoning DESCRIBE fallback & env color scheme contracts', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-real-comments-'))
+  const logPath = path.join(dir, 'cli.log')
+  const failFlagPath = path.join(dir, 'fail-full-cols.flag')
+
+  // Install mock ccloud-cli emitting verbatim real CCloud SHOW FULL COLUMNS output (from resource_library.t_cb_res_info)
+  // plus pipe/multiline comment edge cases, and controllable transient SHOW FULL COLUMNS failure to test non-poisoning!
+  const binDir = path.join(dir, '.local', 'bin')
+  mkdirSync(binDir, { recursive: true })
+  const cliPath = path.join(binDir, 'ccloud-cli')
+  const realShowFullCols = [
+    '+------------------+--------------+-----------------+------+-----+-------------------+-----------------------------------------------+------------+-----------------------------------------+',
+    '| Field            | Type         | Collation       | Null | Key | Default           | Extra                                         | Privileges | Comment                                 |',
+    '+------------------+--------------+-----------------+------+-----+-------------------+-----------------------------------------------+------------+-----------------------------------------+',
+    '| id               | int unsigned | NULL            | NO   | PRI | NULL              | auto_increment                                | select     | 主键id                                  |',
+    '| c_price          | int          | NULL            | NO   |     | -1                |                                               | select     | 价格。单位：分。-1表示未定价，0表示免费 |',
+    '| c_online_state   | tinyint      | NULL            | NO   |     | 0                 |                                               | select     | 上架状态：0|待上架 1|已上架 2|已下架    |',
+    '|                  |              |                 |      |     |                   |                                               |            | 第二行备注说明                          |',
+    '| c_update_time    | datetime     | NULL            | YES  |     | CURRENT_TIMESTAMP | DEFAULT_GENERATED on update CURRENT_TIMESTAMP | select     | 更新时间                                |',
+    '+------------------+--------------+-----------------+------+-----+-------------------+-----------------------------------------------+------------+-----------------------------------------+'
+  ].join('\n')
+
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const sql = args[args.indexOf('--raw-command') + 1] || '';
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ sql }) + '\\n');
+let result = '+----+\\n| 1  |\\n+----+\\n| 1  |\\n+----+';
+if (/^SHOW\\s+FULL\\s+TABLES/i.test(sql)) {
+  result = '+----------------------------+------------+\\n| Tables_in_resource_library | Table_type |\\n+----------------------------+------------+\\n| t_cb_res_info              | BASE TABLE |\\n| t_cb_special               | BASE TABLE |\\n+----------------------------+------------+';
+} else if (/^SHOW\\s+FULL\\s+COLUMNS\\s+FROM/i.test(sql)) {
+  if (fs.existsSync(${JSON.stringify(failFlagPath)})) {
+    process.stdout.write(JSON.stringify({ resource: 'resource', action: 'query', data: { querySuccess: false, message: 'transient full columns error' } }));
+    process.exit(0);
+  }
+  result = ${JSON.stringify(realShowFullCols)};
+} else if (/^DESCRIBE\\s+/i.test(sql)) {
+  result = '+----------------+--------------+------+-----+-------------------+----------------+\\n| Field          | Type         | Null | Key | Default           | Extra          |\\n+----------------+--------------+------+-----+-------------------+----------------+\\n| id             | int unsigned | NO   | PRI | NULL              | auto_increment |\\n| c_price        | int          | NO   |     | -1                |                |\\n| c_online_state | tinyint      | NO   |     | 0                 |                |\\n| c_update_time  | datetime     | YES  |     | CURRENT_TIMESTAMP |                |\\n+----------------+--------------+------+-----+-------------------+----------------+';
+} else if (/^SHOW\\s+INDEX\\s+FROM/i.test(sql)) {
+  result = '+---------------+------------+----------+--------------+-------------+----------+------------+---------------+\\n| Table         | Non_unique | Key_name | Seq_in_index | Column_name | Sub_part | Index_type | Index_comment |\\n+---------------+------------+----------+--------------+-------------+----------+------------+---------------+\\n| t_cb_res_info | 0          | PRIMARY  | 1            | id          | NULL     | BTREE      |               |\\n+---------------+------------+----------+--------------+-------------+----------+------------+---------------+';
+} else if (/^SELECT\\s+\\*\\s+FROM/i.test(sql)) {
+  result = '+----+---------+----------------+---------------------+\\n| id | c_price | c_online_state | c_update_time       |\\n+----+---------+----------------+---------------------+\\n| 1  | 0       | 1              | 2026-12-25 10:00:00 |\\n+----+---------+----------------+---------------------+';
+}
+process.stdout.write(JSON.stringify({ resource: 'resource', action: 'query', data: { querySuccess: true, message: 'success', result } }));
+`
+  writeFileSync(cliPath, script, 'utf8')
+  chmodSync(cliPath, 0o755)
+  const prevHome = process.env.HOME
+  process.env.HOME = dir
+  const host = mockHost({ results: {} })
+  const worker = await mountWorker(main, { host })
+  try {
+    const saved = await worker.request('db.connections.save', {
+      connection: ccloudInput(dir, 'resource_library', 3142)
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const connId = saved.connection.id
+
+    // Case A: Cold db.table runs BEFORE db.schema & db.tableMeta!
+    const tRes = await worker.request('db.table', {
+      connectionId: connId,
+      schema: 'resource_library',
+      table: 't_cb_res_info',
+      limit: 50,
+      offset: 0
+    })
+    assert.equal(tRes.ok, true)
+    if (!tRes.ok) return
+    const tCols = tRes.result.columnInfos ?? []
+    assert.equal(tCols.length, 4)
+    assert.equal(tCols.find((c) => c.name === 'id')?.comment, '主键id')
+    assert.equal(tCols.find((c) => c.name === 'c_price')?.comment, '价格。单位：分。-1表示未定价，0表示免费')
+    // Pipe `|` inside comment AND multiline continuation row MUST survive intact!
+    assert.equal(
+      tCols.find((c) => c.name === 'c_online_state')?.comment,
+      '上架状态：0|待上架 1|已上架 2|已下架\n第二行备注说明'
+    )
+
+    // db.schema after cold db.table MUST still return ALL 2 tables (not poisoned by 1-table column cache) AND preserve comments!
+    const schemaRes = await worker.request('db.schema', { connectionId: connId })
+    assert.equal(schemaRes.ok, true)
+    if (!schemaRes.ok) return
+    assert.equal(schemaRes.tables.length, 2)
+    const schemaTable = schemaRes.tables.find((t) => t.name === 't_cb_res_info')!
+    assert.equal(schemaTable.columns.find((c) => c.name === 'c_price')?.comment, '价格。单位：分。-1表示未定价，0表示免费')
+
+    // db.tableMeta MUST reuse cached commented columns from db.table with ONLY 1 CLI call (SHOW INDEX, 0 extra SHOW FULL COLUMNS)!
+    const beforeMeta = readCliCalls(logPath).length
+    const metaRes = await worker.request('db.tableMeta', {
+      connectionId: connId,
+      schema: 'resource_library',
+      table: 't_cb_res_info'
+    })
+    assert.equal(metaRes.ok, true)
+    if (!metaRes.ok) return
+    const metaSqls = readCliCalls(logPath).slice(beforeMeta).map((c) => c.sql)
+    assert.equal(metaSqls.length, 1)
+    assert.match(metaSqls[0], /^SHOW\s+INDEX/i)
+    assert.equal(metaRes.details.columns?.find((c) => c.name === 'c_price')?.comment, '价格。单位：分。-1表示未定价，0表示免费')
+
+    // db.session.hydrate MUST preserve Chinese comments in both schemasByConn and tableDetails!
+    const hydrated = await worker.request('db.session.hydrate', { surface: 'navigator' })
+    const hydCols = hydrated.tableDetails[`${connId}:resource_library:t_cb_res_info`]?.columns ?? []
+    assert.equal(hydCols.find((c) => c.name === 'c_price')?.comment, '价格。单位：分。-1表示未定价，0表示免费')
+
+    // Case B: Transient SHOW FULL COLUMNS failure during db.table (falls back to DESCRIBE without comments)
+    // MUST NOT poison cache for db.tableMeta!
+    writeFileSync(failFlagPath, '1', 'utf8')
+    const degradedTable = await worker.request('db.table', {
+      connectionId: connId,
+      schema: 'resource_library',
+      table: 't_cb_special',
+      limit: 50,
+      offset: 0
+    })
+    assert.equal(degradedTable.ok, true)
+    if (degradedTable.ok) {
+      assert.equal(degradedTable.result.columnInfos?.some((c) => Boolean(c.comment)), false)
+    }
+    // Now SHOW FULL COLUMNS recovers: db.tableMeta MUST re-run SHOW FULL COLUMNS and populate Chinese comments!
+    rmSync(failFlagPath, { force: true })
+    const recoveredMeta = await worker.request('db.tableMeta', {
+      connectionId: connId,
+      schema: 'resource_library',
+      table: 't_cb_special'
+    })
+    assert.equal(recoveredMeta.ok, true)
+    if (recoveredMeta.ok) {
+      assert.equal(recoveredMeta.details.columns?.find((c) => c.name === 'c_price')?.comment, '价格。单位：分。-1表示未定价，0表示免费')
+    }
+
+    // Verify Task 2 CSS & UI env color scheme contracts: dev=green (#16a34a), test/fat/fatone/uat=red (#dc2626), pro/prod=blue (#2563eb).
+    const cssSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8')
+    const appSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8')
+    assert.match(cssSrc, /\.env-dot\.env-dev\s*\{\s*background:\s*#16a34a/)
+    assert.match(cssSrc, /\.env-dot\.env-test,[\s\S]*?\.env-dot\.env-fat,[\s\S]*?\.env-dot\.env-fatone,[\s\S]*?\.env-dot\.env-uat\s*\{\s*background:\s*#dc2626/)
+    assert.match(cssSrc, /\.env-dot\.env-pro,[\s\S]*?\.env-dot\.env-prod,[\s\S]*?\.env-dot\.prod\s*\{\s*background:\s*#2563eb/)
+    assert.match(cssSrc, /\.ccloud-pill\.env-dev,[\s\S]*?color:\s*#16a34a/)
+    assert.match(cssSrc, /\.ccloud-pill\.env-test,[\s\S]*?\.ccloud-pill\.env-fat,[\s\S]*?\.ccloud-pill\.env-fatone,[\s\S]*?\.ccloud-pill\.env-uat,[\s\S]*?color:\s*#dc2626/)
+    assert.match(cssSrc, /\.ccloud-pill\.env-pro,[\s\S]*?\.ccloud-pill\.env-prod,[\s\S]*?color:\s*#2563eb/)
+    assert.match(cssSrc, /\.group-row\.env-group\.env-dev \.group-name\s*\{\s*color:\s*#16a34a/)
+    assert.match(cssSrc, /\.group-row\.env-group\.env-test \.group-name,[\s\S]*?color:\s*#dc2626/)
+    assert.match(cssSrc, /\.group-row\.env-group\.env-pro \.group-name,[\s\S]*?color:\s*#2563eb/)
+    assert.match(appSrc, /ccloudEnvColorToken\(/)
+    assert.match(appSrc, /ccloudGroupEnvTone\(/)
+  } finally {
+    await worker.deactivate()
+    process.env.HOME = prevHome
     rmSync(dir, { recursive: true, force: true })
   }
 })

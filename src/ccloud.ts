@@ -206,6 +206,18 @@ function sliceLineByColumnWidths(line: string, colWidths: number[]): string[] {
 
   const cells: string[] = []
   for (let col = 0; col < colWidths.length; col++) {
+    // For the final column (e.g. `Comment` in SHOW FULL COLUMNS), slice to the final `|` on the line
+    // so pipes or ambiguous-width Unicode punctuation inside comments are never truncated.
+    if (col === colWidths.length - 1) {
+      let endIdx = chars.length - 1
+      while (endIdx >= charIdx && chars[endIdx] === ' ') endIdx--
+      if (endIdx >= charIdx && chars[endIdx] === '|') endIdx--
+      let collected = chars.slice(charIdx, endIdx + 1).join('')
+      if (collected.startsWith(' ')) collected = collected.slice(1)
+      if (collected.endsWith(' ')) collected = collected.slice(0, -1)
+      cells.push(collected.trimEnd())
+      break
+    }
     const targetWidth = colWidths[col]
     let collected = ''
     let usedWidth = 0
