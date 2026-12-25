@@ -1,0 +1,55 @@
+src/protocol.ts
+  90de92fa77a1edac 19,46-47,61-74,82-83,163,167-172,500-501
+dist/web/app.css
+  90de92fa77a1edac 442-445,1818-1821
+src/sqlgen.ts
+  90de92fa77a1edac 181-182
+src/drivers/ccloud.ts
+  90de92fa77a1edac 58-62,119-127,159-162,164-168,170-174,177,179,230-231,278-286,288-289,291-325,356-357,391-393
+src/ccloud.ts
+  90de92fa77a1edac 20,306-311,316,443-446,601-602,808-1133,1188,1195-1199,1203-1204,1223-1264,1309-1325,1329
+src/ccloud.test.ts
+  90de92fa77a1edac 11,14,19,24,84-85,120-121,362,369,401-408,432-434,439-451,454,469-481,558,561,565-566,568-571,573-580,1016-1271
+src/worker.ts
+  90de92fa77a1edac 12-13,15,532,537-542,916-933,984-997,1270-1304,1496
+dist/worker.mjs
+  90de92fa77a1edac 2-3,8,11-12,2888,2988,2990-2991,2993,3000-3001,3003,3005-3008,3010-3013,3015-3018,3020-3025,3028
+src/web/app.ts
+  90de92fa77a1edac 94-95,321,881,922,936-987,1001-1002,1014-1020,1026,1108-1109,1116,1135,1870,1997,2210-2214,2224,2302,2558-2574,2896-2898,2900,3107-3110,3283-3295,3298
+src/drivers/types.ts
+  90de92fa77a1edac 23-24
+src/web/styles.css
+  90de92fa77a1edac 177,583
+dist/web/app.js
+  90de92fa77a1edac 22662-22671,23099,23614,23653,23666-23709,23719-23720,23732-23737,23742,23815-23816,23823,23842,24567,24689,24902-24906,24916,24987,25229-25245,25585-25587,25589,25784-25787,25959-25970,25973
+src/web/util.ts
+  90de92fa77a1edac 60-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "470ae659b50cd28c746ac86b7c9f572a439bab3b",
+  "prompts": {
+    "90de92fa77a1edac": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "4ce78eb0-b02f-4450-b68c-4cf5fe298d34",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 1238,
+      "total_deletions": 159,
+      "accepted_lines": 1214,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/c34012de85b6ecd9164986cd5904c6ab5b725974a3ab867d62e37a4239b372b0",
+      "token_usage": {
+        "input_tokens": 23804,
+        "output_tokens": 82402,
+        "cache_read_tokens": 8752478,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
