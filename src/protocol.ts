@@ -16,6 +16,7 @@ export type CCloudApp = {
   appId?: string
   appName?: string
   clusterId?: number
+  psdcloudId?: number
   envType?: string
   envName?: string
   displayName?: string
@@ -30,6 +31,11 @@ export type CCloudCluster = {
   name?: string
 }
 
+export type CCloudBuildTemplate = {
+  id?: string | number
+  name?: string
+}
+
 export type CCloudConfigResource = {
   resourceType?: string
   clusterId?: number
@@ -37,6 +43,8 @@ export type CCloudConfigResource = {
   name?: string
   identity?: string
   masterHost?: string
+  slaveHost?: string
+  readHost?: string
   psdcloudId?: number
   teamId?: string
   desc?: string
@@ -46,7 +54,23 @@ export type CCloudRepoConfig = {
   version?: number
   apps?: CCloudApp[]
   clusters?: CCloudCluster[]
+  buildTemplates?: CCloudBuildTemplate[]
   resources?: Record<string, CCloudConfigResource[]>
+}
+
+export type CCloudEnvSource = 'runtime' | 'name' | 'host' | 'cluster' | 'unknown'
+export type CCloudMatchTier = 'runtime' | 'L0' | 'L1' | 'L2' | 'L3' | 'other'
+
+export type CCloudRuntimeDependency = {
+  appId: string
+  appName: string
+  clusterId: number
+  env: string
+  envName?: string
+  callTypeName: string
+  calleeHost: string
+  db?: string
+  port?: number
 }
 
 export type CCloudResourceCandidate = {
@@ -55,8 +79,12 @@ export type CCloudResourceCandidate = {
   resourceType: string
   name: string
   masterHost: string
-  /** Normalized environment: pro / test / dev / unknown. */
+  slaveHost?: string
+  readHost?: string
+  /** Normalized environment: pro / uat / test / dev / stress / unknown. */
   env: string
+  /** Where the resource environment was inferred from. */
+  envSource?: CCloudEnvSource
   /** Cluster name from `.ccloud.yml` clusters, when available. */
   clusterName?: string
   /** Team id from the resource entry, used with clusterId to link `.ccloud.yml` apps. */
@@ -64,6 +92,7 @@ export type CCloudResourceCandidate = {
   psdcloudId?: number
   production: boolean
   identity?: string
+  desc?: string
   repoName?: string
   repoPath?: string
 }
@@ -73,6 +102,8 @@ export type CCloudRankedResource = {
   /** True when the resource belongs to the current workspace project. */
   related: boolean
   score: number
+  tier?: CCloudMatchTier
+  reasons?: string[]
 }
 
 export type CCloudEnvironmentGroup = {
@@ -81,7 +112,17 @@ export type CCloudEnvironmentGroup = {
   otherResources: CCloudRankedResource[]
 }
 
-/** Local project with a `.ccloud.yml`, listed only when the connection dialog selects CCloud CLI. */
+export type CCloudHistoryEntry = {
+  clusterId: number
+  resourceId: number
+  psdcloudId?: number
+  resourceType?: string
+  name: string
+  env: string
+  at: number
+}
+
+/** Local project with a `.ccloud.yml`, listed when the connection dialog selects CCloud CLI. */
 export type CCloudProject = {
   id: string
   name: string
@@ -92,6 +133,10 @@ export type CCloudProject = {
   branches?: string[]
   /** Real project id from `project.list` when known. */
   projectId?: string
+  /** Number of SQL-capable resources discovered in `.ccloud.yml`. */
+  resourceCount?: number
+  /** Parse/read error when `.ccloud.yml` exists but cannot be parsed. */
+  error?: string
 }
 
 /** Config of the explicitly chosen project, resolved on demand in the connection dialog. */
@@ -115,6 +160,16 @@ export type CCloudConfigResponse = {
   projectDatabases?: CCloudRankedResource[]
   /** Other visible resources in the selected environment. */
   otherResources?: CCloudRankedResource[]
+  /** Unified ranked recommendations across all environments (runtime + L0~L3). */
+  recommended?: CCloudRankedResource[]
+  /** Remaining team/cluster visible SQL resources across all environments. */
+  others?: CCloudRankedResource[]
+  /** APM runtime dependency discovery metadata when observe ran. */
+  observeMeta?: {
+    queriedApps: number
+    matchedCount: number
+    fromCache: boolean
+  }
   error?: string
 }
 
@@ -134,12 +189,33 @@ export type CCloudResolveResponse = {
   error?: string
 }
 
+export type CCloudProbeMatch = {
+  clusterId: number
+  resourceId: number
+  psdcloudId?: number
+  resourceType: string
+  name: string
+  env: string
+  matchedTables: string[]
+  tableCount: number
+}
+
+export type CCloudProbeResponse = {
+  ok: boolean
+  matches: CCloudProbeMatch[]
+  probed: number
+  repoTables: string[]
+  error?: string
+}
+
 /** Refreshed state for the focused workspace, reused by the panel on workspace.changed. */
 export type WorkspaceStateResponse = {
   workspaceId?: string
   branch?: string
   displayName?: string
   workbenchPath?: string
+  /** Connection bound to this workspace, if previously selected here. */
+  workspaceActiveConnectionId?: string | null
   ccloudConfig: CCloudConfigResponse
   ccloudProjects: CCloudProject[]
   connections: ConnectionMeta[]
@@ -161,7 +237,7 @@ export type ConnectionMeta = {
   readOnly: boolean
   /** Pin at the top of the connection tree. */
   pinned?: boolean
-  /** Extra guard: grid writes need an explicit acknowledgement. */
+  /** Extra guard: grid/SQL writes need an explicit acknowledgement. */
   production?: boolean
   /** Set only for CCloud quick-query connections; never contains credentials. */
   ccloud?: CCloudConnectionInfo
@@ -223,6 +299,8 @@ export type TableDetails = {
   foreignKeys: TableForeignKeyInfo[]
   triggers: TableTriggerInfo[]
   partitions: TablePartitionInfo[]
+  /** Populated when lazy column discovery (e.g. CCloud) describes the table on demand. */
+  columns?: ColumnInfo[]
 }
 
 export type Cell = string | number | boolean | null
@@ -239,9 +317,13 @@ export type QueryResult = {
   notice?: string
   /** Column types in the same order as `columns` (when the worker knows them). */
   columnTypes?: string[]
+  /** Full column metadata returned when lazy table discovery runs (e.g. CCloud). */
+  columnInfos?: ColumnInfo[]
 }
 
-export type QueryResponse = { ok: true; result: QueryResult } | { ok: false; error: string; durationMs: number }
+export type QueryResponse =
+  | { ok: true; result: QueryResult }
+  | { ok: false; error: string; durationMs: number; needsProductionConfirm?: boolean }
 
 export type QueryHistoryEntry = {
   id: string
@@ -326,11 +408,11 @@ declare module 'orca' {
       output: { connections: ConnectionMeta[]; activeId: string | null; rowLimit: number }
     }
     'db.connections.test': {
-      input: { connection: ConnectionInput; password?: string }
+      input: { connection: ConnectionInput; id?: string; password?: string; clearPassword?: boolean }
       output: ConnectionTestResponse
     }
     'db.connections.save': {
-      input: { connection: ConnectionInput; id?: string; password?: string; clearPassword?: boolean }
+      input: { connection: ConnectionInput; id?: string; password?: string; clearPassword?: boolean; workspaceId?: string }
       output: { ok: true; connection: ConnectionMeta; reused?: boolean } | { ok: false; error: string }
     }
     'db.connections.delete': {
@@ -338,7 +420,7 @@ declare module 'orca' {
       output: { connections: ConnectionMeta[]; activeId: string | null }
     }
     'db.connections.active': {
-      input: { id: string | null }
+      input: { id: string | null; workspaceId?: string }
       output: { activeId: string | null }
     }
     'db.limit.set': {
@@ -350,7 +432,7 @@ declare module 'orca' {
       output: SchemaResponse | { ok: false; error: string }
     }
     'db.query': {
-      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number }
+      input: { connectionId?: string | null; sql: string; schema?: string; limit?: number; allowProduction?: boolean }
       output: QueryResponse
     }
     'db.table': {
@@ -408,11 +490,15 @@ declare module 'orca' {
       output: { keys: string[]; pinned: boolean }
     }
     'db.ccloud.projects': {
-      input: { workspaceId?: string } | undefined
+      input: { workspaceId?: string; refresh?: boolean } | undefined
       output: { projects: CCloudProject[] }
     }
     'db.ccloud.config': {
-      input: { workspaceId?: string; path?: string } | undefined
+      input: { workspaceId?: string; path?: string; refresh?: boolean } | undefined
+      output: CCloudConfigResponse
+    }
+    'db.ccloud.observe': {
+      input: { workspaceId?: string; path?: string; env?: string; refresh?: boolean } | undefined
       output: CCloudConfigResponse
     }
     'db.ccloud.init': {
@@ -420,8 +506,12 @@ declare module 'orca' {
       output: CCloudConfigResponse
     }
     'db.ccloud.resolve': {
-      input: { workspaceId?: string; path?: string } | undefined
+      input: { workspaceId?: string; path?: string; refresh?: boolean } | undefined
       output: CCloudResolveResponse
+    }
+    'db.ccloud.probe': {
+      input: { workspaceId?: string; path?: string; env?: string; maxCandidates?: number } | undefined
+      output: CCloudProbeResponse
     }
     'db.workspace.state': {
       input: { workspaceId?: string } | undefined
@@ -433,6 +523,6 @@ declare module 'orca' {
     'db.changed': { connections: ConnectionMeta[]; activeId: string | null }
     'db.openIntent': WorkbenchOpenIntent
     'db.pinnedDatabases': { keys: string[] }
-    'db.workspaceChanged': { workspaceId?: string; branch?: string; displayName?: string; workbenchPath?: string }
+    'db.workspaceChanged': { workspaceId?: string; branch?: string; displayName?: string }
   }
 }

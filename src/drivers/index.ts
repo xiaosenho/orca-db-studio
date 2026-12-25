@@ -1,5 +1,4 @@
-// Driver registry. To add an engine: implement DatabaseDriver, register it here,
-// and extend the `Engine` union in src/protocol.ts (plus engine options in the panel).
+// Driver registry and connection pool with per-connection mutex to prevent concurrent connect leaks.
 import type { Engine } from '../protocol'
 import { QueryError } from '../query'
 import { CCloudDriver } from './ccloud'
@@ -47,7 +46,6 @@ export async function withDriver<T>(
 type PoolEntry = {
   key: string
   driver: DatabaseDriver
-  chain: Promise<void>
   timer: NodeJS.Timeout | null
 }
 
@@ -60,55 +58,66 @@ function configKey(config: DriverConfig): string {
 }
 
 /**
- * Keeps one live connection per saved connection id and serializes work on it.
- * Without this every table page / query paid a fresh TCP + auth round trip.
+ * Keeps one live connection per saved connection id and serializes connect + work per id.
+ * Serializing before `connect()` prevents concurrent cold calls from leaking duplicate sockets.
  */
 export class DriverPool {
   private entries = new Map<string, PoolEntry>()
+  private queues = new Map<string, Promise<void>>()
 
   async run<T>(config: DriverConfig, fn: (driver: DatabaseDriver) => Promise<T>): Promise<T> {
     const id = config.id ?? 'default'
     const key = configKey(config)
-    let entry = this.entries.get(id)
-    if (entry && entry.key !== key) {
-      await this.closeEntry(entry)
-      this.entries.delete(id)
-      entry = undefined
-    }
-    if (!entry) {
-      const driver = createDriver(config.engine)
-      await driver.connect(config)
-      entry = { key, driver, chain: Promise.resolve(), timer: null }
-      this.entries.set(id, entry)
-    }
-    const current = entry
-    const previous = current.chain
+    const previous = this.queues.get(id) ?? Promise.resolve()
     let release!: () => void
-    current.chain = new Promise<void>((resolve) => { release = resolve })
+    const nextGate = new Promise<void>((resolve) => { release = resolve })
+    this.queues.set(id, nextGate)
     await previous
+
     try {
-      return await fn(current.driver)
-    } catch (error) {
-      const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
-      if (/(connection lost|connection is closed|econnreset|epipe|not open|terminated|socket)/.test(message)) {
-        if (this.entries.get(id) === current) {
-          this.entries.delete(id)
-          try { await current.driver.close() } catch { /* already closed */ }
-        }
+      let entry = this.entries.get(id)
+      if (entry && entry.key !== key) {
+        this.entries.delete(id)
+        await this.closeEntry(entry)
+        entry = undefined
       }
-      throw error
-    } finally {
-      release()
-      if (this.entries.get(id) === current) {
-        if (current.timer) clearTimeout(current.timer)
-        current.timer = setTimeout(() => {
+      if (!entry) {
+        const driver = createDriver(config.engine)
+        await driver.connect(config)
+        entry = { key, driver, timer: null }
+        this.entries.set(id, entry)
+      }
+      if (entry.timer) {
+        clearTimeout(entry.timer)
+        entry.timer = null
+      }
+      const current = entry
+      try {
+        return await fn(current.driver)
+      } catch (error) {
+        const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
+        if (/(connection lost|connection is closed|econnreset|epipe|not open|terminated|socket|已取消|aborted)/.test(message)) {
           if (this.entries.get(id) === current) {
             this.entries.delete(id)
-            void current.driver.close().catch(() => {})
+            try { await current.driver.close() } catch { /* already closed */ }
           }
-        }, 180_000)
-        if (typeof current.timer.unref === 'function') current.timer.unref()
+        }
+        throw error
+      } finally {
+        if (this.entries.get(id) === current) {
+          if (current.timer) clearTimeout(current.timer)
+          current.timer = setTimeout(() => {
+            if (this.entries.get(id) === current) {
+              this.entries.delete(id)
+              void current.driver.close().catch(() => {})
+            }
+          }, 180_000)
+          if (typeof current.timer.unref === 'function') current.timer.unref()
+        }
       }
+    } finally {
+      release()
+      if (this.queues.get(id) === nextGate) this.queues.delete(id)
     }
   }
 

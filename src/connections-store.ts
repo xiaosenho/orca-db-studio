@@ -9,10 +9,15 @@ import {
   validateConnectionInput
 } from './connections'
 import type {
+  CCloudHistoryEntry,
   ConnectionInput,
   ConnectionMeta,
   QueryHistoryEntry
 } from './protocol'
+import { sanitizeSqlForHistory } from './query'
+
+export const STORAGE_WORKSPACE_ACTIVE = 'db-studio.workspaceActiveConnection'
+export const STORAGE_CCLOUD_HISTORY = 'db-studio.ccloudHistory'
 
 type StorageLike = {
   get(key: string): Promise<unknown>
@@ -54,6 +59,58 @@ export class ConnectionStore {
     return next
   }
 
+  async workspaceActiveId(workspaceId: string): Promise<string | null> {
+    if (!workspaceId) return null
+    const raw = await this.services.storage.get(STORAGE_WORKSPACE_ACTIVE)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const candidate = (raw as Record<string, unknown>)[workspaceId]
+    if (typeof candidate !== 'string' || !candidate) return null
+    const list = await this.list()
+    return list.some((c) => c.id === candidate) ? candidate : null
+  }
+
+  async setWorkspaceActiveId(workspaceId: string, connectionId: string | null): Promise<void> {
+    if (!workspaceId) return
+    const raw = await this.services.storage.get(STORAGE_WORKSPACE_ACTIVE)
+    const map: Record<string, string> = {}
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof v === 'string' && v) map[k] = v
+      }
+    }
+    if (connectionId) map[workspaceId] = connectionId
+    else delete map[workspaceId]
+    await this.services.storage.set(STORAGE_WORKSPACE_ACTIVE, map)
+  }
+
+  async ccloudHistory(repoKey: string): Promise<CCloudHistoryEntry[]> {
+    if (!repoKey) return []
+    const raw = await this.services.storage.get(STORAGE_CCLOUD_HISTORY)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+    const entries = (raw as Record<string, unknown>)[repoKey]
+    if (!Array.isArray(entries)) return []
+    return entries.filter(isCCloudHistoryEntry)
+  }
+
+  async recordCCloudHistory(repoKey: string, entry: CCloudHistoryEntry): Promise<void> {
+    if (!repoKey) return
+    const raw = await this.services.storage.get(STORAGE_CCLOUD_HISTORY)
+    const map: Record<string, CCloudHistoryEntry[]> = {}
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (Array.isArray(v)) map[k] = v.filter(isCCloudHistoryEntry)
+      }
+    }
+    const existing = map[repoKey] ?? []
+    const deduped = existing.filter((item) => !(
+      item.clusterId === entry.clusterId &&
+      item.resourceId === entry.resourceId &&
+      item.psdcloudId === entry.psdcloudId
+    ))
+    map[repoKey] = [entry, ...deduped].slice(0, 12)
+    await this.services.storage.set(STORAGE_CCLOUD_HISTORY, map)
+  }
+
   async rowLimit(): Promise<number> {
     return clampRowLimit(await this.services.storage.get(STORAGE_ROW_LIMIT))
   }
@@ -76,12 +133,13 @@ export class ConnectionStore {
   }
 
   async addHistory(entry: QueryHistoryEntry): Promise<QueryHistoryEntry[]> {
-    const entries = [{ ...entry, sql: entry.sql.slice(0, 4000) }, ...(await this.history())].slice(0, 50)
+    const safeSql = sanitizeSqlForHistory(entry.sql)
+    const entries = [{ ...entry, sql: safeSql }, ...(await this.history())].slice(0, 50)
     await this.services.storage.set(STORAGE_HISTORY, entries)
     return entries
   }
 
-  /** Never writes a password into storage; secrets are keyed by connection id. */
+  /** Never writes a password into storage; secrets are keyed by connection id and cleared for CCloud. */
   async save(request: SaveRequest, makeId: () => string): Promise<ConnectionMeta> {
     const validated = validateConnectionInput(request.connection)
     if (!validated.ok) throw new Error(validated.error)
@@ -100,7 +158,10 @@ export class ConnectionStore {
       : [...list, meta]
     await this.services.storage.set(STORAGE_CONNECTIONS, next)
 
-    if (request.password) {
+    if (meta.engine === 'ccloud') {
+      // CCloud quick-query connections never store DB passwords; clean any stale secret.
+      await this.services.secrets.delete(secretKey(id))
+    } else if (request.password) {
       await this.services.secrets.set(secretKey(id), request.password)
     } else if (request.clearPassword) {
       await this.services.secrets.delete(secretKey(id))
@@ -121,6 +182,16 @@ export class ConnectionStore {
     const active = await this.activeId()
     const activeId = active === id ? (next[0]?.id ?? null) : active
     await this.services.storage.set(STORAGE_ACTIVE, activeId)
+    // Clean any workspace bindings pointing to the deleted connection.
+    const rawBindings = await this.services.storage.get(STORAGE_WORKSPACE_ACTIVE)
+    if (rawBindings && typeof rawBindings === 'object' && !Array.isArray(rawBindings)) {
+      const map = { ...(rawBindings as Record<string, unknown>) }
+      let mutated = false
+      for (const [ws, connId] of Object.entries(map)) {
+        if (connId === id) { delete map[ws]; mutated = true }
+      }
+      if (mutated) await this.services.storage.set(STORAGE_WORKSPACE_ACTIVE, map)
+    }
     return { connections: next, activeId }
   }
 }
@@ -139,4 +210,11 @@ function isHistoryEntry(value: unknown): value is QueryHistoryEntry {
   if (!value || typeof value !== 'object') return false
   const v = value as Record<string, unknown>
   return typeof v.sql === 'string' && typeof v.at === 'number' && typeof v.ok === 'boolean'
+}
+
+function isCCloudHistoryEntry(value: unknown): value is CCloudHistoryEntry {
+  if (!value || typeof value !== 'object') return false
+  const v = value as Record<string, unknown>
+  return typeof v.clusterId === 'number' && typeof v.resourceId === 'number' &&
+    typeof v.name === 'string' && typeof v.env === 'string' && typeof v.at === 'number'
 }

@@ -439,6 +439,10 @@ button:disabled {
   background: var(--orca-background);
   color: var(--orca-foreground);
 }
+.row-btn.danger-btn:hover {
+  background: #dc26261a;
+  color: var(--orca-destructive);
+}
 .table-row .ddl-btn {
   width: auto;
   flex: 0 0 auto;
@@ -1707,4 +1711,147 @@ button:disabled {
 }
 .wb:not(.navigator) .main {
   width: 100%;
+}
+.ccloud-ws-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--orca-radius);
+  background: var(--orca-accent);
+  border: 1px solid var(--orca-border);
+  font-size: var(--db-font-sm);
+}
+.ccloud-resource-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--orca-radius);
+  padding: 6px;
+  background: var(--orca-background);
+}
+.ccloud-section-title {
+  font-size: var(--db-font-xs);
+  font-weight: 600;
+  color: var(--orca-muted-foreground);
+  padding: 2px 4px;
+  letter-spacing: .02em;
+}
+.ccloud-others-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--db-font-xs);
+  font-weight: 600;
+  color: var(--orca-muted-foreground);
+  padding: 4px;
+}
+.ccloud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: var(--orca-radius);
+  border: 1px solid transparent;
+  background: var(--orca-card);
+  cursor: pointer;
+}
+.ccloud-card:hover {
+  border-color: var(--orca-border);
+  background: var(--orca-accent);
+}
+.ccloud-card.selected {
+  border-color: var(--orca-primary);
+  background: var(--orca-accent);
+}
+.ccloud-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ccloud-card-name {
+  font-weight: 600;
+  font-size: var(--db-font-md);
+}
+.ccloud-card-sub {
+  font-size: var(--db-font-xs);
+  color: var(--orca-muted-foreground);
+  word-break: break-all;
+}
+.ccloud-card-reasons {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.ccloud-pill {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: var(--db-font-xs);
+  background: var(--orca-muted);
+  color: var(--orca-muted-foreground);
+}
+.ccloud-pill.env-test {
+  background: #2563eb22;
+  color: #2563eb;
+}
+.ccloud-pill.env-dev {
+  background: #16a34a22;
+  color: #16a34a;
+}
+.ccloud-pill.env-uat {
+  background: #d9770622;
+  color: #d97706;
+}
+.ccloud-pill.env-pro {
+  background: #dc262622;
+  color: #dc2626;
+}
+.ccloud-pill.tier-runtime {
+  background: #0596692b;
+  color: #059669;
+  font-weight: 600;
+}
+.ccloud-pill.tier-L0,
+.ccloud-pill.tier-L1,
+.ccloud-pill.tier-L3 {
+  background: #16a34a22;
+  color: #16a34a;
+}
+.ccloud-pill.tier-L2 {
+  background: #2563eb1c;
+  color: #2563eb;
+}
+.cell-edit-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+.cell-edit-wrap .cell-input {
+  flex: 1;
+  min-width: 0;
+}
+.cell-null-btn {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  font-size: 10px;
+  line-height: 1.2;
+  border: 1px solid var(--orca-border);
+  border-radius: 3px;
+  background: var(--orca-muted);
+  color: var(--orca-muted-foreground);
+  cursor: pointer;
+}
+.cell-null-btn:hover {
+  background: var(--orca-accent);
+  color: var(--orca-foreground);
 }

@@ -20,6 +20,8 @@ export interface DatabaseDriver {
   listTables(schema: string): Promise<TableInfo[]>
   /** Optional lazy column discovery for drivers whose listTables omits columns. */
   describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
+  /** Optional real database name resolved dynamically by single-DB drivers (e.g. CCloud MySQL). */
+  resolvedDatabase?(): string | undefined
   /** Switches the session's default schema/database for unqualified queries. */
   useSchema(schema: string): Promise<void>
   /** Runs one SQL statement; `rowLimit` caps rows fetched (set truncated when more exist). */

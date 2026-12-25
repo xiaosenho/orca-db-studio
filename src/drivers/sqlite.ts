@@ -12,7 +12,8 @@ type SqliteDatabase = {
 }
 type SqliteStatement = {
   columns(): { name: string }[]
-  iterate(...params: unknown[]): IterableIterator<Record<string, unknown>>
+  setReturnArrays?(enabled: boolean): void
+  iterate(...params: unknown[]): IterableIterator<Record<string, unknown> | unknown[]>
   get(...params: unknown[]): unknown
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint }
 }
@@ -49,7 +50,7 @@ export class SqliteDriver implements DatabaseDriver {
   }
 
   async listSchemas(): Promise<string[]> {
-    const rows = [...this.requireDb().prepare('PRAGMA database_list').iterate()]
+    const rows = [...this.requireDb().prepare('PRAGMA database_list').iterate()] as Record<string, unknown>[]
     return rows.map((row) => String(row.name ?? '')).filter(Boolean)
   }
 
@@ -59,7 +60,7 @@ export class SqliteDriver implements DatabaseDriver {
     const rows = [...db.prepare(
       `SELECT name, type FROM ${masterTable} ` +
       `WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`
-    ).iterate()]
+    ).iterate()] as Record<string, unknown>[]
     return rows.map((row) => {
       const name = String(row.name)
       const kind = row.type === 'view' ? 'view' : 'table'
@@ -70,12 +71,12 @@ export class SqliteDriver implements DatabaseDriver {
   async tableDetails(schema: string, table: string): Promise<TableDetails> {
     const db = this.requireDb()
     const quotedSchema = quoteIdent(schema, 'sqlite')
-    const indexRows = [...db.prepare(`PRAGMA ${quotedSchema}.index_list(${quoteIdent(table, 'sqlite')})`).iterate()]
+    const indexRows = [...db.prepare(`PRAGMA ${quotedSchema}.index_list(${quoteIdent(table, 'sqlite')})`).iterate()] as Record<string, unknown>[]
     const indexes: TableIndexInfo[] = indexRows.map((row) => {
       const name = String(row.name ?? '')
       let columns: string[] = []
       try {
-        columns = [...db.prepare(`PRAGMA ${quotedSchema}.index_info(${quoteIdent(name, 'sqlite')})`).iterate()]
+        columns = ([...db.prepare(`PRAGMA ${quotedSchema}.index_info(${quoteIdent(name, 'sqlite')})`).iterate()] as Record<string, unknown>[])
           .map((info) => String(info.name ?? ''))
           .filter(Boolean)
       } catch { /* auto index or virtual table */ }
@@ -87,7 +88,7 @@ export class SqliteDriver implements DatabaseDriver {
         ...(row.origin ? { type: String(row.origin) } : {})
       }
     })
-    const fkRows = [...db.prepare(`PRAGMA ${quotedSchema}.foreign_key_list(${quoteIdent(table, 'sqlite')})`).iterate()]
+    const fkRows = [...db.prepare(`PRAGMA ${quotedSchema}.foreign_key_list(${quoteIdent(table, 'sqlite')})`).iterate()] as Record<string, unknown>[]
     const fks = new Map<string, TableForeignKeyInfo>()
     for (const row of fkRows) {
       const name = `fk_${String(row.id ?? '0')}`
@@ -101,7 +102,7 @@ export class SqliteDriver implements DatabaseDriver {
     }
     const triggerRows = [...db.prepare(
       `SELECT name, sql FROM ${quotedSchema}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? ORDER BY name`
-    ).iterate(table)]
+    ).iterate(table)] as Record<string, unknown>[]
     const triggers = triggerRows.map((row) => {
       const sql = String(row.sql ?? '')
       const timing = /before\s+(insert|update|delete)/i.exec(sql)?.[1]
@@ -121,7 +122,7 @@ export class SqliteDriver implements DatabaseDriver {
     const quotedSchema = quoteIdent(schema, 'sqlite')
     const rows = [...db.prepare(
       `SELECT name, sql FROM ${quotedSchema}.sqlite_master WHERE type = 'trigger' ORDER BY name`
-    ).iterate()]
+    ).iterate()] as Record<string, unknown>[]
     return {
       procedures: [],
       functions: [],
@@ -134,7 +135,7 @@ export class SqliteDriver implements DatabaseDriver {
     const stmt = this.requireDb().prepare(
       `PRAGMA ${quoteIdent(schema, 'sqlite')}.table_xinfo(${quoteIdent(table, 'sqlite')})`
     )
-    return [...stmt.iterate()]
+    return ([...stmt.iterate()] as Record<string, unknown>[])
       .filter((row) => Number(row.hidden ?? 0) === 0)
       .map((row) => {
         const pk = Number(row.pk ?? 0)
@@ -155,6 +156,7 @@ export class SqliteDriver implements DatabaseDriver {
   }
 
   async query(sql: string, options: QueryDriverOptions): Promise<RawQueryResult> {
+    if (options.signal?.aborted) throw new QueryError('查询已取消。')
     const db = this.requireDb()
     const stmt = db.prepare(sql)
     const columns = stmt.columns().map((col) => col.name)
@@ -167,14 +169,22 @@ export class SqliteDriver implements DatabaseDriver {
         rowsAffected: Number(info.changes ?? 0)
       }
     }
+    const useArrays = typeof stmt.setReturnArrays === 'function'
+    if (useArrays) stmt.setReturnArrays!(true)
     const rows: unknown[][] = []
     let truncated = false
     for (const row of stmt.iterate()) {
+      if (options.signal?.aborted) throw new QueryError('查询已取消。')
       if (rows.length >= options.rowLimit) {
         truncated = true
         break
       }
-      rows.push(columns.map((name) => row[name] ?? null))
+      if (useArrays && Array.isArray(row)) {
+        rows.push(columns.map((_, index) => row[index] ?? null))
+      } else {
+        const record = row as Record<string, unknown>
+        rows.push(columns.map((name) => record[name] ?? null))
+      }
     }
     return { kind: 'rows', columns, rows, truncated }
   }

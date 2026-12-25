@@ -33,7 +33,7 @@ test('validateConnectionInput rejects invalid engines and missing fields', () =>
   assert.equal(validateConnectionInput({ engine: 'mysql', name: 'x', host: 'h', username: 'u', port: 99999 }).ok, false)
 })
 
-test('ConnectionStore keeps passwords only in secrets and cleans them on delete', async () => {
+test('ConnectionStore keeps passwords only in secrets, cleans CCloud passwords and sanitizes history', async () => {
   const storage: Record<string, unknown> = {}
   const secrets: Record<string, string> = {}
   const services = {
@@ -74,11 +74,41 @@ test('ConnectionStore keeps passwords only in secrets and cleans them on delete'
   assert.equal(await store.passwordFor(meta.id), undefined)
   assert.equal(secretKey(meta.id) in secrets, false)
 
-  await store.save({ connection: { engine: 'mysql', name: 'MySQL', host: 'h', username: 'u', readOnly: true }, password: 'p2' }, makeId)
-  assert.equal((await store.list()).length, 2)
-  const deleted = await store.delete('conn-1')
+  // CCloud connections ignore any supplied password and actively clean any stale secret.
+  secrets[secretKey('conn-2')] = 'stale-secret'
+  const ccloudMeta = await store.save({
+    connection: {
+      engine: 'ccloud',
+      name: 'CCloud DB',
+      readOnly: true,
+      ccloud: { repoPath: '/repos/demo', clusterId: 50, resourceId: 100, resourceType: 'MySQL', env: 'dev' }
+    },
+    password: 'must-not-be-saved'
+  }, makeId)
+  assert.equal(ccloudMeta.id, 'conn-2')
+  assert.equal(await store.passwordFor(ccloudMeta.id), undefined)
+  assert.equal(secretKey(ccloudMeta.id) in secrets, false)
+
+  // Workspace active connection binding & cleanup on delete.
+  await store.setWorkspaceActiveId('ws-1', ccloudMeta.id)
+  assert.equal(await store.workspaceActiveId('ws-1'), ccloudMeta.id)
+
+  // History redacts inline passwords.
+  await store.addHistory({
+    id: 'h-pass',
+    connectionId: meta.id,
+    connectionName: 'PG',
+    sql: "ALTER USER app WITH PASSWORD 'supersecret'",
+    at: Date.now(),
+    ok: true,
+    durationMs: 2
+  })
+  const hist = await store.history()
+  assert.equal(hist[0].sql.includes('supersecret'), false)
+
+  const deleted = await store.delete(ccloudMeta.id)
   assert.equal(deleted.connections.length, 1)
-  assert.equal(deleted.activeId, 'conn-2')
+  assert.equal(await store.workspaceActiveId('ws-1'), null)
 
   // Storage containing a stray password field is ignored on read.
   storage[STORAGE_CONNECTIONS] = [meta, { ...meta, password: 'leaked' }]

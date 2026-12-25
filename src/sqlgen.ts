@@ -178,5 +178,6 @@ export function buildTableSelectSql(
   }
   const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''
   const orderBy = order.length ? ` ORDER BY ${order.join(', ')}` : ''
-  return `SELECT * FROM ${quoteTable(schema, table, engine)}${where}${orderBy} LIMIT ${Math.max(1, Math.floor(options.limit))} OFFSET ${Math.max(0, Math.floor(options.offset))}`
+  const target = schema ? quoteTable(schema, table, engine) : quoteIdent(table, engine)
+  return `SELECT * FROM ${target}${where}${orderBy} LIMIT ${Math.max(1, Math.floor(options.limit))} OFFSET ${Math.max(0, Math.floor(options.offset))}`
 }
