@@ -8,6 +8,14 @@ export type TableQueryOptions = {
   filters?: FilterSpec[]
   columns?: string[]
 }
+export type DdlDriverOptions = {
+  /** Optional pre-cached column metadata to avoid redundant DESCRIBE during CCloud DDL fallback. */
+  columns?: ColumnInfo[]
+  /** Optional pre-cached table details (indexes) to avoid redundant SHOW INDEX during CCloud DDL fallback. */
+  details?: TableDetails
+  /** Optional callback invoked when fallback discovers fresh columns or details so worker caches can store them. */
+  onDiscovered?: (discovered: { columns?: ColumnInfo[]; details?: TableDetails }) => void
+}
 
 /**
  * Driver contract. Add a new engine by implementing this interface and registering it in
@@ -43,7 +51,7 @@ export interface DatabaseDriver {
   commit(): Promise<void>
   rollback(): Promise<void>
   /** Returns the CREATE statement for a table or view. */
-  ddl(schema: string, table: string): Promise<string>
+  ddl(schema: string, table: string, options?: DdlDriverOptions): Promise<string>
   /** Indexes, foreign keys, triggers and partitions for the schema tree. */
   tableDetails(schema: string, table: string): Promise<TableDetails>
   /** Database-level stored procedures, functions, triggers and events. */

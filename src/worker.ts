@@ -22,6 +22,7 @@ import {
 import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
+  CachedSchemaSnapshot,
   CCloudConfigResponse,
   CCloudProbeMatch,
   CCloudProbeResponse,
@@ -37,12 +38,15 @@ import type {
   QueryResponse,
   SchemaObjects,
   SchemaResponse,
+  SessionHydrateResponse,
+  SessionSaveInput,
   TableDetails,
   TableDetailsResponse,
   TableInfo,
   WorkbenchIntent,
   WorkbenchOpenIntent,
-  WorkspaceStateResponse
+  WorkspaceStateResponse,
+  WorkspaceUiSnapshot
 } from './protocol'
 import {
   QueryError,
@@ -606,7 +610,13 @@ async function ccloudResolveForWorkspace(
 const tableCache = new Map<string, { at: number; tables: TableInfo[] }>()
 const tableDetailsCache = new Map<string, { at: number; details: TableDetails }>()
 const schemaObjectsCache = new Map<string, { at: number; objects: SchemaObjects }>()
-const TABLE_CACHE_TTL = 60_000
+const ddlCache = new Map<string, { at: number; ddl: string }>()
+const schemasListCache = new Map<string, { at: number; schemas: string[]; activeSchema?: string }>()
+const workspaceUiSnapshots = new Map<string, WorkspaceUiSnapshot>()
+const workspaceStateCache = new Map<string, { at: number; state: WorkspaceStateResponse }>()
+const METADATA_CACHE_TTL = 5 * 60 * 1000
+const WORKSPACE_STATE_CACHE_TTL = 5 * 60 * 1000
+const MAX_UI_SNAPSHOTS = 24
 
 function emptyObjects(): SchemaObjects {
   return { procedures: [], functions: [], triggers: [], events: [] }
@@ -616,15 +626,89 @@ function tableCacheKey(connectionId: string, schema: string): string {
   return `${connectionId}:${schema}`
 }
 
+function tableItemCacheKey(connectionId: string, schema: string, table: string): string {
+  return `${connectionId}:${schema}:${table}`
+}
+
 function dropTableCache(connectionId: string): void {
+  const prefix = `${connectionId}:`
+  schemasListCache.delete(connectionId)
   for (const key of [...tableCache.keys()]) {
-    if (key.startsWith(`${connectionId}:`)) tableCache.delete(key)
+    if (key.startsWith(prefix)) tableCache.delete(key)
   }
   for (const key of [...tableDetailsCache.keys()]) {
-    if (key.startsWith(`${connectionId}:`)) tableDetailsCache.delete(key)
+    if (key.startsWith(prefix)) tableDetailsCache.delete(key)
   }
   for (const key of [...schemaObjectsCache.keys()]) {
-    if (key.startsWith(`${connectionId}:`)) schemaObjectsCache.delete(key)
+    if (key.startsWith(prefix)) schemaObjectsCache.delete(key)
+  }
+  for (const key of [...ddlCache.keys()]) {
+    if (key.startsWith(prefix)) ddlCache.delete(key)
+  }
+}
+
+function dropSchemaSubCaches(connectionId: string, schema: string): void {
+  const prefix = `${connectionId}:${schema}:`
+  for (const key of [...tableDetailsCache.keys()]) {
+    if (key.startsWith(prefix)) tableDetailsCache.delete(key)
+  }
+  for (const key of [...ddlCache.keys()]) {
+    if (key.startsWith(prefix)) ddlCache.delete(key)
+  }
+}
+
+function isFresh(at: number, ttl = METADATA_CACHE_TTL): boolean {
+  return Date.now() - at < ttl
+}
+
+function cachedColumnsFor(connectionId: string, schema: string, table: string): ColumnInfo[] | undefined {
+  const listHit = tableCache.get(tableCacheKey(connectionId, schema))
+  if (listHit && isFresh(listHit.at)) {
+    const found = listHit.tables.find((item) => item.name === table)
+    if (found && found.columns.length > 0) return found.columns
+  }
+  const detailHit = tableDetailsCache.get(tableItemCacheKey(connectionId, schema, table))
+  if (detailHit && isFresh(detailHit.at) && detailHit.details.columns?.length) {
+    return detailHit.details.columns
+  }
+  return undefined
+}
+
+function cacheColumnsFor(connectionId: string, schema: string, table: string, columns: ColumnInfo[]): void {
+  if (!columns.length) return
+  const key = tableCacheKey(connectionId, schema)
+  const cached = tableCache.get(key)
+  if (cached) {
+    const hasTable = cached.tables.some((item) => item.name === table)
+    cached.tables = hasTable
+      ? cached.tables.map((item) => item.name === table ? { ...item, columns } : item)
+      : [...cached.tables, { schema, name: table, kind: 'table', columns }]
+    cached.at = Date.now()
+  } else {
+    tableCache.set(key, { at: Date.now(), tables: [{ schema, name: table, kind: 'table', columns }] })
+  }
+}
+
+function cachedDetailsFor(connectionId: string, schema: string, table: string): TableDetails | undefined {
+  const hit = tableDetailsCache.get(tableItemCacheKey(connectionId, schema, table))
+  return hit && isFresh(hit.at) ? hit.details : undefined
+}
+
+function cacheDetailsFor(connectionId: string, schema: string, table: string, details: TableDetails): void {
+  const key = tableItemCacheKey(connectionId, schema, table)
+  tableDetailsCache.set(key, { at: Date.now(), details })
+  if (tableDetailsCache.size > 300) {
+    const oldest = [...tableDetailsCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+    if (oldest) tableDetailsCache.delete(oldest[0])
+  }
+}
+
+function cacheDdlFor(connectionId: string, schema: string, table: string, ddl: string): void {
+  const key = tableItemCacheKey(connectionId, schema, table)
+  ddlCache.set(key, { at: Date.now(), ddl })
+  if (ddlCache.size > 300) {
+    const oldest = [...ddlCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+    if (oldest) ddlCache.delete(oldest[0])
   }
 }
 
@@ -636,7 +720,7 @@ async function tablesFor(
 ): Promise<TableInfo[]> {
   const key = tableCacheKey(meta.id, schema)
   const hit = tableCache.get(key)
-  if (!force && hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.tables
+  if (!force && hit && isFresh(hit.at)) return hit.tables
   const tables = await driver.listTables(schema)
   tableCache.set(key, { at: Date.now(), tables })
   if (tableCache.size > 100) {
@@ -644,9 +728,7 @@ async function tablesFor(
     if (oldest) tableCache.delete(oldest[0])
   }
   if (force) {
-    for (const mapKey of [...tableDetailsCache.keys()]) {
-      if (mapKey.startsWith(`${meta.id}:${schema}:`)) tableDetailsCache.delete(mapKey)
-    }
+    dropSchemaSubCaches(meta.id, schema)
   }
   return tables
 }
@@ -655,21 +737,17 @@ async function ensureCCloudColumns(
   meta: ConnectionMeta,
   driver: { listTables(schema: string): Promise<TableInfo[]>; describeTable?(schema: string, table: string): Promise<ColumnInfo[]> },
   schema: string,
-  table: string
+  table: string,
+  force = false
 ): Promise<ColumnInfo[] | undefined> {
   if (meta.engine !== 'ccloud' || !driver.describeTable) return undefined
-  const key = tableCacheKey(meta.id, schema)
-  const cached = tableCache.get(key)
-  const existing = cached?.tables.find((item) => item.name === table)
-  if (existing && existing.columns.length > 0) return existing.columns
+  if (!force) {
+    const cached = cachedColumnsFor(meta.id, schema, table)
+    if (cached?.length) return cached
+  }
   const columns = await driver.describeTable(schema, table)
   if (columns.length) {
-    if (cached) {
-      cached.tables = cached.tables.map((item) => item.name === table ? { ...item, columns } : item)
-      cached.at = Date.now()
-    } else {
-      tableCache.set(key, { at: Date.now(), tables: [{ schema, name: table, kind: 'table', columns }] })
-    }
+    cacheColumnsFor(meta.id, schema, table, columns)
   }
   return columns
 }
@@ -682,25 +760,57 @@ async function detailsFor(
     describeTable?(schema: string, table: string): Promise<ColumnInfo[]>
   },
   schema: string,
-  table: string
+  table: string,
+  force = false
 ): Promise<TableDetails> {
-  const key = `${meta.id}:${schema}:${table}`
+  const key = tableItemCacheKey(meta.id, schema, table)
   const hit = tableDetailsCache.get(key)
-  if (hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.details
-  const details = await driver.tableDetails(schema, table)
-  // For CCloud lazy tables, also fetch & cache columns when table metadata is inspected.
+  if (!force && hit && isFresh(hit.at)) return hit.details
   if (meta.engine === 'ccloud' && driver.describeTable) {
-    try {
-      const columns = await ensureCCloudColumns(meta, driver, schema, table)
-      if (columns?.length) details.columns = columns
-    } catch { /* best-effort */ }
+    // Run SHOW INDEX and lazy DESCRIBE in parallel when columns are not yet cached.
+    const existingCols = !force ? cachedColumnsFor(meta.id, schema, table) : undefined
+    const [details, columns] = await Promise.all([
+      driver.tableDetails(schema, table),
+      existingCols?.length
+        ? Promise.resolve(existingCols)
+        : ensureCCloudColumns(meta, driver, schema, table, force).catch(() => undefined)
+    ])
+    const merged: TableDetails = columns?.length ? { ...details, columns } : details
+    cacheDetailsFor(meta.id, schema, table, merged)
+    return merged
   }
-  tableDetailsCache.set(key, { at: Date.now(), details })
-  if (tableDetailsCache.size > 300) {
-    const oldest = [...tableDetailsCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
-    if (oldest) tableDetailsCache.delete(oldest[0])
-  }
+  const details = await driver.tableDetails(schema, table)
+  cacheDetailsFor(meta.id, schema, table, details)
   return details
+}
+
+async function ddlFor(
+  meta: ConnectionMeta,
+  driver: {
+    ddl(schema: string, table: string, options?: import('./drivers/types').DdlDriverOptions): Promise<string>
+  },
+  schema: string,
+  table: string,
+  force = false
+): Promise<string> {
+  const key = tableItemCacheKey(meta.id, schema, table)
+  const hit = ddlCache.get(key)
+  if (!force && hit && isFresh(hit.at)) return hit.ddl
+  const prefetchedColumns = !force ? cachedColumnsFor(meta.id, schema, table) : undefined
+  const prefetchedDetails = !force ? cachedDetailsFor(meta.id, schema, table) : undefined
+  const ddl = await driver.ddl(schema, table, {
+    ...(prefetchedColumns?.length ? { columns: prefetchedColumns } : {}),
+    ...(prefetchedDetails ? { details: prefetchedDetails } : {}),
+    onDiscovered: ({ columns, details }) => {
+      if (columns?.length) cacheColumnsFor(meta.id, schema, table, columns)
+      if (details) {
+        const merged = columns?.length ? { ...details, columns } : details
+        cacheDetailsFor(meta.id, schema, table, merged)
+      }
+    }
+  })
+  cacheDdlFor(meta.id, schema, table, ddl)
+  return ddl
 }
 
 async function objectsFor(
@@ -711,7 +821,7 @@ async function objectsFor(
 ): Promise<SchemaObjects> {
   const key = `${meta.id}:${schema}`
   const hit = schemaObjectsCache.get(key)
-  if (!force && hit && Date.now() - hit.at < TABLE_CACHE_TTL) return hit.objects
+  if (!force && hit && isFresh(hit.at)) return hit.objects
   try {
     const objects = await driver.schemaObjects(schema)
     schemaObjectsCache.set(key, { at: Date.now(), objects })
@@ -726,6 +836,15 @@ export async function deactivate(): Promise<void> {
     clearTimeout(workspaceChangeTimer)
     workspaceChangeTimer = null
   }
+  tableCache.clear()
+  tableDetailsCache.clear()
+  schemaObjectsCache.clear()
+  ddlCache.clear()
+  schemasListCache.clear()
+  workspaceUiSnapshots.clear()
+  workspaceStateCache.clear()
+  pendingIntents.clear()
+  probedMatchesCache.clear()
   await pool.closeAll()
 }
 
@@ -736,8 +855,13 @@ function sqlDialectFor(meta: ConnectionMeta): SqlDialect {
   return meta.engine
 }
 
-function changed(orca: OrcaWorkerApi, connections: ConnectionMeta[], activeId: string | null): void {
-  orca.panels.post('db.changed', { connections, activeId })
+function changed(
+  orca: OrcaWorkerApi,
+  connections: ConnectionMeta[],
+  activeId: string | null,
+  reason?: 'save' | 'delete' | 'active'
+): void {
+  orca.panels.post('db.changed', { connections, activeId, ...(reason ? { reason } : {}) })
 }
 
 async function resolveConfig(
@@ -769,8 +893,6 @@ function isMetadataOnlyUpdate(existing: ConnectionMeta, next: ReturnType<typeof 
 export default function activate(orca: OrcaWorkerApi): void {
   const store = new ConnectionStore({ storage: orca.storage, secrets: orca.secrets })
   const migration = migrateScopedConnections(orca)
-
-  let cachedState: { at: number; workspaceId?: string; state: WorkspaceStateResponse } | null = null
 
   orca.panels.handle('db.connections.list', async () => {
     await migration
@@ -809,10 +931,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('db.connections.save', async ({ connection, id, password, clearPassword, workspaceId }): Promise<
-    { ok: true; connection: ConnectionMeta; reused?: boolean } | { ok: false; error: string }
+    { ok: true; connection: ConnectionMeta; reused?: boolean; connections?: ConnectionMeta[]; activeId?: string | null } | { ok: false; error: string }
   > => {
     await migration
-    cachedState = null
+    workspaceStateCache.clear()
     let effectivePassword: string | undefined
     try {
       const validated = validateConnectionInput(connection)
@@ -853,8 +975,9 @@ export default function activate(orca: OrcaWorkerApi): void {
               at: Date.now()
             })
           }
-          changed(orca, await store.list(), updated.id)
-          return { ok: true, connection: updated, reused: true }
+          const connections = await store.list()
+          changed(orca, connections, updated.id, 'save')
+          return { ok: true, connection: updated, reused: true, connections, activeId: updated.id }
         }
       }
 
@@ -900,8 +1023,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
       if (workspaceId) await store.setWorkspaceActiveId(workspaceId, meta.id)
-      changed(orca, await store.list(), await store.activeId())
-      return { ok: true, connection: meta }
+      const [connections, activeId] = await Promise.all([store.list(), store.activeId()])
+      changed(orca, connections, activeId, 'save')
+      return { ok: true, connection: meta, connections, activeId }
     } catch (error) {
       return { ok: false, error: sanitizeErrorMessage(error, effectivePassword ? [effectivePassword] : []) }
     }
@@ -909,9 +1033,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('db.connections.delete', async ({ id }) => {
     await migration
-    cachedState = null
+    workspaceStateCache.clear()
     await pool.evict(id)
     dropTableCache(id)
+    // Clean deleted connection references out of in-memory UI snapshots.
+    for (const snap of workspaceUiSnapshots.values()) {
+      if (snap.activeId === id) snap.activeId = null
+      if (snap.selectedTable?.connectionId === id) snap.selectedTable = null
+      if (snap.ddlDialog?.connectionId === id) snap.ddlDialog = null
+      if (snap.expanded?.length) {
+        snap.expanded = snap.expanded.filter((key) =>
+          key !== `c:${id}` && !key.startsWith(`s:${id}:`) && !key.startsWith(`dc:${id}:`) &&
+          !key.startsWith(`t:${id}:`) && !key.startsWith(`tc:${id}:`)
+        )
+      }
+    }
     const result = await store.delete(id)
     // Clean stale per-connection UI preferences (active schema & pinned databases).
     try {
@@ -931,16 +1067,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
     } catch { /* best-effort cleanup */ }
-    changed(orca, result.connections, result.activeId)
+    changed(orca, result.connections, result.activeId, 'delete')
     return result
   })
 
   orca.panels.handle('db.connections.active', async ({ id, workspaceId }) => {
     await migration
-    cachedState = null
+    workspaceStateCache.clear()
     const activeId = await store.setActive(id)
     if (workspaceId) await store.setWorkspaceActiveId(workspaceId, activeId)
-    changed(orca, await store.list(), activeId)
+    changed(orca, await store.list(), activeId, 'active')
     return { activeId }
   })
 
@@ -950,7 +1086,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('db.schema', async (rawInput): Promise<SchemaResponse | { ok: false; error: string }> => {
-    const { connectionId, schema } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string }
+    const { connectionId, schema, refresh } = (rawInput ?? {}) as { connectionId?: string | null; schema?: string; refresh?: boolean }
+    const forceRefresh = Boolean(refresh)
     await migration
     let secret: string | undefined
     try {
@@ -979,28 +1116,59 @@ export default function activate(orca: OrcaWorkerApi): void {
           await orca.storage.set(ACTIVE_SCHEMAS_KEY, map)
         } catch { /* best-effort */ }
       }
+      const isCCloudPg = meta.engine === 'ccloud' && (meta.ccloud?.resourceType ?? '').toLowerCase() === 'postgresql'
+      // Fast path: serve directly from 5-minute TTL cache when not explicitly refreshed (0 DB/CLI queries!).
+      if (!forceRefresh) {
+        const cachedList = schemasListCache.get(meta.id)
+        if (cachedList && isFresh(cachedList.at)) {
+          const cachedActive = (meta.engine === 'ccloud' && !isCCloudPg)
+            ? (cachedList.activeSchema || cachedList.schemas[0])
+            : (requestedSchema && cachedList.schemas.includes(requestedSchema)
+                ? requestedSchema
+                : (savedSchema && cachedList.schemas.includes(savedSchema) ? savedSchema : (cachedList.activeSchema || cachedList.schemas[0])))
+          if (cachedActive) {
+            const cachedTables = tableCache.get(tableCacheKey(meta.id, cachedActive))
+            if (cachedTables && isFresh(cachedTables.at)) {
+              const cachedObj = schemaObjectsCache.get(`${meta.id}:${cachedActive}`)
+              const ordered = [cachedActive, ...cachedList.schemas.filter((name) => name !== cachedActive)].slice(0, 300)
+              return {
+                ok: true,
+                schemas: ordered,
+                activeSchema: cachedActive,
+                tables: cachedTables.tables.slice(0, 1000),
+                objects: (cachedObj && isFresh(cachedObj.at)) ? cachedObj.objects : emptyObjects()
+              }
+            }
+          }
+        }
+      }
+      if (forceRefresh) {
+        dropTableCache(meta.id)
+      }
       return await pool.run(config, async (driver) => {
-        const isCCloudPg = meta.engine === 'ccloud' && (meta.ccloud?.resourceType ?? '').toLowerCase() === 'postgresql'
         // CCloud MySQL-family resources are pre-bound to one single database; never pass display names as cross-DB schema.
         if (meta.engine === 'ccloud' && !isCCloudPg) {
           const fallbackSchema = meta.database || meta.name || 'default'
-          const rawTables = (await tablesFor(meta, driver, fallbackSchema, true)).slice(0, 1000)
+          const rawTables = (await tablesFor(meta, driver, fallbackSchema, forceRefresh)).slice(0, 1000)
           const resolvedSchema = driver.resolvedDatabase?.() || rawTables[0]?.schema || fallbackSchema
           const tables = rawTables.map((t) => (t.schema === resolvedSchema ? t : { ...t, schema: resolvedSchema }))
           if (resolvedSchema !== fallbackSchema) {
             tableCache.set(tableCacheKey(meta.id, resolvedSchema), { at: Date.now(), tables })
           }
-          const objects = await objectsFor(meta, driver, resolvedSchema, true)
+          schemasListCache.set(meta.id, { at: Date.now(), schemas: [resolvedSchema], activeSchema: resolvedSchema })
+          const objects = await objectsFor(meta, driver, resolvedSchema, forceRefresh)
           return { ok: true, schemas: [resolvedSchema], activeSchema: resolvedSchema, tables, objects }
         }
         // Standard MySQL connections configured with a database show that database.
         if (meta.engine === 'mysql' && meta.database) {
           const activeSchema = requestedSchema ?? meta.database
-          const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
-          const objects = await objectsFor(meta, driver, activeSchema, true)
+          const tables = (await tablesFor(meta, driver, activeSchema, forceRefresh)).slice(0, 1000)
+          const objects = await objectsFor(meta, driver, activeSchema, forceRefresh)
+          schemasListCache.set(meta.id, { at: Date.now(), schemas: [activeSchema], activeSchema })
           return { ok: true, schemas: [activeSchema], activeSchema, tables, objects }
         }
-        const schemas = await driver.listSchemas()
+        const cachedSchemas = !forceRefresh ? schemasListCache.get(meta.id) : undefined
+        const schemas = (cachedSchemas && isFresh(cachedSchemas.at)) ? cachedSchemas.schemas : await driver.listSchemas()
         const configured = meta.engine === 'sqlite' ? 'main' : 'public'
         const preferred = requestedSchema
           ?? (savedSchema && schemas.includes(savedSchema) ? savedSchema : undefined)
@@ -1008,8 +1176,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         const activeSchema = preferred && schemas.includes(preferred) ? preferred : schemas[0]
         if (!activeSchema) return { ok: true, schemas: [], activeSchema: '', tables: [] }
         const ordered = [activeSchema, ...schemas.filter((name) => name !== activeSchema)].slice(0, 300)
-        const tables = (await tablesFor(meta, driver, activeSchema, true)).slice(0, 1000)
-        const objects = await objectsFor(meta, driver, activeSchema, true)
+        schemasListCache.set(meta.id, { at: Date.now(), schemas: ordered, activeSchema })
+        const tables = (await tablesFor(meta, driver, activeSchema, forceRefresh)).slice(0, 1000)
+        const objects = await objectsFor(meta, driver, activeSchema, forceRefresh)
         return { ok: true, schemas: ordered, activeSchema, tables, objects }
       })
     } catch (error) {
@@ -1045,6 +1214,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         return driver.query(sql, { rowLimit, signal: context.signal })
       })
       const normalized = normalizeResult(result, Date.now() - started, { limit: rowLimit })
+      if (/\b(?:CREATE|ALTER|DROP|RENAME|ATTACH|DETACH)\b/i.test(sql)) {
+        dropTableCache(meta.id)
+      }
       await recordHistory(store, meta, sql, { ok: true, durationMs: normalized.durationMs })
       return { ok: true, result: normalized }
     } catch (error) {
@@ -1067,18 +1239,55 @@ export default function activate(orca: OrcaWorkerApi): void {
       const rowLimit = Math.max(1, Math.min(1000, Math.floor(limit ?? 50)))
       const rowOffset = Math.max(0, Math.floor(offset ?? 0))
       const result = await pool.run(config, async (driver) => {
-        const tables = await tablesFor(meta, driver, schema)
-        let info = tables.find((item) => item.name === table)
-        if (config.engine === 'ccloud' && (!info || info.columns.length === 0) && driver.describeTable) {
-          try {
-            const columns = await ensureCCloudColumns(meta, driver, schema, table)
-            if (columns?.length) {
-              info = info ? { ...info, columns } : { schema, name: table, kind: 'table', columns }
+        if (config.engine === 'ccloud') {
+          // Never spawn a wasted SHOW FULL TABLES on cold db.table for CCloud (listTables returns columns: []).
+          let columns = cachedColumnsFor(meta.id, schema, table)
+          const needsColumnWhitelist = Boolean(sort?.length || filters?.length)
+          if (!columns?.length && driver.describeTable) {
+            if (needsColumnWhitelist) {
+              try {
+                columns = await ensureCCloudColumns(meta, driver, schema, table)
+              } catch { /* fall through */ }
+              const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, {
+                ...(sort ? { sort } : {}),
+                ...(filters ? { filters } : {}),
+                columns: columns?.map((column) => column.name) ?? []
+              })
+              assertReadOnlyStatement(sql, Boolean(config.readOnly), dialect)
+              return {
+                raw: await driver.query(sql, { rowLimit, signal: context.signal }),
+                types: columns?.map((column) => column.type),
+                columns
+              }
             }
-          } catch {
-            // Metadata unavailable for this table; data still loads via SELECT *.
+            // No sort/filters: run DESCRIBE and SELECT * in parallel so cold table open takes ~1 RTT instead of 2!
+            const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, { columns: [] })
+            assertReadOnlyStatement(sql, Boolean(config.readOnly), dialect)
+            const [described, raw] = await Promise.all([
+              ensureCCloudColumns(meta, driver, schema, table).catch(() => undefined),
+              driver.query(sql, { rowLimit, signal: context.signal })
+            ])
+            columns = described
+            return {
+              raw,
+              types: columns?.map((column) => column.type),
+              columns
+            }
+          }
+          const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, {
+            ...(sort ? { sort } : {}),
+            ...(filters ? { filters } : {}),
+            columns: columns?.map((column) => column.name) ?? []
+          })
+          assertReadOnlyStatement(sql, Boolean(config.readOnly), dialect)
+          return {
+            raw: await driver.query(sql, { rowLimit, signal: context.signal }),
+            types: columns?.map((column) => column.type),
+            columns
           }
         }
+        const tables = await tablesFor(meta, driver, schema)
+        const info = tables.find((item) => item.name === table)
         const sql = driver.tableSelectSql(schema, table, rowLimit + 1, rowOffset, {
           ...(sort ? { sort } : {}),
           ...(filters ? { filters } : {}),
@@ -1106,28 +1315,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('db.ddl', async (rawInput): Promise<DdlResponse> => {
-    const { connectionId, schema, table } = rawInput
+    const { connectionId, schema, table, refresh } = rawInput
     let secret: string | undefined
     await migration
     try {
       const resolved = await resolveConfig(store, connectionId)
       secret = resolved.password
-      return await pool.run(resolved.config, async (driver) => ({ ok: true, ddl: await driver.ddl(schema, table) }))
+      if (!refresh) {
+        const hit = ddlCache.get(tableItemCacheKey(resolved.meta.id, schema, table))
+        if (hit && isFresh(hit.at)) return { ok: true, ddl: hit.ddl }
+      }
+      return await pool.run(resolved.config, async (driver) => ({
+        ok: true,
+        ddl: await ddlFor(resolved.meta, driver, schema, table, Boolean(refresh))
+      }))
     } catch (error) {
       return { ok: false, error: sanitizeErrorMessage(error, secret ? [secret] : []) }
     }
   })
 
   orca.panels.handle('db.tableMeta', async (rawInput): Promise<TableDetailsResponse> => {
-    const { connectionId, schema, table } = rawInput
+    const { connectionId, schema, table, refresh } = rawInput
     let secret: string | undefined
     await migration
     try {
       const resolved = await resolveConfig(store, connectionId)
       secret = resolved.password
+      if (!refresh) {
+        const hit = tableDetailsCache.get(tableItemCacheKey(resolved.meta.id, schema, table))
+        if (hit && isFresh(hit.at)) return { ok: true, details: hit.details }
+      }
       return await pool.run(resolved.config, async (driver) => ({
         ok: true,
-        details: await detailsFor(resolved.meta, driver, schema, table)
+        details: await detailsFor(resolved.meta, driver, schema, table, Boolean(refresh))
       }))
     } catch (error) {
       return { ok: false, error: sanitizeErrorMessage(error, secret ? [secret] : []) }
@@ -1361,7 +1581,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...(item.psdcloudId ? { psdcloudId: item.psdcloudId } : {}),
           sql,
           dialect: isPg ? 'postgres' : 'ccloud',
-          signal: context.signal
+          signal: context.signal,
+          priority: 'low'
         })
         const dbTables = res.rows.map((row) => String(row[0] ?? '').trim().toLowerCase()).filter(Boolean)
         const matchedTables = dbTables.filter((t) => repoTableSet.has(t))
@@ -1397,7 +1618,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         env: top.env,
         at: Date.now()
       })
-      cachedState = null
+      workspaceStateCache.clear()
     }
     return { ok: true, matches, probed: poolCandidates.length, repoTables }
   })
@@ -1433,17 +1654,129 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  const stateForWorkspace = async (workspaceId?: string): Promise<WorkspaceStateResponse> => {
-    if (cachedState && cachedState.workspaceId === workspaceId && Date.now() - cachedState.at < 3000) {
-      return cachedState.state
+  const stateForWorkspace = async (workspaceId?: string, refresh = false): Promise<WorkspaceStateResponse> => {
+    const cacheKey = workspaceId ?? '__focused__'
+    if (!refresh) {
+      const hit = workspaceStateCache.get(cacheKey)
+      if (hit && isFresh(hit.at, WORKSPACE_STATE_CACHE_TTL)) {
+        return hit.state
+      }
     }
     const state = await computeWorkspaceState(workspaceId)
-    cachedState = { at: Date.now(), workspaceId, state }
+    workspaceStateCache.set(cacheKey, { at: Date.now(), state })
+    if (workspaceStateCache.size > MAX_UI_SNAPSHOTS) {
+      const oldest = [...workspaceStateCache.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+      if (oldest) workspaceStateCache.delete(oldest[0])
+    }
     return state
   }
 
   orca.panels.handle('db.workspace.state', async (input): Promise<WorkspaceStateResponse> => {
-    return stateForWorkspace(workspaceIdFromInput(input))
+    return stateForWorkspace(workspaceIdFromInput(input), refreshFlagFromInput(input))
+  })
+
+  // Zero-query instant hydration for panel/editor mount & tab/page switch round-trips.
+  // Reads ONLY worker memory caches + plugin storage — never runs CCloud CLI or DB queries!
+  orca.panels.handle('db.session.hydrate', async (input): Promise<SessionHydrateResponse> => {
+    await migration
+    const workspaceId = await resolveWorkspaceId(orca, input)
+    const [connections, globalActiveId, rowLimit, pinnedRaw, history, workspaceActiveConnectionId, workbenchFile] = await Promise.all([
+      store.list(),
+      store.activeId(),
+      store.rowLimit(),
+      orca.storage.get(PINNED_DATABASES_KEY),
+      store.history(),
+      workspaceId && workspaceId !== 'default' ? store.workspaceActiveId(workspaceId) : Promise.resolve(null),
+      scopedStorage(orca.storage, workspaceId).get(WORKBENCH_KEY)
+    ])
+    const validIds = new Set(connections.map((c) => c.id))
+    const pinnedDatabases = Array.isArray(pinnedRaw)
+      ? pinnedRaw.filter((item): item is string => typeof item === 'string')
+      : []
+
+    const schemasByConn: Record<string, CachedSchemaSnapshot> = {}
+    for (const conn of connections) {
+      const listHit = schemasListCache.get(conn.id)
+      if (!listHit || !isFresh(listHit.at)) continue
+      const activeSchema = listHit.activeSchema || listHit.schemas[0] || ''
+      const tablesHit = activeSchema ? tableCache.get(tableCacheKey(conn.id, activeSchema)) : undefined
+      if (!tablesHit || !isFresh(tablesHit.at)) continue
+      const objHit = schemaObjectsCache.get(`${conn.id}:${activeSchema}`)
+      schemasByConn[conn.id] = {
+        schemas: [...listHit.schemas],
+        activeSchema,
+        tables: tablesHit.tables.slice(0, 1000),
+        objects: (objHit && isFresh(objHit.at)) ? objHit.objects : emptyObjects(),
+        at: Math.min(listHit.at, tablesHit.at)
+      }
+    }
+
+    const tableDetails: Record<string, TableDetails> = {}
+    for (const [key, entry] of tableDetailsCache.entries()) {
+      if (!isFresh(entry.at)) continue
+      const connId = key.split(':')[0] ?? ''
+      if (!validIds.has(connId)) continue
+      tableDetails[key] = entry.details
+    }
+
+    const rawUi = workspaceUiSnapshots.get(workspaceId) ?? null
+    const ui: WorkspaceUiSnapshot | null = rawUi
+      ? {
+          ...rawUi,
+          ...(rawUi.activeId && !validIds.has(rawUi.activeId) ? { activeId: null } : {}),
+          ...(rawUi.selectedTable?.connectionId && !validIds.has(rawUi.selectedTable.connectionId) ? { selectedTable: null } : {}),
+          ...(rawUi.ddlDialog?.connectionId && !validIds.has(rawUi.ddlDialog.connectionId) ? { ddlDialog: null } : {})
+        }
+      : null
+
+    const cachedWsState = workspaceStateCache.get(workspaceId)
+    const wsState = cachedWsState && isFresh(cachedWsState.at, WORKSPACE_STATE_CACHE_TTL) ? cachedWsState.state : undefined
+    // Respect explicit cleared selection (null) after deleting the active connection; never auto-fallback to connections[0].
+    const effectiveActiveId = (ui?.activeId !== undefined)
+      ? (ui.activeId && validIds.has(ui.activeId) ? ui.activeId : null)
+      : (workspaceActiveConnectionId && validIds.has(workspaceActiveConnectionId))
+        ? workspaceActiveConnectionId
+        : (globalActiveId && validIds.has(globalActiveId) ? globalActiveId : null)
+
+    return {
+      workspaceId,
+      ...(wsState?.branch ? { branch: wsState.branch } : {}),
+      ...(wsState?.displayName ? { displayName: wsState.displayName } : {}),
+      connections,
+      activeId: effectiveActiveId,
+      workspaceActiveConnectionId: workspaceActiveConnectionId && validIds.has(workspaceActiveConnectionId) ? workspaceActiveConnectionId : null,
+      rowLimit,
+      pinnedDatabases,
+      history,
+      schemasByConn,
+      tableDetails,
+      ui,
+      workbenchFile: workbenchFile ?? null,
+      ...(wsState?.ccloudConfig ? { ccloudConfig: wsState.ccloudConfig } : {}),
+      ...(wsState?.ccloudProjects ? { ccloudProjects: wsState.ccloudProjects } : {}),
+      hydrated: Boolean(ui || Object.keys(schemasByConn).length > 0)
+    }
+  })
+
+  // Saves live UI state (open tabs, results, SQL draft, expanded nodes, DDL dialog) into worker memory.
+  orca.panels.handle('db.session.save', async (input: SessionSaveInput) => {
+    const workspaceId = await resolveWorkspaceId(orca, input)
+    const patch = input?.patch && typeof input.patch === 'object' ? input.patch : {}
+    const existing = workspaceUiSnapshots.get(workspaceId)
+    const next: WorkspaceUiSnapshot = {
+      version: 1,
+      workspaceId,
+      ...(existing ?? {}),
+      ...patch,
+      updatedAt: Date.now()
+    }
+    workspaceUiSnapshots.delete(workspaceId)
+    workspaceUiSnapshots.set(workspaceId, next)
+    if (workspaceUiSnapshots.size > MAX_UI_SNAPSHOTS) {
+      const oldestKey = workspaceUiSnapshots.keys().next().value
+      if (oldestKey) workspaceUiSnapshots.delete(oldestKey)
+    }
+    return { ok: true as const }
   })
 
   // Deduplicated & debounced workspace event listener: terminal open/close/rename in the SAME workspace
@@ -1457,12 +1790,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!seenInitialContext) {
       seenInitialContext = true
       lastWorkspaceKey = key
-      cachedState = null
       return
     }
     if (!id || key === lastWorkspaceKey) return
     lastWorkspaceKey = key
-    cachedState = null
+    workspaceStateCache.delete('__focused__')
     if (workspaceChangeTimer) clearTimeout(workspaceChangeTimer)
     const payload = {
       workspaceId: id,
@@ -1475,13 +1807,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, 80)
     if (typeof workspaceChangeTimer.unref === 'function') workspaceChangeTimer.unref()
   })
-  orca.events.on('workspace.created', () => { cachedState = null })
-  orca.events.on('workspace.removed', () => { cachedState = null })
+  orca.events.on('workspace.created', () => { workspaceStateCache.clear() })
+  orca.events.on('workspace.removed', () => { workspaceStateCache.clear() })
 
   // Explicit write-to-disk user action only; runs `ccloud-cli config init` inside a validated local project.
   orca.panels.handle('db.ccloud.init', async (input): Promise<CCloudConfigResponse> => {
     await migration
-    cachedState = null
+    workspaceStateCache.clear()
     const resolved = await resolveOpenedProject(orca, input)
     if (resolved.error) {
       return { path: '', name: '', resources: [], envs: [], error: resolved.error }

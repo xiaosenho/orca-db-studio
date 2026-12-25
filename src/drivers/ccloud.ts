@@ -11,7 +11,7 @@ import type {
 import { QueryError, quoteIdent } from '../query'
 import { buildTableSelectSql, sqlString } from '../sqlgen'
 import type { RawQueryResult } from '../query'
-import type { DatabaseDriver, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
+import type { DatabaseDriver, DdlDriverOptions, DriverConfig, QueryDriverOptions, TableQueryOptions } from './types'
 
 const SYSTEM_SCHEMAS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys', 'pg_catalog'])
 
@@ -261,10 +261,13 @@ export class CCloudDriver implements DatabaseDriver {
     }
   }
 
-  async ddl(schema: string, table: string): Promise<string> {
+  async ddl(schema: string, table: string, options?: DdlDriverOptions): Promise<string> {
     if (this.isPostgres()) {
       const pgSchema = schema || this.currentSchema || 'public'
-      const columns = await this.describeColumns(pgSchema, table)
+      const columns = options?.columns?.length ? options.columns : await this.describeColumns(pgSchema, table)
+      if (!options?.columns?.length && columns.length > 0) {
+        options?.onDiscovered?.({ columns })
+      }
       if (columns.length === 0) return `-- DDL not available for ${table}`
       const lines = columns.map((column) => {
         const parts = [`  ${quoteIdent(column.name, 'postgres')} ${column.type}`]
@@ -285,16 +288,29 @@ export class CCloudDriver implements DatabaseDriver {
     } catch {
       ddl = ''
     }
+    // Only fall back to DESCRIBE + SHOW INDEX when SHOW CREATE TABLE is actually truncated/incomplete or fails.
     if (!isDdlTruncated(ddl)) {
       return ddl
     }
-    // CCloud CLI truncates wide SHOW CREATE TABLE cells (~65 chars); reconstruct full DDL via DESCRIBE + SHOW INDEX.
+    // Reconstruct full DDL via DESCRIBE + SHOW INDEX: reuse any pre-cached metadata and run missing ones in parallel.
     try {
-      const columns = await this.describeColumns('', table)
+      const hasCachedColumns = Boolean(options?.columns?.length)
+      const hasCachedDetails = Boolean(options?.details)
+      const [columns, details] = await Promise.all([
+        hasCachedColumns ? Promise.resolve(options!.columns!) : this.describeColumns('', table),
+        hasCachedDetails
+          ? Promise.resolve(options!.details!)
+          : this.tableDetails('', table).catch(() => ({
+              indexes: [], foreignKeys: [], triggers: [], partitions: []
+            }))
+      ])
       if (columns.length > 0) {
-        const details = await this.tableDetails('', table).catch(() => ({
-          indexes: [], foreignKeys: [], triggers: [], partitions: []
-        }))
+        if (!hasCachedColumns || !hasCachedDetails) {
+          options?.onDiscovered?.({
+            ...(!hasCachedColumns ? { columns } : {}),
+            ...(!hasCachedDetails ? { details } : {})
+          })
+        }
         const lines = columns.map((column) => {
           const parts = [`  ${quoteIdent(column.name, 'mysql')} ${column.type || 'text'}`]
           if (!column.nullable) parts.push('NOT NULL')

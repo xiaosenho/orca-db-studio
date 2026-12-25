@@ -22976,6 +22976,8 @@ var persist = null;
 var pendingWorkbench = null;
 var pendingWorkbenchWorkspaceId = "";
 var saveTimer = 0;
+var sessionSaveTimer = 0;
+var pendingSessionWorkspaceId = "";
 var confirmAction = null;
 var uiReady = false;
 var frameWorkspaceId = "";
@@ -22983,6 +22985,7 @@ var lastIntentId = "";
 var workspaceSwitchTimer = 0;
 var workspaceLoadToken = 0;
 var schemaLoadTokens = /* @__PURE__ */ new Map();
+var inFlightSchemaLoads = /* @__PURE__ */ new Map();
 var queuedIntents = [];
 function emptySchemaState() {
   return { schemas: [], activeSchema: "", tables: [], objects: { ...EMPTY_OBJECTS }, loading: false };
@@ -23138,6 +23141,101 @@ function workbenchFile() {
 }
 function persistNow() {
   if (persist) persist(workbenchFile());
+  scheduleSessionSave();
+}
+function serializeTabsForSession() {
+  return state.tabs.map((tab) => {
+    const base2 = {
+      id: tab.id,
+      kind: tab.kind,
+      title: tab.title,
+      connectionId: tab.connectionId,
+      result: tab.result,
+      error: tab.error,
+      sort: tab.sort,
+      filters: tab.filters,
+      selected: tab.selected
+    };
+    if (tab.kind === "query") {
+      return {
+        ...base2,
+        sql: tab.sql,
+        schema: tab.schema,
+        schemas: tab.schemas,
+        tables: tab.tables,
+        rawResult: tab.rawResult
+      };
+    }
+    return {
+      ...base2,
+      schema: tab.schema,
+      table: tab.table,
+      columns: tab.columns,
+      offset: tab.offset,
+      offsetStack: tab.offsetStack,
+      pageSize: tab.pageSize
+    };
+  });
+}
+function buildSessionPatch() {
+  if (IS_NAVIGATOR) {
+    return {
+      activeId: state.activeId,
+      expanded: [...state.expanded],
+      search: state.search,
+      selectedTable: state.selectedTable
+    };
+  }
+  const ddlDialog = state.dialog?.kind === "ddl" && !state.dialog.loading ? {
+    schema: state.dialog.schema,
+    table: state.dialog.table,
+    text: state.dialog.text,
+    connectionId: state.dialog.connectionId
+  } : null;
+  return {
+    activeId: state.activeId,
+    tabs: serializeTabsForSession(),
+    activeTabId: state.activeTabId,
+    rowLimit: state.rowLimit,
+    selectedTable: state.selectedTable,
+    sidebarCollapsed: state.sidebarCollapsed,
+    splitSidebar: state.splitSidebar,
+    splitPane: state.splitPane,
+    ddlDialog
+  };
+}
+function scheduleSessionSave() {
+  if (!uiReady) return;
+  pendingSessionWorkspaceId = frameWorkspaceId;
+  if (sessionSaveTimer) window.clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = window.setTimeout(() => {
+    sessionSaveTimer = 0;
+    const ws = pendingSessionWorkspaceId || frameWorkspaceId;
+    pendingSessionWorkspaceId = "";
+    void request("db.session.save", {
+      ...ws ? { workspaceId: ws } : {},
+      surface: IS_NAVIGATOR ? "navigator" : "workbench",
+      patch: buildSessionPatch()
+    }).catch(() => {
+    });
+  }, 150);
+}
+async function flushSessionSave(workspaceIdOverride) {
+  if (sessionSaveTimer) {
+    window.clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = 0;
+  }
+  if (!uiReady) return;
+  const ws = workspaceIdOverride || pendingSessionWorkspaceId || frameWorkspaceId;
+  pendingSessionWorkspaceId = "";
+  try {
+    await request("db.session.save", {
+      ...ws ? { workspaceId: ws } : {},
+      surface: IS_NAVIGATOR ? "navigator" : "workbench",
+      patch: buildSessionPatch()
+    });
+  } catch {
+  }
 }
 async function flushWorkbenchSave(workspaceIdOverride) {
   if (saveTimer) {
@@ -23156,6 +23254,87 @@ async function flushWorkbenchSave(workspaceIdOverride) {
       ...targetWs ? { workspaceId: targetWs } : {}
     });
   } catch {
+  }
+}
+function applyHydratedSchemasAndDetails(hydrated) {
+  const nextSchemas = {};
+  for (const [connId, snap] of Object.entries(hydrated.schemasByConn ?? {})) {
+    nextSchemas[connId] = {
+      schemas: [...snap.schemas],
+      activeSchema: snap.activeSchema,
+      tables: [...snap.tables],
+      objects: snap.objects ? { ...snap.objects } : { ...EMPTY_OBJECTS },
+      loading: false
+    };
+  }
+  state.schemasByConn = nextSchemas;
+  state.tableDetails = { ...hydrated.tableDetails ?? {} };
+  state.tableDetailsErrors = {};
+}
+function applyCachedTabs(cachedTabs, activeTabId) {
+  for (const handle of editors.values()) handle.destroy();
+  editors.clear();
+  state.tabs = cachedTabs.map((saved) => {
+    const connId = saved.connectionId ?? state.activeId;
+    const connSchema = schemaStateFor(connId);
+    const base2 = {
+      id: saved.id,
+      title: saved.title,
+      connectionId: connId,
+      result: saved.result ?? null,
+      error: saved.error ?? null,
+      sort: saved.sort ?? [],
+      filters: saved.filters ?? {},
+      running: false,
+      loadId: 0,
+      selected: saved.selected ?? null
+    };
+    if (saved.kind === "query") {
+      const schema2 = saved.schema ?? connSchema.activeSchema ?? "";
+      const schemas = saved.schemas?.length ? [...saved.schemas] : [...connSchema.schemas];
+      const tables = saved.tables?.length ? [...saved.tables] : schema2 && schema2 === connSchema.activeSchema ? [...connSchema.tables] : [];
+      return {
+        ...base2,
+        kind: "query",
+        sql: saved.sql ?? "SELECT 1;",
+        schema: schema2,
+        schemas,
+        tables,
+        rawResult: saved.rawResult ?? saved.result ?? null
+      };
+    }
+    const schema = saved.schema ?? "";
+    const table = saved.table ?? "";
+    const info = connSchema.tables.find((item) => item.schema === schema && item.name === table);
+    return {
+      ...base2,
+      kind: "table",
+      schema,
+      table,
+      columns: saved.columns?.length ? [...saved.columns] : info?.columns ?? [],
+      offset: saved.offset ?? 0,
+      offsetStack: saved.offsetStack ? [...saved.offsetStack] : [],
+      pageSize: saved.pageSize ?? 100,
+      drafts: /* @__PURE__ */ new Map(),
+      deleted: /* @__PURE__ */ new Set(),
+      nextTemp: 1
+    };
+  });
+  state.activeTabId = activeTabId && state.tabs.some((tab) => tab.id === activeTabId) ? activeTabId : state.tabs[0]?.id ?? null;
+}
+function ensureDefaultExpandedForConnection(connectionId) {
+  if (!connectionId) return;
+  const conn = state.connections.find((c) => c.id === connectionId);
+  const connSchema = state.schemasByConn[connectionId];
+  if (!conn) return;
+  state.expanded.add(`g:${conn.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
+  state.expanded.add(`c:${conn.id}`);
+  if (connSchema?.activeSchema) {
+    state.expanded.add(`s:${conn.id}:${connSchema.activeSchema}`);
+    const tableCount = connSchema.tables.filter((table) => table.kind === "table").length;
+    const viewCount = connSchema.tables.filter((table) => table.kind === "view").length;
+    if (tableCount <= 50) state.expanded.add(`dc:${conn.id}:${connSchema.activeSchema}:tables`);
+    if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${conn.id}:${connSchema.activeSchema}:views`);
   }
 }
 async function readWorkspaceId() {
@@ -23177,26 +23356,43 @@ function scheduleWorkspaceSwitch(nextId) {
 async function switchWorkspace(nextId) {
   if (!nextId || nextId === frameWorkspaceId) return;
   const prevWorkspaceId = frameWorkspaceId;
-  if (!IS_NAVIGATOR && uiReady) {
-    await flushWorkbenchSave(prevWorkspaceId);
+  if (uiReady) {
+    await flushSessionSave(prevWorkspaceId);
+    if (!IS_NAVIGATOR) await flushWorkbenchSave(prevWorkspaceId);
   }
   frameWorkspaceId = nextId;
   const token = ++workspaceLoadToken;
   const scope = { workspaceId: nextId };
   try {
-    const snapshot = await request("db.workspace.state", scope);
+    const hydrated = await request("db.session.hydrate", {
+      workspaceId: nextId,
+      surface: IS_NAVIGATOR ? "navigator" : "workbench"
+    });
     if (token !== workspaceLoadToken) return;
-    state.connections = snapshot.connections;
-    const targetConn = snapshot.workspaceActiveConnectionId && snapshot.connections.some((c) => c.id === snapshot.workspaceActiveConnectionId) ? snapshot.workspaceActiveConnectionId : snapshot.activeId;
-    const connectionChanged = targetConn !== state.activeId;
-    state.activeId = targetConn;
-    await loadPinnedDatabases();
-    if (token !== workspaceLoadToken) return;
-    if (uiReady && state.activeId && (connectionChanged || !state.schemasByConn[state.activeId]?.schemas.length)) {
+    state.connections = hydrated.connections;
+    state.rowLimit = hydrated.rowLimit;
+    state.pinnedDatabases = new Set(hydrated.pinnedDatabases);
+    state.history = hydrated.history;
+    state.activeId = hydrated.activeId;
+    applyHydratedSchemasAndDetails(hydrated);
+    if (hydrated.ui?.expanded) {
+      state.expanded = new Set(hydrated.ui.expanded);
+    } else {
+      ensureDefaultExpandedForConnection(state.activeId);
+    }
+    if (hydrated.ui?.search !== void 0) {
+      state.search = hydrated.ui.search;
+      const searchEl = document.getElementById("tree-search");
+      if (searchEl) searchEl.value = state.search;
+    }
+    state.selectedTable = hydrated.ui?.selectedTable ?? null;
+    if (uiReady && state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
       void loadSchemaForConnection(state.activeId);
     }
     const dialog = state.dialog;
     if (dialog?.kind === "connection" && dialog.draft.engine === "ccloud") {
+      const snapshot = await request("db.workspace.state", scope);
+      if (token !== workspaceLoadToken || state.dialog !== dialog) return;
       dialog.ccloudProjects = snapshot.ccloudProjects;
       if (!dialog.userPickedProject) {
         const defaultId = defaultCCloudProjectId(nextId, snapshot.ccloudProjects);
@@ -23215,22 +23411,25 @@ async function switchWorkspace(nextId) {
         }
       }
     }
-    if (!IS_NAVIGATOR && uiReady && persist) {
-      try {
-        const answer = await request("db.workbench.load", scope);
-        if (token !== workspaceLoadToken) return;
-        applyWorkbenchFile(answer.file ? normalizeWorkbench(answer.file) : emptyFile());
+    if (!IS_NAVIGATOR && uiReady) {
+      if (hydrated.ui?.tabs && hydrated.ui.tabs.length > 0) {
+        applyCachedTabs(hydrated.ui.tabs, hydrated.ui.activeTabId);
+        if (hydrated.ui.ddlDialog) {
+          state.dialog = { kind: "ddl", ...hydrated.ui.ddlDialog, loading: false };
+        } else if (state.dialog?.kind === "ddl") {
+          state.dialog = null;
+        }
+      } else {
+        applyWorkbenchFile(hydrated.workbenchFile ? normalizeWorkbench(hydrated.workbenchFile) : emptyFile());
         if (state.tabs.length === 0) newQuery();
         else {
           for (const tab of state.tabs) {
-            if (tab.kind === "table") void loadTable(tab, tab.offset);
-            else if (tab.connectionId) void loadQueryTabContext(tab, tab.schema || void 0);
+            if (tab.kind === "table" && !tab.result) void loadTable(tab, tab.offset);
+            else if (tab.kind === "query" && tab.connectionId && !tab.tables.length) {
+              void loadQueryTabContext(tab, tab.schema || void 0);
+            }
           }
         }
-      } catch {
-        if (token !== workspaceLoadToken) return;
-        applyWorkbenchFile(emptyFile());
-        newQuery();
       }
     }
     renderAll();
@@ -23244,27 +23443,48 @@ async function boot() {
   state.editorMode = Boolean(orca.document);
   if (!IS_NAVIGATOR && window.innerWidth < 620) state.sidebarCollapsed = true;
   applyLayout();
-  state.busy = true;
-  state.bootLoading = "\u6B63\u5728\u521D\u59CB\u5316\u5DE5\u4F5C\u53F0\u2026";
-  renderAll();
+  frameWorkspaceId = await readWorkspaceId();
   orca.on("theme", () => {
     void syncOrcaTypography();
     q("app").dataset.theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
     renderAll();
   });
-  orca.plugin.on("db.changed", ({ connections, activeId }) => {
+  orca.plugin.on("db.changed", ({ connections, activeId, reason }) => {
+    const prevActive = state.activeId;
     state.connections = connections;
-    const activeChanged = activeId !== state.activeId;
+    const activeChanged = activeId !== prevActive;
     state.activeId = activeId;
     const ids = new Set(connections.map((c) => c.id));
     for (const key of Object.keys(state.schemasByConn)) {
       if (!ids.has(key)) delete state.schemasByConn[key];
+    }
+    for (const key of Object.keys(state.tableDetails)) {
+      const connId = key.split(":")[0] ?? "";
+      if (connId && !ids.has(connId)) delete state.tableDetails[key];
+    }
+    if (state.selectedTable?.connectionId && !ids.has(state.selectedTable.connectionId)) {
+      state.selectedTable = null;
+    }
+    if (reason !== "delete" && activeId) {
+      for (const tab of state.tabs) {
+        if (tab.kind === "query" && !tab.connectionId) {
+          tab.connectionId = activeId;
+        }
+      }
+    }
+    if (reason === "delete") {
+      if (uiReady) {
+        renderAll();
+        scheduleSessionSave();
+      }
+      return;
     }
     if (uiReady && activeId && (activeChanged || !state.schemasByConn[activeId]?.schemas.length)) {
       void loadSchemaForConnection(activeId);
     } else if (uiReady) {
       renderAll();
     }
+    if (uiReady) scheduleSessionSave();
   });
   orca.plugin.on("db.pinnedDatabases", ({ keys }) => {
     state.pinnedDatabases = new Set(keys);
@@ -23272,12 +23492,12 @@ async function boot() {
   });
   orca.plugin.on("db.workspaceChanged", (event) => {
     const nextId = event.workspaceId ?? "";
-    if (nextId) scheduleWorkspaceSwitch(nextId);
+    if (nextId && nextId !== frameWorkspaceId) scheduleWorkspaceSwitch(nextId);
   });
   try {
     orca.on("workspace.changed", (payload) => {
       const nextId = payload?.context?.workspaceId ?? "";
-      if (nextId) scheduleWorkspaceSwitch(nextId);
+      if (nextId && nextId !== frameWorkspaceId) scheduleWorkspaceSwitch(nextId);
     });
   } catch {
   }
@@ -23293,45 +23513,57 @@ async function boot() {
     void applyOpenIntent(intent);
     void request("db.ackOpenIntent", { id: intent.id, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
   });
-  frameWorkspaceId = await readWorkspaceId();
+  const hydrated = await request("db.session.hydrate", {
+    ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {},
+    surface: IS_NAVIGATOR ? "navigator" : "workbench"
+  });
+  if (!frameWorkspaceId && hydrated.workspaceId) frameWorkspaceId = hydrated.workspaceId;
+  state.connections = hydrated.connections;
+  state.activeId = hydrated.activeId;
+  state.rowLimit = hydrated.rowLimit;
+  state.pinnedDatabases = new Set(hydrated.pinnedDatabases);
+  state.history = hydrated.history;
+  applyHydratedSchemasAndDetails(hydrated);
+  if (hydrated.ui?.expanded) {
+    state.expanded = new Set(hydrated.ui.expanded);
+  } else {
+    for (const conn of state.connections) {
+      state.expanded.add(`g:${conn.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
+    }
+    ensureDefaultExpandedForConnection(state.activeId);
+  }
+  if (hydrated.ui?.search !== void 0) {
+    state.search = hydrated.ui.search;
+    const searchEl = document.getElementById("tree-search");
+    if (searchEl) searchEl.value = state.search;
+  }
+  state.selectedTable = hydrated.ui?.selectedTable ?? null;
+  if (!IS_NAVIGATOR && hydrated.ui) {
+    if (typeof hydrated.ui.sidebarCollapsed === "boolean") state.sidebarCollapsed = hydrated.ui.sidebarCollapsed;
+    if (typeof hydrated.ui.splitSidebar === "number") state.splitSidebar = hydrated.ui.splitSidebar;
+    if (typeof hydrated.ui.splitPane === "number") state.splitPane = hydrated.ui.splitPane;
+    applyLayout();
+  }
+  window.addEventListener("pagehide", () => {
+    void flushSessionSave();
+    void flushWorkbenchSave();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      void flushSessionSave();
+      void flushWorkbenchSave();
+    }
+  });
   if (IS_NAVIGATOR) {
     state.bootLoading = null;
-    await loadPinnedDatabases();
-    await loadConnections();
+    state.busy = false;
     uiReady = true;
     renderAll();
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId);
+    }
     return;
   }
-  let bootIntent = null;
-  try {
-    bootIntent = await request("db.takeOpenIntent", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
-  } catch {
-  }
-  if (bootIntent) {
-    state.bootLoading = intentLoadingLabel(bootIntent);
-    renderPane();
-  }
-  await loadPinnedDatabases();
-  await loadConnections();
-  const editorDocument = orca.document ?? null;
-  await loadHistory();
-  let savedFile = null;
-  try {
-    const answer = await request("db.workbench.load", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
-    if (answer.file) savedFile = normalizeWorkbench(answer.file);
-  } catch {
-  }
-  if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === "function") {
-    try {
-      const document2 = await editorDocument.get();
-      if (document2.content.kind === "text") {
-        const parsed = safeParse(document2.content.text);
-        if (parsed.tabs.length > 0) savedFile = parsed;
-      }
-    } catch {
-    }
-  }
-  const initialFile = savedFile ?? emptyFile();
   persist = (value) => {
     pendingWorkbench = value;
     pendingWorkbenchWorkspaceId = frameWorkspaceId;
@@ -23351,33 +23583,58 @@ async function boot() {
       }
     }, 250);
   };
-  applyWorkbenchFile(initialFile);
-  for (const tab of state.tabs) {
-    if (tab.kind === "table") void loadTable(tab, tab.offset);
-    else if (tab.connectionId) {
-      const connSchema = schemaStateFor(tab.connectionId);
-      if (!tab.tables?.length || tab.schema !== connSchema.activeSchema) {
-        void loadQueryTabContext(tab, tab.schema || connSchema.activeSchema || void 0);
+  let bootIntent = null;
+  try {
+    bootIntent = await request("db.takeOpenIntent", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
+  } catch {
+  }
+  const hasLiveTabs = Boolean(hydrated.ui?.tabs && hydrated.ui.tabs.length > 0);
+  if (hasLiveTabs) {
+    applyCachedTabs(hydrated.ui.tabs, hydrated.ui.activeTabId);
+    if (hydrated.ui.ddlDialog && !bootIntent) {
+      state.dialog = { kind: "ddl", ...hydrated.ui.ddlDialog, loading: false };
+    }
+  } else {
+    const editorDocument = orca.document ?? null;
+    let savedFile = hydrated.workbenchFile ? normalizeWorkbench(hydrated.workbenchFile) : null;
+    if ((!savedFile || savedFile.tabs.length === 0) && editorDocument && typeof editorDocument.get === "function") {
+      try {
+        const document2 = await editorDocument.get();
+        if (document2.content.kind === "text") {
+          const parsed = safeParse(document2.content.text);
+          if (parsed.tabs.length > 0) savedFile = parsed;
+        }
+      } catch {
+      }
+    }
+    applyWorkbenchFile(savedFile ?? emptyFile());
+    if (state.activeId && !state.schemasByConn[state.activeId]?.schemas.length) {
+      void loadSchemaForConnection(state.activeId);
+    }
+    for (const tab of state.tabs) {
+      if (tab.kind === "table" && !tab.result) void loadTable(tab, tab.offset);
+      else if (tab.kind === "query" && tab.connectionId) {
+        const connSchema = schemaStateFor(tab.connectionId);
+        if (!tab.tables?.length && connSchema.tables.length && (!tab.schema || tab.schema === connSchema.activeSchema)) {
+          tab.tables = [...connSchema.tables];
+          tab.schemas = [...connSchema.schemas];
+        } else if (!tab.tables?.length) {
+          void loadQueryTabContext(tab, tab.schema || connSchema.activeSchema || void 0);
+        }
       }
     }
   }
-  window.addEventListener("pagehide", () => {
-    void flushWorkbenchSave();
-  });
   uiReady = true;
-  try {
-    const pending = bootIntent ?? await request("db.takeOpenIntent", frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0);
-    if (pending) await applyOpenIntent(pending);
-  } catch {
-  }
+  state.bootLoading = null;
+  state.busy = false;
+  if (bootIntent) await applyOpenIntent(bootIntent);
   for (const intent of queuedIntents.splice(0)) {
     await applyOpenIntent(intent);
     void request("db.ackOpenIntent", { id: intent.id, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
   }
-  state.bootLoading = null;
-  state.busy = false;
   if (state.tabs.length === 0) newQuery();
   renderAll();
+  scheduleSessionSave();
 }
 function openInWorkbench(intent) {
   request("db.openWorkbench", { intent, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} }).then((answer) => {
@@ -23426,10 +23683,10 @@ async function loadIntentTable(tab) {
     if (tab.connectionId && tab.connectionId !== state.activeId) {
       state.activeId = tab.connectionId;
       await request("db.connections.active", { id: tab.connectionId, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
-      await loadConnections();
     }
     const connId = tab.connectionId ?? state.activeId;
-    if (connId) {
+    const conn = state.connections.find((c) => c.id === connId);
+    if (connId && conn?.engine !== "ccloud") {
       const connSchema = schemaStateFor(connId);
       const info = connSchema.tables.find((item) => item.schema === tab.schema && item.name === tab.table);
       if (!info) {
@@ -23447,13 +23704,14 @@ async function loadIntentTable(tab) {
     toast(message(error), "error");
   }
 }
-function openDdlDialog(connectionId, schema, table) {
-  state.dialog = { kind: "ddl", schema, table, text: "", loading: true };
+function openDdlDialog(connectionId, schema, table, refresh = false) {
+  state.dialog = { kind: "ddl", schema, table, connectionId, text: "", loading: true };
   renderDialog();
-  void request("db.ddl", { schema, table, connectionId }).then((answer) => {
+  void request("db.ddl", { schema, table, connectionId, ...refresh ? { refresh: true } : {} }).then((answer) => {
     if (state.dialog?.kind !== "ddl") return;
     state.dialog = answer.ok ? { ...state.dialog, text: answer.ddl, loading: false } : { ...state.dialog, text: answer.error, loading: false };
     renderDialog();
+    scheduleSessionSave();
   }).catch((error) => {
     if (state.dialog?.kind !== "ddl") return;
     state.dialog = { ...state.dialog, text: message(error), loading: false };
@@ -23528,20 +23786,17 @@ function applyWorkbenchFile(file) {
   state.activeTabId = file.activeTabId && state.tabs.some((tab) => tab.id === file.activeTabId) ? file.activeTabId : state.tabs[0]?.id ?? null;
   if (file.rowLimit) state.rowLimit = file.rowLimit;
 }
-async function loadConnections(schema) {
+async function loadConnections(schema, refresh = false) {
   state.busy = true;
   renderToolbar();
   try {
     const list = await request("db.connections.list");
     state.connections = list.connections;
     state.rowLimit = list.rowLimit;
-    const activeId = list.activeId && list.connections.some((item) => item.id === list.activeId) ? list.activeId : list.connections[0]?.id ?? null;
+    const activeId = list.activeId && list.connections.some((item) => item.id === list.activeId) ? list.activeId : null;
     state.activeId = activeId;
-    if (activeId !== list.activeId) {
-      await request("db.connections.active", { id: activeId, ...frameWorkspaceId ? { workspaceId: frameWorkspaceId } : {} });
-    }
     if (activeId) {
-      await loadSchemaForConnection(activeId, schema);
+      await loadSchemaForConnection(activeId, schema, refresh);
     } else {
       state.busy = false;
       renderAll();
@@ -23552,80 +23807,88 @@ async function loadConnections(schema) {
     renderToolbar();
   }
 }
-async function loadSchemaForConnection(connectionId, schema) {
+async function loadSchemaForConnection(connectionId, schema, refresh = false) {
   if (!connectionId) {
     state.busy = false;
     renderAll();
     return;
   }
-  const token = (schemaLoadTokens.get(connectionId) ?? 0) + 1;
-  schemaLoadTokens.set(connectionId, token);
-  const existing = state.schemasByConn[connectionId] ?? emptySchemaState();
-  state.schemasByConn[connectionId] = { ...existing, loading: true, error: void 0 };
-  if (connectionId === state.activeId) {
-    state.busy = true;
-    renderToolbar();
-  }
-  renderSidebar();
-  try {
-    const answer = await request("db.schema", schema === void 0 ? { connectionId } : { connectionId, schema });
-    if (schemaLoadTokens.get(connectionId) !== token) return;
-    if (!answer.ok) {
-      state.schemasByConn[connectionId] = { ...existing, loading: false, error: answer.error };
-      toast(answer.error, "error");
+  const dedupeKey = `${connectionId}:${schema ?? ""}:${refresh ? "1" : "0"}`;
+  const existingFlight = inFlightSchemaLoads.get(dedupeKey);
+  if (existingFlight) return existingFlight;
+  const run = (async () => {
+    const token = (schemaLoadTokens.get(connectionId) ?? 0) + 1;
+    schemaLoadTokens.set(connectionId, token);
+    const existing = state.schemasByConn[connectionId] ?? emptySchemaState();
+    state.schemasByConn[connectionId] = { ...existing, loading: true, error: void 0 };
+    if (connectionId === state.activeId) {
+      state.busy = true;
+      renderToolbar();
+    }
+    renderSidebar();
+    try {
+      const answer = await request("db.schema", {
+        connectionId,
+        ...schema !== void 0 ? { schema } : {},
+        ...refresh ? { refresh: true } : {}
+      });
+      if (schemaLoadTokens.get(connectionId) !== token) return;
+      if (!answer.ok) {
+        state.schemasByConn[connectionId] = { ...existing, loading: false, error: answer.error };
+        toast(answer.error, "error");
+        if (connectionId === state.activeId) state.busy = false;
+        renderAll();
+        return;
+      }
+      state.schemasByConn[connectionId] = {
+        schemas: answer.schemas,
+        activeSchema: answer.activeSchema,
+        tables: answer.tables,
+        objects: answer.objects ?? { ...EMPTY_OBJECTS },
+        loading: false
+      };
+      if (refresh) {
+        for (const k of Object.keys(state.tableDetails)) {
+          if (k.startsWith(`${connectionId}:`)) delete state.tableDetails[k];
+        }
+        for (const k of Object.keys(state.tableDetailsErrors)) {
+          if (k.startsWith(`${connectionId}:`)) delete state.tableDetailsErrors[k];
+        }
+      }
+      ensureDefaultExpandedForConnection(connectionId);
+      if (connectionId === state.activeId) state.busy = false;
+      const conn = state.connections.find((c) => c.id === connectionId);
+      for (const tab of state.tabs) {
+        if (tab.connectionId !== connectionId) continue;
+        if (tab.kind === "query") {
+          tab.schemas = [...answer.schemas];
+          if (!tab.schema) tab.schema = answer.activeSchema;
+          if (tab.schema === answer.activeSchema) {
+            tab.tables = [...answer.tables];
+            const handle = editors.get(tab.id);
+            if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType);
+          }
+        } else {
+          const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
+          if (info && info.columns.length) tab.columns = info.columns;
+          if (refresh && connectionId === state.activeId) void loadTable(tab, tab.offset);
+        }
+      }
+      renderAll();
+      scheduleSessionSave();
+    } catch (error) {
+      if (schemaLoadTokens.get(connectionId) !== token) return;
+      state.schemasByConn[connectionId] = { ...existing, loading: false, error: message(error) };
+      toast(message(error), "error");
       if (connectionId === state.activeId) state.busy = false;
       renderAll();
-      return;
     }
-    state.schemasByConn[connectionId] = {
-      schemas: answer.schemas,
-      activeSchema: answer.activeSchema,
-      tables: answer.tables,
-      objects: answer.objects ?? { ...EMPTY_OBJECTS },
-      loading: false
-    };
-    for (const k of Object.keys(state.tableDetails)) {
-      if (k.startsWith(`${connectionId}:`)) delete state.tableDetails[k];
-    }
-    for (const k of Object.keys(state.tableDetailsErrors)) {
-      if (k.startsWith(`${connectionId}:`)) delete state.tableDetailsErrors[k];
-    }
-    const conn = state.connections.find((c) => c.id === connectionId);
-    if (conn) {
-      state.expanded.add(`g:${conn.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
-      state.expanded.add(`c:${conn.id}`);
-      if (answer.activeSchema) {
-        state.expanded.add(`s:${conn.id}:${answer.activeSchema}`);
-        const tableCount = answer.tables.filter((table) => table.kind === "table").length;
-        const viewCount = answer.tables.filter((table) => table.kind === "view").length;
-        if (tableCount <= 50) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:tables`);
-        if (viewCount > 0 && viewCount <= 20) state.expanded.add(`dc:${conn.id}:${answer.activeSchema}:views`);
-      }
-    }
-    if (connectionId === state.activeId) state.busy = false;
-    for (const tab of state.tabs) {
-      if (tab.connectionId !== connectionId) continue;
-      if (tab.kind === "query") {
-        tab.schemas = [...answer.schemas];
-        if (!tab.schema) tab.schema = answer.activeSchema;
-        if (tab.schema === answer.activeSchema) {
-          tab.tables = [...answer.tables];
-          const handle = editors.get(tab.id);
-          if (handle && conn) handle.setContext(conn.engine, tablesToNamespace(tab.tables, conn), conn.ccloud?.resourceType);
-        }
-      } else {
-        const info = answer.tables.find((table) => table.schema === tab.schema && table.name === tab.table);
-        if (info && info.columns.length) tab.columns = info.columns;
-        if (connectionId === state.activeId) void loadTable(tab, tab.offset);
-      }
-    }
-    renderAll();
-  } catch (error) {
-    if (schemaLoadTokens.get(connectionId) !== token) return;
-    state.schemasByConn[connectionId] = { ...existing, loading: false, error: message(error) };
-    toast(message(error), "error");
-    if (connectionId === state.activeId) state.busy = false;
-    renderAll();
+  })();
+  inFlightSchemaLoads.set(dedupeKey, run);
+  try {
+    await run;
+  } finally {
+    if (inFlightSchemaLoads.get(dedupeKey) === run) inFlightSchemaLoads.delete(dedupeKey);
   }
 }
 function syncDiscoveredColumns(connectionId, schema, table, columns) {
@@ -23654,13 +23917,6 @@ function syncDiscoveredColumns(connectionId, schema, table, columns) {
     } else if (tab.kind === "table" && tab.schema === schema && tab.table === table) {
       tab.columns = columns;
     }
-  }
-}
-async function loadPinnedDatabases() {
-  try {
-    const answer = await request("db.pinnedDatabases.list");
-    state.pinnedDatabases = new Set(answer.keys);
-  } catch {
   }
 }
 function updateCCloudObserveStatus(dialog) {
@@ -23811,6 +24067,7 @@ async function loadTable(tab, offset = tab.offset) {
   tab.running = false;
   renderPane();
   renderStatus();
+  scheduleSessionSave();
 }
 function tablesToNamespace(tables, conn) {
   const isCCloudMysql = conn?.engine === "ccloud" && (conn.ccloud?.resourceType ?? "").toLowerCase() !== "postgresql";
@@ -23910,6 +24167,7 @@ async function runQuery(tab, allowProduction = false) {
   tab.running = false;
   renderPane();
   renderStatus();
+  scheduleSessionSave();
 }
 function newQuery(sql2 = "SELECT 1;") {
   const connection = activeConnection();
@@ -24171,9 +24429,6 @@ function renderShell() {
             <button class="icon-btn" data-act="toggle-sidebar" title="\u6298\u53E0\u4FA7\u680F">\u2039</button>
           </div>
           <div class="tree" id="tree"></div>
-          <div class="sidebar-foot">
-            <button class="mini-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
-          </div>
         </aside>
         <div class="splitter-v" id="splitter-v" title="\u62D6\u52A8\u8C03\u6574\u5BBD\u5EA6"></div>
         <div class="sidebar-backdrop" id="sidebar-backdrop" data-act="toggle-sidebar" title="\u5173\u95ED\u8FDE\u63A5\u6811"></div>
@@ -24211,19 +24466,16 @@ function renderToolbar() {
     q("toolbar").innerHTML = `
       <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
       <select class="conn-select" data-act="set-connection" title="\u5F53\u524D\u8FDE\u63A5">${options}</select>
-      <span class="toolbar-sep"></span>
-      <button class="tool-btn" data-act="new-connection" title="\u65B0\u5EFA\u8FDE\u63A5">\u65B0\u5EFA\u8FDE\u63A5</button>
-      <button class="tool-btn" data-act="refresh" title="\u5237\u65B0\u6570\u636E\u5E93\u4FE1\u606F">\u5237\u65B0</button>
-      <div class="toolbar-spacer"></div>
-      ${state.busy ? '<span class="busy-dot" title="\u6B63\u5728\u52A0\u8F7D"></span>' : ""}
-      ${active ? `<span class="toolbar-conn ${active.readOnly ? "ro" : ""}">${esc(active.name)}</span>` : '<span class="toolbar-conn muted">\u672A\u8FDE\u63A5</span>'}`;
+      <button class="primary-btn new-conn-btn" data-act="new-connection" title="\u65B0\u5EFA\u6570\u636E\u5E93\u8FDE\u63A5\uFF08MySQL / PostgreSQL / SQLite / CCloud\uFF09">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
+      <button class="icon-btn toolbar-icon-btn" data-act="refresh" title="\u5237\u65B0\u6570\u636E\u5E93\u4FE1\u606F" aria-label="\u5237\u65B0">\u21BB</button>
+      ${state.busy ? '<span class="busy-dot" title="\u6B63\u5728\u52A0\u8F7D"></span>' : ""}`;
     return;
   }
   q("toolbar").innerHTML = `
     <div class="brand"><span class="brand-mark">DB</span><span class="brand-name">DB Studio</span></div>
     <select class="conn-select" data-act="set-connection" title="\u5F53\u524D\u8FDE\u63A5">${options}</select>
     <span class="toolbar-sep"></span>
-    <button class="tool-btn" data-act="new-connection" title="\u65B0\u5EFA\u8FDE\u63A5">\u65B0\u5EFA\u8FDE\u63A5</button>
+    <button class="tool-btn new-conn-btn" data-act="new-connection" title="\u65B0\u5EFA\u8FDE\u63A5\uFF08MySQL / PostgreSQL / SQLite / CCloud\uFF09">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
     <button class="tool-btn" data-act="new-query" title="\u65B0\u5EFA\u67E5\u8BE2\u6807\u7B7E (Ctrl+T)">\u65B0\u5EFA\u67E5\u8BE2</button>
     <button class="tool-btn" data-act="refresh" title="\u5237\u65B0\u67B6\u6784\u548C\u6570\u636E">\u5237\u65B0</button>
     <button class="tool-btn secondary" data-act="export" title="\u5BFC\u51FA\u5F53\u524D\u7ED3\u679C">\u5BFC\u51FA</button>
@@ -24272,6 +24524,7 @@ function renderSidebar() {
   for (const [group, connections] of groups) {
     const groupKey = `g:${group}`;
     const open = state.expanded.has(groupKey);
+    const rendered = open ? connections.map((connection) => renderConnection(connection, term, group)).join("") : "";
     html.push(`
       <div class="tree-group">
         <div class="tree-row group-row" data-act="toggle-group" data-key="${attr(groupKey)}">
@@ -24279,14 +24532,15 @@ function renderSidebar() {
           <span class="group-name">${esc(group)}</span>
           <span class="count">${connections.length}</span>
         </div>
-        ${open ? connections.map((connection) => renderConnection(connection, term)).join("") : ""}
+        ${open ? `<div class="tree-children group-children">${rendered}</div>` : ""}
       </div>`);
   }
   q("tree").innerHTML = html.length ? html.join("") : `
     <div class="tree-empty">
       <div class="tree-empty-icon">\u25A4</div>
-      <div>\u5C1A\u65E0\u672C\u5730\u8FDE\u63A5</div>
-      <button class="mini-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
+      <div>\u5C1A\u65E0\u6570\u636E\u5E93\u8FDE\u63A5</div>
+      <div class="tree-empty-sub">\u652F\u6301 MySQL\u3001PostgreSQL\u3001SQLite \u4E0E CCloud CLI</div>
+      <button class="primary-btn" data-act="new-connection">\uFF0B \u65B0\u5EFA\u8FDE\u63A5</button>
     </div>`;
 }
 function tableDetailKey(connectionId, schema, table) {
@@ -24420,7 +24674,7 @@ function renderTableNode(table, connection, term) {
         <span class="node-label">${label}</span>
         <span class="cat-count">${countText}</span>
       </div>
-      ${open ? content2 : ""}`;
+      ${open ? `<div class="tree-children leaf-children">${content2}</div>` : ""}`;
   };
   const metaRow = (icon, cls, label, sub, tag = "") => `
     <div class="tree-row meta-row" title="${attr(label)} ${attr(sub)}">
@@ -24464,11 +24718,13 @@ function renderTableNode(table, connection, term) {
       <button class="row-btn ddl-btn" data-act="open-ddl" data-schema="${attr(table.schema)}" data-table="${attr(table.name)}" data-connection="${attr(connection.id)}" title="\u67E5\u770B\u8868 DDL">DDL</button>
     </div>
     ${tableOpen ? `
-      ${category("fields", "\u5B57\u6BB5", "fields", "cat-fields", effectiveCols.length || (loading ? void 0 : 0), fieldsContent)}
-      ${category("indexes", "\u7D22\u5F15", "key", "cat-indexes", details?.indexes.length, indexesContent)}
-      ${category("fks", "\u5916\u952E", "link", "cat-fks", details?.foreignKeys.length, fkContent)}
-      ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", details?.triggers.length, triggerContent)}
-      ${category("partitions", "\u5206\u533A", "partition", "cat-partitions", details?.partitions.length, partitionContent)}
+      <div class="tree-children table-children">
+        ${category("fields", "\u5B57\u6BB5", "fields", "cat-fields", effectiveCols.length || (loading ? void 0 : 0), fieldsContent)}
+        ${category("indexes", "\u7D22\u5F15", "key", "cat-indexes", details?.indexes.length, indexesContent)}
+        ${category("fks", "\u5916\u952E", "link", "cat-fks", details?.foreignKeys.length, fkContent)}
+        ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", details?.triggers.length, triggerContent)}
+        ${category("partitions", "\u5206\u533A", "partition", "cat-partitions", details?.partitions.length, partitionContent)}
+      </div>
     ` : ""}`;
 }
 function renderSchemaNode(connection, connSchema, schema, term) {
@@ -24477,14 +24733,14 @@ function renderSchemaNode(connection, connSchema, schema, term) {
   const schemaOpen = state.expanded.has(schemaKey);
   const pinKey = `${connection.id}:${schema}`;
   const pinned = state.pinnedDatabases.has(pinKey);
-  const pinButton = `<button class="row-btn pin-btn ${pinned ? "pinned" : ""}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? "\u53D6\u6D88\u7F6E\u9876\u6570\u636E\u5E93" : "\u7F6E\u9876\u6570\u636E\u5E93"}">${treeIcon("pin")}</button>`;
+  const pinButton = `<button class="row-btn pin-btn ${pinned ? "pinned always-visible" : ""}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? "\u53D6\u6D88\u7F6E\u9876\u6570\u636E\u5E93" : "\u7F6E\u9876\u6570\u636E\u5E93"}">${treeIcon("pin")}</button>`;
   if (!active) {
     if (term && !schema.toLowerCase().includes(term)) return "";
     return `
       <div class="tree-row schema-row" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u5207\u6362\u5230\u8BE5\u6570\u636E\u5E93 / Schema">
         <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span>${treeIcon("database", "node-icon db-icon")}
         <span class="node-label">${esc(schema)}</span>
-        ${pinButton}
+        <span class="row-actions">${pinButton}</span>
       </div>`;
   }
   const tableList = connSchema.tables.filter((table) => table.kind === "table" && tableMatches(table, term));
@@ -24503,7 +24759,7 @@ function renderSchemaNode(connection, connSchema, schema, term) {
         <span class="node-label">${label}</span>
         ${count === void 0 ? "" : `<span class="cat-count">${count}</span>`}
       </div>
-      ${open ? content2 : ""}`;
+      ${open ? `<div class="tree-children cat-children">${content2}</div>` : ""}`;
   };
   const objRows = (items, icon, cls) => items.length ? items.map((item) => `
         <div class="tree-row meta-row" title="${attr(item.name)} ${attr(item.detail ?? "")}">
@@ -24515,26 +24771,56 @@ function renderSchemaNode(connection, connSchema, schema, term) {
   const tableContent = tableList.length ? tableList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u8868 \u2014</div>`;
   const viewContent = viewList.length ? viewList.map((table) => renderTableNode(table, connection, term)).join("") : `<div class="tree-row muted-row">\u2014 \u65E0\u5339\u914D\u89C6\u56FE \u2014</div>`;
   return `
-    <div class="tree-row schema-row ${active ? "active" : ""}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u5C55\u5F00 / \u6536\u8D77\u6570\u636E\u5E93\u5BF9\u8C61">
+    <div class="tree-row schema-row ${active ? "active" : ""}" data-act="toggle-schema" data-key="${attr(schemaKey)}" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u6570\u636E\u5E93\uFF1A${attr(schema)}\uFF08\u5C55\u5F00 / \u6536\u8D77\u5BF9\u8C61\uFF09">
       <span class="twisty">${schemaOpen ? "\u25BE" : "\u25B8"}</span>${treeIcon("database", "node-icon db-icon")}
       <span class="node-label">${esc(schema)}</span>
-      ${active ? '<span class="badge">\u5F53\u524D</span>' : ""}
-      ${pinButton}
+      <span class="row-actions">${pinButton}</span>
     </div>
     ${active && schemaOpen ? `
-      ${category("tables", "\u8868", "table", "cat-tables", allTables, tableContent, Boolean(term))}
-      ${category("views", "\u89C6\u56FE", "view", "cat-views", allViews, viewContent, Boolean(term))}
-      ${category("procedures", "\u5B58\u50A8\u8FC7\u7A0B", "procedure", "cat-procs", objects.procedures.length, objRows(objects.procedures, "procedure", "cat-procs"))}
-      ${category("functions", "\u51FD\u6570", "function", "cat-funcs", objects.functions.length, objRows(objects.functions, "function", "cat-funcs"))}
-      ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", objects.triggers.length, objRows(objects.triggers, "trigger", "cat-triggers"))}
-      ${category("events", "\u4E8B\u4EF6", "event", "cat-events", objects.events.length, objRows(objects.events, "event", "cat-events"))}
-      <div class="tree-row action-row" data-act="new-query" data-connection="${attr(connection.id)}" title="\u65B0\u5EFA\u67E5\u8BE2">
-        <span class="twisty blank"></span>${treeIcon("query", "cat-icon cat-query")}
-        <span class="node-label">\u67E5\u8BE2</span>
+      <div class="tree-children schema-children">
+        ${category("tables", "\u8868", "table", "cat-tables", allTables, tableContent, Boolean(term))}
+        ${category("views", "\u89C6\u56FE", "view", "cat-views", allViews, viewContent, Boolean(term))}
+        ${category("procedures", "\u5B58\u50A8\u8FC7\u7A0B", "procedure", "cat-procs", objects.procedures.length, objRows(objects.procedures, "procedure", "cat-procs"))}
+        ${category("functions", "\u51FD\u6570", "function", "cat-funcs", objects.functions.length, objRows(objects.functions, "function", "cat-funcs"))}
+        ${category("triggers", "\u89E6\u53D1\u5668", "trigger", "cat-triggers", objects.triggers.length, objRows(objects.triggers, "trigger", "cat-triggers"))}
+        ${category("events", "\u4E8B\u4EF6", "event", "cat-events", objects.events.length, objRows(objects.events, "event", "cat-events"))}
+        <div class="tree-row action-row" data-act="new-query" data-connection="${attr(connection.id)}" title="\u65B0\u5EFA\u67E5\u8BE2">
+          <span class="twisty blank"></span>${treeIcon("query", "cat-icon cat-query")}
+          <span class="node-label">\u67E5\u8BE2</span>
+        </div>
       </div>
     ` : ""}`;
 }
-function renderConnection(connection, term) {
+function connectionIndicators(connection, groupName) {
+  const groupLower = groupName.toLowerCase();
+  const groupHasCCloud = groupLower.includes("ccloud");
+  const groupHasPro = /(?:^|[\s·_-])pro(?:d|duction)?(?:$|[\s·_-])|生产/.test(groupLower);
+  const parts = [];
+  const metaNotes = [connection.name];
+  if (connection.engine === "ccloud") {
+    metaNotes.push(`CCloud (${connection.ccloud?.env ?? "unknown"}) \xB7 \u53EA\u8BFB`);
+    if (connection.production) metaNotes.push("\u751F\u4EA7\u73AF\u5883");
+    if (!groupHasCCloud) {
+      parts.push(`<span class="conn-tag muted">CCloud${connection.production ? " \xB7 \u751F\u4EA7" : ""}</span>`);
+    } else if (connection.production && !groupHasPro) {
+      parts.push('<span class="env-dot prod" title="\u751F\u4EA7\u53EA\u8BFB"></span>');
+    } else if (connection.production) {
+      parts.push('<span class="env-dot prod" title="\u751F\u4EA7\u53EA\u8BFB"></span>');
+    }
+  } else {
+    metaNotes.push(connection.engine.toUpperCase());
+    if (connection.production) {
+      metaNotes.push("\u751F\u4EA7\u4FDD\u62A4");
+      parts.push('<span class="conn-tag prod">\u751F\u4EA7</span>');
+    }
+    if (connection.readOnly) {
+      metaNotes.push("\u53EA\u8BFB");
+      parts.push('<span class="conn-tag muted">\u53EA\u8BFB</span>');
+    }
+  }
+  return { html: parts.join(""), title: metaNotes.join(" \xB7 ") };
+}
+function renderConnection(connection, term, groupName = "") {
   const key = `c:${connection.id}`;
   const open = state.expanded.has(key);
   const active = connection.id === state.activeId;
@@ -24552,21 +24838,21 @@ function renderConnection(connection, term) {
     return 0;
   });
   const bodyHtml = connSchema.loading && orderedSchemas.length === 0 ? '<div class="tree-row muted-row">\u6B63\u5728\u52A0\u8F7D\u6570\u636E\u5E93\u2026</div>' : connSchema.error && orderedSchemas.length === 0 ? `<div class="tree-row muted-row">\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(connSchema.error)}</div>` : orderedSchemas.length ? orderedSchemas.map((schema) => renderSchemaNode(connection, connSchema, schema, term)).join("") : '<div class="tree-row muted-row">\u70B9\u51FB\u5C55\u5F00\u52A0\u8F7D\u6570\u636E\u5E93</div>';
+  const indicator = connectionIndicators(connection, groupName || connection.group || "");
   return `
     <div class="tree-connection" data-conn-id="${attr(connection.id)}">
-      <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}">
+      <div class="tree-row conn-row ${active ? "active" : ""}" data-act="toggle-connection" data-key="${attr(key)}" data-id="${attr(connection.id)}" title="${attr(indicator.title)}">
         <span class="twisty">${open ? "\u25BE" : "\u25B8"}</span>
         ${treeIcon("connection", `node-icon conn-icon c-${connection.color || "accent"}`)}
         <span class="node-label">${esc(connection.name)}</span>
-        ${connection.engine === "ccloud" ? '<span class="badge ccloud">CCloud</span>' : ""}
-        ${connection.pinned ? '<span class="badge pin">\u7F6E\u9876</span>' : ""}
-        ${connection.readOnly ? '<span class="badge ro">\u53EA\u8BFB</span>' : ""}
-        ${connection.production ? '<span class="badge prod">\u751F\u4EA7</span>' : ""}
-        <button class="row-btn" data-act="toggle-pin" data-id="${attr(connection.id)}" title="\u5207\u6362\u7F6E\u9876">${connection.pinned ? "\u2605" : "\u2606"}</button>
-        ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
-        <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="\u4ECE\u5217\u8868\u79FB\u9664\u8FDE\u63A5">\xD7</button>
+        ${indicator.html}
+        <span class="row-actions ${connection.pinned ? "has-pinned" : ""}">
+          <button class="row-btn pin-star ${connection.pinned ? "pinned always-visible" : ""}" data-act="toggle-pin" data-id="${attr(connection.id)}" title="${connection.pinned ? "\u53D6\u6D88\u7F6E\u9876" : "\u7F6E\u9876\u8FDE\u63A5"}">${connection.pinned ? "\u2605" : "\u2606"}</button>
+          ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
+          <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="\u4ECE\u5217\u8868\u79FB\u9664\u8FDE\u63A5">\xD7</button>
+        </span>
       </div>
-      ${open ? bodyHtml : ""}
+      ${open ? `<div class="tree-children conn-children">${bodyHtml}</div>` : ""}
     </div>`;
 }
 function renderTabs() {
@@ -24818,6 +25104,7 @@ function renderDialog() {
     case "ddl":
       body = `<div class="dialog-head"><h3>DDL \xB7 ${esc(dialog.schema)}.${esc(dialog.table)}</h3>
         <span class="pane-spacer"></span>
+        <button class="mini-btn" data-act="refresh-ddl" ${dialog.loading ? "disabled" : ""}>\u5237\u65B0</button>
         <button class="mini-btn" data-act="copy-ddl">\u590D\u5236</button>
         <button class="icon-btn" data-act="close-dialog">\xD7</button></div>
         <div class="dialog-body"><pre class="code-block">${dialog.loading ? "\u52A0\u8F7D\u4E2D\u2026" : esc(dialog.text)}</pre></div>`;
@@ -25075,6 +25362,7 @@ function bindEvents() {
   search?.addEventListener("input", (event) => {
     state.search = event.target.value;
     renderSidebar();
+    scheduleSessionSave();
   });
 }
 function actionOf(target) {
@@ -25262,7 +25550,12 @@ function onClick(event) {
       selectTab(id);
       break;
     case "refresh":
-      void loadConnections(activeSchemaState().activeSchema || void 0);
+      void loadConnections(activeSchemaState().activeSchema || void 0, true);
+      break;
+    case "refresh-ddl":
+      if (state.dialog?.kind === "ddl") {
+        openDdlDialog(state.dialog.connectionId, state.dialog.schema, state.dialog.table, true);
+      }
       break;
     case "refresh-table":
       if (tableTab) {
@@ -25293,9 +25586,11 @@ function onClick(event) {
         void loadSchemaForConnection(connId, schema).then(() => {
           state.expanded.add(key);
           renderSidebar();
+          scheduleSessionSave();
         });
       } else {
         renderSidebar();
+        scheduleSessionSave();
       }
       break;
     }
@@ -25316,6 +25611,7 @@ function onClick(event) {
       if (state.expanded.has(key)) state.expanded.delete(key);
       else state.expanded.add(key);
       renderSidebar();
+      scheduleSessionSave();
       break;
     }
     case "toggle-table-cat": {
@@ -25333,6 +25629,7 @@ function onClick(event) {
         }
       }
       renderSidebar();
+      scheduleSessionSave();
       break;
     }
     case "toggle-group": {
@@ -25340,6 +25637,7 @@ function onClick(event) {
       if (state.expanded.has(key)) state.expanded.delete(key);
       else state.expanded.add(key);
       renderSidebar();
+      scheduleSessionSave();
       break;
     }
     case "toggle-connection": {
@@ -25352,6 +25650,7 @@ function onClick(event) {
         void loadSchemaForConnection(connId);
       }
       renderSidebar();
+      scheduleSessionSave();
       break;
     }
     case "toggle-table": {
@@ -25371,21 +25670,23 @@ function onClick(event) {
         ensureTableDetails(connId, element.dataset.schema, element.dataset.name);
       }
       renderSidebar();
+      scheduleSessionSave();
       break;
     }
     case "toggle-pin": {
-      void request("db.connections.list").then(async (list) => {
-        const meta2 = list.connections.find((connection) => connection.id === id);
-        if (!meta2) return;
-        const res = await request("db.connections.save", {
-          id,
-          connection: { ...meta2, pinned: !meta2.pinned }
-        });
+      const meta2 = state.connections.find((connection) => connection.id === id);
+      if (!meta2) break;
+      void request("db.connections.save", {
+        id,
+        connection: { ...meta2, pinned: !meta2.pinned }
+      }).then((res) => {
         if (!res.ok) {
           toast(`\u7F6E\u9876\u5931\u8D25\uFF1A${res.error}`, "error");
           return;
         }
-        await loadConnections();
+        if (res.connections) state.connections = res.connections;
+        renderAll();
+        scheduleSessionSave();
       }).catch((error) => toast(`\u7F6E\u9876\u5931\u8D25\uFF1A${message(error)}`, "error"));
       break;
     }
@@ -25527,6 +25828,7 @@ function onClick(event) {
       state.dialog = null;
       confirmAction = null;
       renderDialog();
+      scheduleSessionSave();
       break;
     case "confirm-yes": {
       const action = confirmAction;
@@ -25945,7 +26247,23 @@ async function saveConnection(dialog) {
       return;
     }
     state.dialog = null;
-    await loadConnections();
+    if (answer.connections) {
+      state.connections = answer.connections;
+      state.activeId = answer.activeId ?? answer.connection.id;
+      state.expanded.add(`g:${answer.connection.group || "\u9ED8\u8BA4\u5206\u7EC4"}`);
+      for (const tab of state.tabs) {
+        if (tab.kind === "query" && !tab.connectionId && state.activeId) {
+          tab.connectionId = state.activeId;
+        }
+      }
+      renderAll();
+      if (state.activeId && (!state.schemasByConn[state.activeId]?.schemas.length || dialog.id)) {
+        void loadSchemaForConnection(state.activeId);
+      }
+    } else {
+      await loadConnections();
+    }
+    scheduleSessionSave();
     toast(answer.reused ? `\u5DF2\u5207\u6362\u5230\u5DF2\u6709\u8FDE\u63A5\uFF1A${answer.connection.name}` : "\u8FDE\u63A5\u5DF2\u4FDD\u5B58", "success");
   } catch (error) {
     dialog.notice = `\u4FDD\u5B58\u5931\u8D25\uFF1A${message(error)}`;
@@ -25954,10 +26272,10 @@ async function saveConnection(dialog) {
 }
 async function deleteConnection(id) {
   try {
-    await request("db.connections.delete", { id });
+    const res = await request("db.connections.delete", { id });
     delete state.schemasByConn[id];
     for (const key of [...state.expanded]) {
-      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`cat:${id}:`) || key.startsWith(`t:${id}:`) || key.startsWith(`tc:${id}:`)) {
+      if (key === `c:${id}` || key.startsWith(`s:${id}:`) || key.startsWith(`dc:${id}:`) || key.startsWith(`t:${id}:`) || key.startsWith(`tc:${id}:`)) {
         state.expanded.delete(key);
       }
     }
@@ -25969,7 +26287,10 @@ async function deleteConnection(id) {
     }
     if (state.selectedTable?.connectionId === id) state.selectedTable = null;
     state.dialog = null;
-    await loadConnections();
+    state.connections = res.connections;
+    state.activeId = res.activeId;
+    renderAll();
+    scheduleSessionSave();
     toast("\u8FDE\u63A5\u5DF2\u79FB\u9664", "success");
   } catch (error) {
     toast(message(error), "error");
