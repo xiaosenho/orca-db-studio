@@ -57,13 +57,14 @@ export class CCloudDriver implements DatabaseDriver {
     this.currentSchema = config.database ?? ''
   }
 
-  private target(): { repoPath: string; clusterId: number; resourceId: number } {
+  private target(): { repoPath: string; clusterId: number; resourceId: number; psdcloudId?: number } {
     const ccloud = this.config?.ccloud
     if (!ccloud) throw new QueryError('CCloud 连接尚未初始化。')
     return {
       repoPath: ccloud.repoPath,
       clusterId: ccloud.clusterId,
-      resourceId: ccloud.resourceId
+      resourceId: ccloud.resourceId,
+      ...(ccloud.psdcloudId ? { psdcloudId: ccloud.psdcloudId } : {})
     }
   }
 

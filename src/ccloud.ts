@@ -151,6 +151,7 @@ export async function ccloudQuery(options: {
   repoPath: string
   clusterId: number
   resourceId: number
+  psdcloudId?: number
   sql: string
 }): Promise<CCloudQueryResult> {
   assertCCloudReadOnlyStatement(options.sql)
@@ -158,6 +159,7 @@ export async function ccloudQuery(options: {
     'resource', 'query',
     '--cluster-id', String(options.clusterId),
     '--resource-id', String(options.resourceId),
+    ...(options.psdcloudId ? ['--psdcloud-id', String(options.psdcloudId)] : []),
     '--raw-command', options.sql
   ], options.repoPath)
   const parsed = parseCliJson(stdout) as { data?: { querySuccess?: unknown; message?: unknown; result?: unknown } } | null
