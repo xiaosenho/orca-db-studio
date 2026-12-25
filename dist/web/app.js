@@ -22652,6 +22652,17 @@ function rankCCloudResources(resources, projectName, appNames = [], filter = "")
     return { item, index, related: score2 > 0, score: score2 };
   }).filter(({ item }) => !query || [item.name, item.identity ?? "", item.masterHost ?? ""].some((field) => field.toLowerCase().includes(query))).sort((a, b) => b.score - a.score || a.index - b.index).map(({ item, related }) => ({ item, related }));
 }
+function ccloudRankedForEnv(config2, env, projectName, appNames, filter = "") {
+  const group = config2?.environments?.find((item) => item.env === env);
+  const ranked = group ? [...group.projectDatabases, ...group.otherResources] : rankCCloudResources((config2?.resources ?? []).filter((item) => item.env === env), projectName, appNames).map(({ item, related }, index) => ({ item, related, score: -index }));
+  const query = filter.trim().toLowerCase();
+  if (!query) return ranked;
+  return ranked.filter(({ item }) => [item.name, item.identity ?? "", item.masterHost ?? ""].some((field) => field.toLowerCase().includes(query)));
+}
+function ccloudProjectHint(project) {
+  const branches = project.branches?.length ? project.branches : project.branch ? [project.branch] : [];
+  return `${branches.length ? ` [${branches.join(", ")}]` : ""} \xB7 ${project.path}`;
+}
 function parseFilter(input, column) {
   const text = input.trim();
   if (!text) return null;
@@ -22972,9 +22983,9 @@ function ccloudEffectiveEnv(draft, config2) {
   return draft.ccloudEnv === "auto" ? config2?.env ?? "unknown" : draft.ccloudEnv;
 }
 function ccloudResourcesForEnv(draft, config2) {
-  const env = ccloudEffectiveEnv(draft, config2);
-  return rankCCloudResources(
-    (config2?.resources ?? []).filter((item) => item.env === env),
+  return ccloudRankedForEnv(
+    config2,
+    ccloudEffectiveEnv(draft, config2),
     config2?.name ?? "",
     config2?.appNames ?? [],
     draft.ccloudDbFilter
@@ -22982,7 +22993,7 @@ function ccloudResourcesForEnv(draft, config2) {
 }
 function ccloudSelectedResource(draft, config2) {
   const candidates = ccloudResourcesForEnv(draft, config2);
-  return candidates.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item ?? candidates[0]?.item ?? null;
+  return candidates.find((entry) => ccloudResourceKey(entry.item) === draft.ccloudResource)?.item ?? candidates.find((entry) => entry.related && !entry.item.production)?.item ?? candidates[0]?.item ?? null;
 }
 function draftFrom(meta2) {
   return {
@@ -23070,6 +23081,39 @@ async function readWorkspaceId() {
   }
   return "";
 }
+async function refreshForWorkspace() {
+  const scope = frameWorkspaceId ? { workspaceId: frameWorkspaceId } : void 0;
+  try {
+    const snapshot = await request("db.workspace.state", scope);
+    state.connections = snapshot.connections;
+    state.activeId = snapshot.activeId;
+    await loadPinnedDatabases();
+    if (uiReady) void loadSchema();
+    const dialog = state.dialog;
+    if (dialog?.kind === "connection" && dialog.draft.engine === "ccloud") {
+      dialog.ccloudProjects = snapshot.ccloudProjects;
+      const selected = dialog.ccloudProjects.find((item) => item.id === dialog.draft.ccloudProject);
+      const focusedProject = !dialog.draft.ccloudProject || selected?.id === frameWorkspaceId || Boolean(snapshot.ccloudConfig.path) && selected?.path === snapshot.ccloudConfig.path;
+      if (focusedProject) {
+        const nextId = defaultCCloudProjectId(frameWorkspaceId, snapshot.ccloudProjects);
+        dialog.draft.ccloudProject = nextId;
+        dialog.draft.ccloudEnv = nextId ? "auto" : "";
+        dialog.draft.ccloudDbFilter = "";
+        dialog.draft.ccloudResource = "";
+        dialog.ccloudConfig = nextId ? snapshot.ccloudConfig : void 0;
+      }
+    }
+    if (!IS_NAVIGATOR && uiReady && persist) {
+      try {
+        const answer = await request("db.workbench.load", scope);
+        applyWorkbenchFile(answer.file ? normalizeWorkbench(answer.file) : emptyFile());
+      } catch {
+      }
+    }
+    renderAll();
+  } catch {
+  }
+}
 async function boot() {
   watchOrcaTypography();
   renderShell();
@@ -23094,6 +23138,12 @@ async function boot() {
     state.pinnedDatabases = new Set(keys);
     renderSidebar();
   });
+  orca.plugin.on("db.workspaceChanged", (event) => {
+    const nextId = event.workspaceId ?? "";
+    if (!nextId || nextId === frameWorkspaceId) return;
+    frameWorkspaceId = nextId;
+    void refreshForWorkspace();
+  });
   orca.plugin.on("db.openIntent", (intent) => {
     if (IS_NAVIGATOR || !intent?.id) return;
     if (intent.workspaceId && frameWorkspaceId && intent.workspaceId !== frameWorkspaceId) return;
@@ -23109,9 +23159,6 @@ async function boot() {
   frameWorkspaceId = await readWorkspaceId();
   if (IS_NAVIGATOR) {
     state.bootLoading = null;
-    orca.on("workspace.changed", ({ context }) => {
-      frameWorkspaceId = context?.workspaceId ?? "";
-    });
     await loadPinnedDatabases();
     await loadConnections();
     renderAll();
@@ -24540,10 +24587,17 @@ var ENGINE_LABELS = {
 function ccloudDatabaseOptions(draft, config2) {
   const ranked = ccloudResourcesForEnv(draft, config2);
   const selected = ccloudSelectedResource(draft, config2);
-  return ranked.length ? ranked.map(({ item, related }) => `
+  if (!ranked.length) return '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>';
+  const option = ({ item }) => `
     <option value="${attr(ccloudResourceKey(item))}" ${selected && ccloudResourceKey(item) === ccloudResourceKey(selected) ? "selected" : ""}>
-      ${related ? "[\u9879\u76EE\u76F8\u5173] " : ""}${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
-    </option>`).join("") : '<option value="">\u5F53\u524D\u73AF\u5883\u65E0\u53EF\u7528\u6570\u636E\u5E93</option>';
+      ${esc(item.name)}${item.masterHost ? ` \xB7 ${esc(item.masterHost)}` : ""}${item.production ? "\uFF08\u751F\u4EA7\uFF09" : ""}
+    </option>`;
+  const project = ranked.filter((entry) => entry.related);
+  const other = ranked.filter((entry) => !entry.related);
+  return [
+    ...project.length ? [`<optgroup label="\u5F53\u524D\u9879\u76EE\u6570\u636E\u5E93">${project.map(option).join("")}</optgroup>`] : [],
+    ...other.length ? [`<optgroup label="\u5176\u4ED6\u53EF\u89C1\u8D44\u6E90">${other.map(option).join("")}</optgroup>`] : []
+  ].join("");
 }
 function ccloudDatabaseCount(draft, config2) {
   const visible = ccloudResourcesForEnv(draft, config2).length;
@@ -24566,13 +24620,13 @@ function ccloudDialogFields(dialog) {
   const env = ccloudEffectiveEnv(d, config2);
   const resourceOptions = ccloudDatabaseOptions(d, config2);
   const envOptions = [
-    ...config2 ? [`<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6D4B\u8BD5\u73AF\u5883\uFF09</option>`] : ['<option value="">\u8BF7\u9009\u62E9\u73AF\u5883</option>'],
+    ...config2 ? [`<option value="auto" ${d.ccloudEnv === "auto" ? "selected" : ""}>\u81EA\u52A8\uFF08\u6309\u5206\u652F\u73AF\u5883\uFF09</option>`] : ['<option value="">\u8BF7\u9009\u62E9\u73AF\u5883</option>'],
     ...(config2?.envs ?? []).map((item) => `<option value="${attr(item)}" ${d.ccloudEnv === item ? "selected" : ""}>${esc(CCLOUD_ENV_LABEL[item] ?? item)}</option>`)
   ].join("");
   const projects = dialog.ccloudProjects ?? [];
   const projectOptions = [
     '<option value="">\u8BF7\u9009\u62E9\u9879\u76EE</option>',
-    ...projects.map((item) => `<option value="${attr(item.id)}" ${d.ccloudProject === item.id ? "selected" : ""}>${esc(item.name)} \xB7 ${esc(item.path)}</option>`)
+    ...projects.map((item) => `<option value="${attr(item.id)}" ${d.ccloudProject === item.id ? "selected" : ""}>${esc(item.name)}${esc(ccloudProjectHint(item))}</option>`)
   ].join("");
   return `
     <label class="field"><span>\u9879\u76EE</span>
@@ -24589,7 +24643,7 @@ function ccloudDialogFields(dialog) {
       ${resourceOptions}
     </select></label>
     ${config2 ? `<div class="field-note" id="ccloud-db-count">${esc(ccloudDatabaseCount(d, config2))}</div>` : ""}
-    ${config2 ? '<div class="field-note">.ccloud.yml \u5217\u51FA\u8BE5\u56E2\u961F\u5728\u6B64\u73AF\u5883\u53EF\u89C1\u7684\u5168\u90E8 SQL \u8D44\u6E90\uFF1B\u9879\u76EE\u76F8\u5173\u9879\u5DF2\u6392\u5728\u524D\u9762\u3002</div>' : ""}
+    ${config2 ? '<div class="field-note">.ccloud.yml \u5217\u51FA\u8BE5\u56E2\u961F\u5728\u6B64\u73AF\u5883\u53EF\u89C1\u7684\u5168\u90E8 SQL \u8D44\u6E90\uFF1B\u5F53\u524D\u9879\u76EE\u6570\u636E\u5E93\u5DF2\u5206\u7EC4\u5E76\u6392\u5728\u524D\u9762\u3002</div>' : ""}
     <div class="ccloud-dialog-actions">
       <button class="mini-btn" data-act="ccloud-init" ${dialog.ccloudLoading ? "disabled" : ""}>
         ${dialog.ccloudLoading ? "\u8BFB\u53D6\u4E2D\u2026" : "\u91CD\u65B0\u8BFB\u53D6 / \u521D\u59CB\u5316 .ccloud.yml"}

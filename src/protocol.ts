@@ -20,6 +20,9 @@ export type CCloudApp = {
   envName?: string
   displayName?: string
   teamId?: string
+  teamName?: string
+  projectId?: string
+  projectName?: string
 }
 
 export type CCloudCluster = {
@@ -56,6 +59,8 @@ export type CCloudResourceCandidate = {
   env: string
   /** Cluster name from `.ccloud.yml` clusters, when available. */
   clusterName?: string
+  /** Team id from the resource entry, used with clusterId to link `.ccloud.yml` apps. */
+  teamId?: string
   psdcloudId?: number
   production: boolean
   identity?: string
@@ -63,8 +68,31 @@ export type CCloudResourceCandidate = {
   repoPath?: string
 }
 
+export type CCloudRankedResource = {
+  item: CCloudResourceCandidate
+  /** True when the resource belongs to the current workspace project. */
+  related: boolean
+  score: number
+}
+
+export type CCloudEnvironmentGroup = {
+  env: string
+  projectDatabases: CCloudRankedResource[]
+  otherResources: CCloudRankedResource[]
+}
+
 /** Local project with a `.ccloud.yml`, listed only when the connection dialog selects CCloud CLI. */
-export type CCloudProject = { id: string; name: string; path: string }
+export type CCloudProject = {
+  id: string
+  name: string
+  path: string
+  /** Branch of the primary worktree, shown as a secondary hint only. */
+  branch?: string
+  /** Distinct branches of the merged worktrees, shown as secondary hints only. */
+  branches?: string[]
+  /** Real project id from `project.list` when known. */
+  projectId?: string
+}
 
 /** Config of the explicitly chosen project, resolved on demand in the connection dialog. */
 export type CCloudConfigResponse = {
@@ -73,11 +101,49 @@ export type CCloudConfigResponse = {
   resources: CCloudResourceCandidate[]
   /** Normalized environments present among the SQL-capable resources. */
   envs: string[]
-  /** Environment selected by 'auto' (test -> dev -> other non-pro; never pro). */
+  /** Environment selected for 'auto' from the focused branch (never pro). */
   env?: string
+  /** Where the default environment came from. */
+  envSource?: 'branch' | 'default'
+  /** Focused branch used to derive the default environment. */
+  branch?: string
   /** appName values from `.ccloud.yml` apps, used to rank project-related databases. */
   appNames?: string[]
+  /** Project -> environment -> databases mapping derived from the team/cluster `.ccloud.yml`. */
+  environments?: CCloudEnvironmentGroup[]
+  /** Ranked databases of the current project in the selected environment. */
+  projectDatabases?: CCloudRankedResource[]
+  /** Other visible resources in the selected environment. */
+  otherResources?: CCloudRankedResource[]
   error?: string
+}
+
+/** Stable read-only resolution for agents: project, environment and primary DB of the current workspace. */
+export type CCloudResolveResponse = {
+  workspaceId?: string
+  path: string
+  name: string
+  branch?: string
+  env: string
+  envSource?: 'branch' | 'default'
+  envs: string[]
+  environments: CCloudEnvironmentGroup[]
+  primaryDatabase: CCloudRankedResource | null
+  projectDatabases: CCloudRankedResource[]
+  otherResources: CCloudRankedResource[]
+  error?: string
+}
+
+/** Refreshed state for the focused workspace, reused by the panel on workspace.changed. */
+export type WorkspaceStateResponse = {
+  workspaceId?: string
+  branch?: string
+  displayName?: string
+  workbenchPath?: string
+  ccloudConfig: CCloudConfigResponse
+  ccloudProjects: CCloudProject[]
+  connections: ConnectionMeta[]
+  activeId: string | null
 }
 
 /** Stored connection metadata. Passwords are NEVER part of this type. */
@@ -353,11 +419,20 @@ declare module 'orca' {
       input: { workspaceId?: string; path?: string } | undefined
       output: CCloudConfigResponse
     }
+    'db.ccloud.resolve': {
+      input: { workspaceId?: string; path?: string } | undefined
+      output: CCloudResolveResponse
+    }
+    'db.workspace.state': {
+      input: { workspaceId?: string } | undefined
+      output: WorkspaceStateResponse
+    }
   }
 
   interface PluginPanelEvents {
     'db.changed': { connections: ConnectionMeta[]; activeId: string | null }
     'db.openIntent': WorkbenchOpenIntent
     'db.pinnedDatabases': { keys: string[] }
+    'db.workspaceChanged': { workspaceId?: string; branch?: string; displayName?: string; workbenchPath?: string }
   }
 }

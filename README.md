@@ -69,7 +69,11 @@ typed once in `src/protocol.ts`. Credentials live only in `orca.secrets`; metada
 ## Worker protocol
 
 `db.connections.list|test|save|delete|active`, `db.limit.set`, `db.schema`, `db.query`, `db.table`,
-`db.ddl`, `db.edits`, `db.history`.
+`db.ddl`, `db.edits`, `db.history`, `db.ccloud.projects|config|init|resolve`, `db.workspace.state`.
+`db.ccloud.resolve` is a stable read-only lookup returning the focused workspace's project,
+branch-derived environment and primary non-production database. `contributes.events` subscribes to
+`workspace.changed` / `created` / `removed`; focus changes post `db.workspaceChanged` so the panel
+refreshes CCloud config/projects, the active connection view and the workbench file path.
 
 `db.table` accepts `sort` and `filters`; the worker builds `WHERE` / `ORDER BY` from an identifier
 whitelist taken from the driver's column metadata. `db.edits` accepts a batch of insert/update/delete
@@ -103,7 +107,7 @@ separation, and the full panel/worker protocol against the committed bundle.
 ## Verification
 
 - `npx tsc -p .` — exit 0.
-- `orca plugin test . --json` — 21 tests pass.
+- `orca plugin test . --json` — 44 tests pass.
 - `orca plugin validate . --json` — `valid: true`, exit 0.
 - `orca plugin check . --json` — 1 editor checked, 0 issues, 0 warnings.
 - Visual QA at 360, 476, 768, 1024 and 1400 px viewports; page-level `scrollWidth` equals the

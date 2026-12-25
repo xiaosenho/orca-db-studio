@@ -1,9 +1,9 @@
 import { assert, test } from 'orca/testing'
 import {
-  defaultCCloudProjectId, parseCsv, parseFilter, parseJsonRows, rankCCloudResources,
-  shapeResult, toCsv, toJson, toSqlInserts
+  ccloudProjectHint, ccloudRankedForEnv, defaultCCloudProjectId, parseCsv, parseFilter, parseJsonRows,
+  rankCCloudResources, shapeResult, toCsv, toJson, toSqlInserts
 } from './util'
-import type { QueryResult } from '../protocol'
+import type { CCloudConfigResponse, QueryResult } from '../protocol'
 
 const result: QueryResult = {
   kind: 'rows',
@@ -87,6 +87,42 @@ test('rankCCloudResources filters by name/identity/host and ranks project-relate
   const byHost = rankCCloudResources(resources, '', [], '3497')
   assert.deepEqual(byHost.map(({ item }) => item.name), ['ai_trouble_shot'])
   assert.deepEqual(rankCCloudResources(resources, '', [], 'no-match'), [])
+})
+
+test('ccloudRankedForEnv preserves worker project/other grouping and applies search, ccloudProjectHint shows branch only as a hint', () => {
+  const config: CCloudConfigResponse = {
+    path: '/repos/seewo-easygraph',
+    name: 'seewo-easygraph',
+    envs: ['dev'],
+    env: 'dev',
+    resources: [],
+    environments: [{
+      env: 'dev',
+      projectDatabases: [
+        { item: { clusterId: 50, resourceId: 1, resourceType: 'MySQL', name: 'mf_easygraph', masterHost: 'dev.mysql', env: 'dev', production: false }, related: true, score: 110 },
+        { item: { clusterId: 101, resourceId: 2, resourceType: 'MySQL', name: 'mf_easygraph_pro', masterHost: 'pro.mysql', env: 'dev', production: true }, related: true, score: 90 }
+      ],
+      otherResources: [
+        { item: { clusterId: 50, resourceId: 3, resourceType: 'MySQL', name: 'ai_devops', masterHost: 'other.mysql', env: 'dev', production: false }, related: false, score: 0 }
+      ]
+    }]
+  }
+  assert.deepEqual(
+    ccloudRankedForEnv(config, 'dev', '', [], '').map(({ item, related }) => [item.name, related]),
+    [['mf_easygraph', true], ['mf_easygraph_pro', true], ['ai_devops', false]]
+  )
+  assert.deepEqual(
+    ccloudRankedForEnv(config, 'dev', '', [], 'OTHER').map(({ item }) => item.name),
+    ['ai_devops']
+  )
+  assert.deepEqual(
+    ccloudRankedForEnv(null, 'dev', 'seewo-easygraph', []).map(({ item }) => item.name),
+    []
+  )
+  assert.equal(
+    ccloudProjectHint({ id: 'ws-a', name: 'orca-db-studio', path: '/repos/orca-db-studio', branch: 'xiaosenho/razorbill', branches: ['main', 'xiaosenho/razorbill'] }),
+    ' [main, xiaosenho/razorbill] · /repos/orca-db-studio'
+  )
 })
 
 test('export builders and parsers round-trip CSV and JSON', () => {

@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   assertCCloudReadOnlyStatement,
+  buildCCloudEnvironmentGroups,
   ccloudEnvs,
   ccloudQuery,
   deriveCCloudEnv,
+  deriveCCloudEnvFromBranch,
   mapCCloudConfig,
   parseAsciiTable,
   selectDefaultCCloudEnv
@@ -278,8 +280,8 @@ test('db.ccloud.config reads only the opened project, returns auto test env and 
     assert.equal(config.resources[1].resourceType, 'MySQL')
     assert.equal(config.resources[0].psdcloudId, 77)
     assert.equal(config.resources.some((c) => c.resourceType === 'Redis'), false)
-    // Only the focused local project's config was read; no project.list / global scan.
-    assert.equal(host.callsOf('project.list').length, 0)
+    // Only the focused local project's config was read; project.list supplies its real name.
+    assert.equal(host.callsOf('project.list').length, 1)
     assert.equal(host.callsOf('workspace.list').length, 1)
 
     const testResource = config.resources.find((c) => c.env === config.env)!
@@ -519,7 +521,8 @@ test('db.ccloud.projects lists focused project first with SQL resources and db.c
     const projects = await worker.request('db.ccloud.projects', { workspaceId: 'ws-focus' })
     assert.deepEqual(projects.projects.map((item) => item.id), ['ws-focus', 'ws-other'])
     assert.equal(projects.projects[0].path, path.resolve(focusDir))
-    assert.equal(projects.projects[1].name, 'other')
+    assert.equal(projects.projects[0].name, 'focus') // focused workspace displayName
+    assert.equal(projects.projects[1].name, path.basename(otherDir)) // never the branch name 'other'
     // Listing projects reads `.ccloud.yml` of each local project with a config, skipping empty ones.
     const listingCalls = cliCalls(logPath)
     assert.equal(listingCalls.length, 3)
@@ -531,7 +534,7 @@ test('db.ccloud.projects lists focused project first with SQL resources and db.c
     const before = cliCalls(logPath).length
     const chosen = await worker.request('db.ccloud.config', { workspaceId: 'ws-other', path: otherDir })
     assert.equal(chosen.path, path.resolve(otherDir))
-    assert.equal(chosen.name, 'other')
+    assert.equal(chosen.name, path.basename(otherDir))
     assert.equal(chosen.env, 'test') // sampleConfig has a fat/test resource; auto never picks pro
     assert.equal(chosen.envs.includes('pro'), true)
     assert.equal(chosen.resources.filter((item) => item.env === chosen.env).length, 1)
@@ -611,9 +614,10 @@ test('db.ccloud.projects gathers local project.list paths, dedupes and filters e
   try {
     const projects = await worker.request('db.ccloud.projects', { workspaceId: 'ws-focus' })
     assert.deepEqual(projects.projects.map((item) => item.id), [
-      'ws-sql', 'project:proj-sql', 'project:proj-undef'
+      'project:proj-dupe', 'project:proj-sql', 'project:proj-undef'
     ])
-    assert.equal(projects.projects[0].name, 'sql-workspace')
+    assert.equal(projects.projects[0].name, 'duplicate-workspace') // real project name from project.list
+    assert.equal(projects.projects[0].branch, 'main') // branch is only a secondary hint
     assert.equal(projects.projects[1].name, 'seewo-ifpd-basic-services')
     assert.equal(projects.projects[1].path, path.resolve(projSqlDir))
 
@@ -631,7 +635,7 @@ test('db.ccloud.projects gathers local project.list paths, dedupes and filters e
       workspaceId: projects.projects[1].id, path: projects.projects[1].path
     })
     assert.equal(chosen.path, path.resolve(projSqlDir))
-    assert.equal(chosen.name, path.basename(projSqlDir))
+    assert.equal(chosen.name, 'seewo-ifpd-basic-services')
     assert.equal(chosen.env, 'test')
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -755,6 +759,285 @@ test('ccloudQuery serializes CLI invocations with spacing to avoid bursts', asyn
     assert.ok(calls[1].at - calls[0].at >= 120, `gap ${calls[1].at - calls[0].at}ms`)
     assert.ok(calls[2].at - calls[1].at >= 120, `gap ${calls[2].at - calls[1].at}ms`)
   } finally {
+    restoreCli()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('project naming uses project.list/displayName/basename and merges worktrees with branch hints', async () => {
+  const main = await loadBundle()
+  const mainDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-main-'))
+  const wtOne = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-wt1-'))
+  const wtTwo = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-wt2-'))
+  const plainDir = mkdtempSync(path.join(tmpdir(), 'db-studio-proj-plain-'))
+  for (const dir of [mainDir, wtOne, wtTwo, plainDir]) {
+    writeCCloudYaml(dir, ['dev', 'fat', 'pro'])
+    writeCCloudCliConfig(dir, sampleConfig)
+  }
+  const logPath = path.join(mainDir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-one', branch: 'xiaosenho/razorbill', displayName: 'razorbill', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-one', kind: 'worktree', name: 'razorbill', branch: 'xiaosenho/razorbill', path: wtOne, projectId: 'proj-orca', hostId: 'local' },
+          { id: 'ws-two', kind: 'worktree', name: 'review-db-studio', branch: 'xiaosenho/review-db-studio', path: wtTwo, projectId: 'proj-orca', hostId: 'local' },
+          { id: 'ws-main', kind: 'worktree', name: 'main', branch: 'main', path: mainDir, projectId: 'proj-orca', hostId: 'local' },
+          { id: 'ws-plain', kind: 'worktree', name: 'feature-x', branch: 'feature-x', path: plainDir, hostId: null }
+        ]
+      },
+      'project.list': {
+        truncated: false,
+        projects: [
+          { id: 'proj-orca', name: 'orca-db-studio', kind: 'git', hostId: 'local', path: mainDir }
+        ]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const answer = await worker.request('db.ccloud.projects')
+    assert.equal(answer.projects.length, 2)
+    const merged = answer.projects[0]
+    assert.equal(merged.id, 'ws-one') // focused worktree stays default-selectable
+    assert.equal(merged.name, 'orca-db-studio') // real project name wins over branch/displayName
+    assert.equal(merged.path, path.resolve(wtOne))
+    assert.equal(merged.projectId, 'proj-orca')
+    assert.equal(merged.branch, 'xiaosenho/razorbill')
+    assert.deepEqual(merged.branches?.sort(), ['main', 'xiaosenho/razorbill', 'xiaosenho/review-db-studio'])
+    assert.equal(merged.name.includes('razorbill'), false)
+    assert.equal(answer.projects[1].name, path.basename(plainDir)) // basename fallback, never branch 'feature-x'
+
+    // resolveOpenedProject uses the same naming chain.
+    const config = await worker.request('db.ccloud.config', { workspaceId: 'ws-one' })
+    assert.equal(config.name, 'orca-db-studio')
+    const byPath = await worker.request('db.ccloud.config', { workspaceId: 'ws-plain', path: plainDir })
+    assert.equal(byPath.name, path.basename(plainDir))
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    for (const dir of [mainDir, wtOne, wtTwo, plainDir]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('workspace.changed auto-refreshes CCloud config/projects, active view and workbench path', async () => {
+  const main = await loadBundle()
+  const firstDir = mkdtempSync(path.join(tmpdir(), 'db-studio-switch-a-'))
+  const secondDir = mkdtempSync(path.join(tmpdir(), 'db-studio-switch-b-'))
+  writeCCloudYaml(firstDir, ['dev', 'pro'])
+  writeCCloudYaml(secondDir, ['fat', 'pro'])
+  writeCCloudCliConfig(firstDir, sampleConfig)
+  writeCCloudCliConfig(secondDir, {
+    version: 1,
+    apps: [
+      { clusterId: 50, envType: 'fat', projectName: 'second-project', appName: 'second-server' },
+      { clusterId: 101, envType: 'pro', projectName: 'second-project', appName: 'second-server' }
+    ],
+    clusters: [{ id: 50, name: 'IT测试集群' }, { id: 101, name: '阿里云新集群' }],
+    resources: {
+      MySQL: [
+        { clusterId: 50, resourceId: 5510, resourceType: 'MySQL', name: 'second_fat', masterHost: 'second.fat.mysql' },
+        { clusterId: 101, resourceId: 5511, resourceType: 'MySQL', name: 'second_pro', masterHost: 'second.pro.mysql' }
+      ]
+    }
+  })
+  const logPath = path.join(firstDir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, sampleConfig)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-a', branch: 'xiaosenho/dev', displayName: 'dev-branch-name', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-a', kind: 'worktree', name: 'dev-branch-name', branch: 'xiaosenho/dev', path: firstDir, projectId: 'p-a', hostId: 'local' },
+          { id: 'ws-b', kind: 'worktree', name: 'fat-branch-name', branch: 'xiaosenho/fat', path: secondDir, projectId: 'p-b', hostId: null }
+        ]
+      },
+      'project.list': {
+        truncated: false,
+        projects: [
+          { id: 'p-a', name: 'first-project', kind: 'git', hostId: 'local', path: firstDir },
+          { id: 'p-b', name: 'second-project', kind: 'git', hostId: 'local', path: secondDir }
+        ]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host, events: ['workspace.changed', 'workspace.created', 'workspace.removed'] })
+  try {
+    // Initial context subscription does not post a spurious change.
+    assert.equal(worker.posts.length, 0)
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'ws-b', branch: 'xiaosenho/fat', displayName: 'fat-branch-name', terminals: [] }
+    })
+    const post = worker.posts.find((item) => item.event === 'db.workspaceChanged')
+    assert.ok(post, 'expected db.workspaceChanged post')
+    assert.equal((post.payload as { workspaceId?: string }).workspaceId, 'ws-b')
+    assert.equal((post.payload as { branch?: string }).branch, 'xiaosenho/fat')
+    const workbenchPath = (post.payload as { workbenchPath?: string }).workbenchPath
+    assert.ok(workbenchPath?.endsWith(path.join('.orca', 'db-studio', 'workbench.dbstudio')))
+    assert.equal(readFileSync(workbenchPath!, 'utf8').includes('"tabs"'), true)
+    assert.equal(workbenchPath!.startsWith(path.resolve(secondDir)), true)
+
+    const state = await worker.request('db.workspace.state', { workspaceId: 'ws-b' })
+    assert.equal(state.workspaceId, 'ws-b')
+    assert.equal(state.ccloudConfig.path, path.resolve(secondDir))
+    assert.equal(state.ccloudConfig.name, 'second-project')
+    assert.equal(state.ccloudConfig.env, 'test') // fat branch -> test env
+    assert.equal(state.ccloudConfig.resources.some((item) => item.name === 'second_fat'), true)
+    assert.equal(state.ccloudProjects.some((item) => item.name === 'second-project'), true)
+    assert.equal(state.ccloudProjects.some((item) => item.name === 'first-project'), true)
+
+    // Bounded CLI usage: config show is called at most once per distinct project path during the switch.
+    const calls = cliCalls(logPath)
+    assert.equal(calls.every((call) => call.args.join(' ') === 'config show'), true)
+    assert.ok(new Set(calls.map((call) => call.cwd)).size <= 2)
+    assert.equal(calls.filter((call) => call.cwd === realpathSync(secondDir)).length, 1)
+
+    // workspace.created / workspace.removed invalidate the cached state.
+    const before = cliCalls(logPath).length
+    await worker.emit('workspace.created', { workspaceId: 'ws-new', workspaceListId: 'ws-new', kind: 'worktree', path: secondDir, branch: 'xiaosenho/fat' })
+    await worker.request('db.workspace.state', { workspaceId: 'ws-b' })
+    assert.ok(cliCalls(logPath).length > before)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
+    restoreCli()
+    for (const dir of [firstDir, secondDir]) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const teamConfig: CCloudRepoConfig = {
+  version: 1,
+  apps: [
+    { appName: '希沃智图-后端', projectName: '希沃智图', teamId: 'team-dev', clusterId: 50, envType: 'dev', envName: 'dev' },
+    { appName: '希沃智图-后端', projectName: '希沃智图', teamId: 'team-fat', clusterId: 51, envType: 'fat', envName: 'fat' },
+    { appName: '希沃智图-后端', projectName: '希沃智图', teamId: 'team-pro', clusterId: 101, envType: 'pro', envName: 'pro' },
+    { appName: '别的团队-后端', projectName: '别的团队', teamId: 'team-dev', clusterId: 50, envType: 'dev', envName: 'dev' }
+  ],
+  clusters: [
+    { id: 50, name: '内网集群' },
+    { id: 51, name: 'IT测试集群' },
+    { id: 101, name: '阿里云新集群' }
+  ],
+  resources: {
+    MySQL: [
+      { clusterId: 50, resourceId: 4895, resourceType: 'MySQL', name: 'mf_easygraph', identity: 'mf_easygraph', masterHost: 'mysql-dev-6.paas.cvtecs.com', teamId: 'team-dev' },
+      { clusterId: 50, resourceId: 4713, resourceType: 'MySQL', name: 'ai_devops', identity: 'ai_devops', masterHost: 'sr-dev-mysql8-master-2.sr.cvte.cn', teamId: 'team-dev' },
+      { clusterId: 51, resourceId: 5510, resourceType: 'MySQL', name: 'mf_easygraph', identity: 'mf_easygraph', masterHost: 'mysql-fat-6.paas.cvtecs.com', teamId: 'team-fat' },
+      { clusterId: 51, resourceId: 5511, resourceType: 'MySQL', name: 'other_team_fat', identity: 'other_team_fat', masterHost: 'fat-other.mysql', teamId: 'team-fat' },
+      { clusterId: 101, resourceId: 16918, resourceType: 'PolarDB', name: 'mf_easygraph', identity: 'mf_easygraph', masterHost: 'seewo-dataverse-org-rwsplit.rwlb.rds.aliyuncs.com', teamId: 'team-pro' }
+    ]
+  }
+}
+
+test('deriveCCloudEnvFromBranch and selectDefaultCCloudEnv never auto-select production', () => {
+  assert.equal(deriveCCloudEnvFromBranch('xiaosenho/dev'), 'dev')
+  assert.equal(deriveCCloudEnvFromBranch('feature/dev-login'), 'dev')
+  assert.equal(deriveCCloudEnvFromBranch('xiaosenho/fat'), 'test')
+  assert.equal(deriveCCloudEnvFromBranch('test/foo'), 'test')
+  assert.equal(deriveCCloudEnvFromBranch('main'), 'pro')
+  assert.equal(deriveCCloudEnvFromBranch('release/pro'), 'pro')
+  assert.equal(deriveCCloudEnvFromBranch('feature/unknown'), undefined)
+
+  const resources = mapCCloudConfig(teamConfig, '/repos/seewo-easygraph', 'seewo-easygraph')
+  assert.equal(selectDefaultCCloudEnv(resources, 'xiaosenho/dev'), 'dev')
+  assert.equal(selectDefaultCCloudEnv(resources, 'xiaosenho/fat'), 'test')
+  assert.equal(selectDefaultCCloudEnv(resources, 'main'), 'test') // never pro
+  assert.equal(selectDefaultCCloudEnv(resources, 'release/pro'), 'test') // never pro
+  assert.equal(selectDefaultCCloudEnv(resources.filter((r) => r.env === 'pro'), 'main'), 'unknown')
+})
+
+test('buildCCloudEnvironmentGroups links resources by (teamId, clusterId) and name similarity', () => {
+  const { environments, resources } = buildCCloudEnvironmentGroups(teamConfig, 'seewo-easygraph', '/repos/seewo-easygraph')
+  assert.deepEqual(environments.map((group) => group.env), ['pro', 'test', 'dev'])
+  const dev = environments.find((group) => group.env === 'dev')!
+  assert.deepEqual(dev.projectDatabases.map((entry) => entry.item.name), ['mf_easygraph'])
+  assert.deepEqual(dev.otherResources.map((entry) => entry.item.name), ['ai_devops'])
+  assert.equal(dev.projectDatabases[0].related, true)
+  assert.equal(dev.otherResources[0].related, false)
+  const test = environments.find((group) => group.env === 'test')!
+  assert.deepEqual(test.projectDatabases.map((entry) => entry.item.name), ['mf_easygraph'])
+  assert.deepEqual(test.otherResources.map((entry) => entry.item.name), ['other_team_fat'])
+  const pro = environments.find((group) => group.env === 'pro')!
+  assert.deepEqual(pro.projectDatabases.map((entry) => entry.item.name), ['mf_easygraph'])
+  assert.equal(pro.projectDatabases[0].item.production, true)
+  assert.equal(resources.length, 5)
+})
+
+test('db.ccloud.resolve returns branch-derived project/env/primary database for agents', async () => {
+  const main = await loadBundle()
+  const dir = mkdtempSync(path.join(tmpdir(), 'db-studio-resolve-'))
+  writeCCloudYaml(dir, ['dev', 'fat', 'pro'])
+  writeCCloudCliConfig(dir, teamConfig)
+  const logPath = path.join(dir, 'cli-calls.log')
+  const restoreCli = installFakeCCloudCli(logPath, teamConfig)
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-easygraph', branch: 'xiaosenho/dev', displayName: 'dev', terminals: [] },
+      'workspace.list': {
+        truncated: false,
+        workspaces: [
+          { id: 'ws-easygraph', kind: 'worktree', name: 'dev', branch: 'xiaosenho/dev', path: dir, projectId: 'p-easygraph', hostId: 'local' }
+        ]
+      },
+      'project.list': {
+        truncated: false,
+        projects: [{ id: 'p-easygraph', name: 'seewo-easygraph', kind: 'git', hostId: 'local', path: dir }]
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const dev = await worker.request('db.ccloud.resolve')
+    assert.equal(dev.path, path.resolve(dir))
+    assert.equal(dev.name, 'seewo-easygraph')
+    assert.equal(dev.branch, 'xiaosenho/dev')
+    assert.equal(dev.env, 'dev')
+    assert.equal(dev.envSource, 'branch')
+    assert.deepEqual(dev.envs, ['pro', 'test', 'dev'])
+    assert.equal(dev.primaryDatabase?.related, true)
+    assert.equal(dev.primaryDatabase?.item.name, 'mf_easygraph')
+    assert.equal(dev.primaryDatabase?.item.resourceId, 4895)
+    assert.equal(dev.primaryDatabase?.item.production, false)
+    assert.deepEqual(dev.projectDatabases.map((entry) => entry.item.name), ['mf_easygraph'])
+    assert.deepEqual(dev.otherResources.map((entry) => entry.item.name), ['ai_devops'])
+    assert.equal(dev.environments.find((group) => group.env === 'pro')?.projectDatabases[0].item.production, true)
+
+    host.respond('workspace.readContext', { workspaceId: 'ws-easygraph', branch: 'xiaosenho/fat', displayName: 'fat', terminals: [] })
+    const fat = await worker.request('db.ccloud.resolve')
+    assert.equal(fat.env, 'test')
+    assert.equal(fat.primaryDatabase?.item.name, 'mf_easygraph')
+    assert.equal(fat.primaryDatabase?.item.resourceId, 5510)
+
+    host.respond('workspace.readContext', { workspaceId: 'ws-easygraph', branch: 'main', displayName: 'main', terminals: [] })
+    const mainBranch = await worker.request('db.ccloud.resolve')
+    assert.notEqual(mainBranch.env, 'pro')
+    assert.equal(mainBranch.primaryDatabase?.item.production, false)
+
+    // Only production resources exist: never auto-select a production DB.
+    writeCCloudCliConfig(dir, {
+      version: 1,
+      apps: [{ clusterId: 101, envType: 'pro', projectName: '希沃智图', appName: '希沃智图-后端' }],
+      clusters: [{ id: 101, name: '阿里云新集群' }],
+      resources: { MySQL: [{ clusterId: 101, resourceId: 16918, resourceType: 'MySQL', name: 'mf_easygraph' }] }
+    })
+    const proOnly = await worker.request('db.ccloud.resolve')
+    assert.equal(proOnly.primaryDatabase, null)
+    assert.equal(proOnly.envs.includes('pro'), true)
+
+    // Bounded: only `config show` calls, never global project list / search resource sweeps.
+    const calls = cliCalls(logPath)
+    assert.ok(calls.length > 0)
+    assert.equal(calls.every((call) => call.args.join(' ') === 'config show'), true)
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+  } finally {
+    await worker.deactivate()
     restoreCli()
     rmSync(dir, { recursive: true, force: true })
   }

@@ -4,12 +4,17 @@ import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { ConnectionStore } from './connections-store'
 import { DEFAULT_PORT, validateConnectionInput } from './connections'
-import { ccloudEnvs, mapCCloudConfig, readCCloudConfig, runCCloudCli, selectDefaultCCloudEnv } from './ccloud'
+import {
+  buildCCloudEnvironmentGroups, ccloudEnvs, mapCCloudConfig, readCCloudConfig, runCCloudCli, selectDefaultCCloudEnv
+} from './ccloud'
 import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
   CCloudConfigResponse,
   CCloudProject,
+  CCloudRankedResource,
+  CCloudRepoConfig,
+  CCloudResolveResponse,
   ConnectionMeta,
   DdlResponse,
   EditResponse,
@@ -21,7 +26,8 @@ import type {
   TableDetailsResponse,
   TableInfo,
   WorkbenchIntent,
-  WorkbenchOpenIntent
+  WorkbenchOpenIntent,
+  WorkspaceStateResponse
 } from './protocol'
 import { QueryError, assertReadOnlyStatement, hasMultipleStatements, normalizeResult } from './query'
 import { buildEditStatement, type SqlStatement } from './sqlgen'
@@ -72,14 +78,22 @@ function workspacePathFromInput(raw: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
 
+type FocusedContext = { workspaceId?: string; branch?: string; displayName?: string }
+
+async function focusedContext(orca: OrcaWorkerApi): Promise<FocusedContext | null> {
+  try {
+    const context = await orca.host.call('workspace.readContext', undefined) as {
+      workspaceId?: string; branch?: string; displayName?: string
+    } | null
+    return context
+  } catch { /* best-effort */ }
+  return null
+}
+
 async function focusedWorkspaceId(orca: OrcaWorkerApi, raw?: unknown): Promise<string | undefined> {
   const provided = workspaceIdFromInput(raw)
   if (provided) return provided
-  try {
-    const context = await orca.host.call('workspace.readContext', undefined) as { workspaceId?: string } | null
-    return context?.workspaceId
-  } catch { /* best-effort */ }
-  return undefined
+  return (await focusedContext(orca))?.workspaceId
 }
 
 async function localWorkspaceRows(orca: OrcaWorkerApi): Promise<LocalWorkspaceRow[]> {
@@ -182,8 +196,18 @@ async function resolveWorkbenchFile(orca: OrcaWorkerApi, preferredWorkspaceId?: 
   return { workspaceId: workspace.id, path: file, relativePath }
 }
 
-type LocalWorkspaceRow = { id: string; name?: string; project?: string | null; path: string; hostId?: string | null }
+type LocalWorkspaceRow = {
+  id: string
+  name?: string
+  project?: string | null
+  projectId?: string | null
+  path: string
+  branch?: string | null
+  hostId?: string | null
+}
 type LocalProjectRow = { id: string; name?: string; path: string; hostId?: string | null }
+type OpenedProject = { path: string; name: string; id?: string; branch?: string }
+type ConfigCache = Map<string, Promise<CCloudRepoConfig | null>>
 
 async function localProjectRows(orca: OrcaWorkerApi): Promise<LocalProjectRow[]> {
   try {
@@ -196,46 +220,156 @@ async function localProjectRows(orca: OrcaWorkerApi): Promise<LocalProjectRow[]>
   return []
 }
 
+function resolveSafe(value: string): string {
+  try { return path.resolve(value) } catch { return value }
+}
+
+function sameOrInside(candidate: string, parent: string): boolean {
+  return candidate === parent || candidate.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`)
+}
+
+/** Matches a workspace/worktree to its real project via `projectId`, exact path or longest ancestor path. */
+function matchProject(
+  projects: LocalProjectRow[],
+  projectId: string | null | undefined,
+  resolved: string
+): LocalProjectRow | undefined {
+  if (projectId) {
+    const byId = projects.find((item) => item.id === projectId)
+    if (byId) return byId
+  }
+  const exact = projects.find((item) => resolveSafe(item.path) === resolved)
+  if (exact) return exact
+  const ancestors = projects
+    .map((item) => ({ item, path: resolveSafe(item.path) }))
+    .filter((entry) => sameOrInside(resolved, entry.path))
+    .sort((a, b) => b.path.length - a.path.length)
+  return ancestors[0]?.item
+}
+
+/** Real project name from project.list, then focused workspace displayName, then path basename. Never a branch name. */
+function projectLabel(
+  project: LocalProjectRow | undefined,
+  context: FocusedContext | null,
+  workspaceId: string | undefined,
+  resolved: string
+): string {
+  return project?.name?.trim()
+    || (context && context.workspaceId === workspaceId ? context.displayName?.trim() : '')
+    || path.basename(resolved)
+}
+
+function branchHint(row?: LocalWorkspaceRow): string | undefined {
+  return row?.branch?.trim() || row?.name?.trim() || undefined
+}
+
 /** Resolves the explicitly chosen or focused local project; never falls back to an arbitrary workspace. */
-async function resolveOpenedProject(orca: OrcaWorkerApi, raw?: unknown): Promise<{ path: string; name: string; id?: string } | null> {
+async function resolveOpenedProject(orca: OrcaWorkerApi, raw?: unknown): Promise<OpenedProject | null> {
   const explicitPath = workspacePathFromInput(raw)
-  const contextId = explicitPath ? undefined : await focusedWorkspaceId(orca, raw)
-  const local = await localWorkspaceRows(orca)
+  const context = await focusedContext(orca)
+  const workspaceId = explicitPath ? undefined : (workspaceIdFromInput(raw) ?? context?.workspaceId)
+  const [local, projects] = await Promise.all([localWorkspaceRows(orca), localProjectRows(orca)])
   let match: LocalWorkspaceRow | undefined
   let resolved: string
   if (explicitPath) {
-    resolved = path.resolve(explicitPath)
-    match = local.find((item) => path.resolve(item.path) === resolved)
+    resolved = resolveSafe(explicitPath)
+    match = local.find((item) => resolveSafe(item.path) === resolved)
   } else {
-    match = contextId ? local.find((item) => item.id === contextId) : undefined
+    match = workspaceId ? local.find((item) => item.id === workspaceId) : undefined
     if (!match) return null
-    resolved = path.resolve(match.path)
+    resolved = resolveSafe(match.path)
   }
+  const project = matchProject(projects, match?.projectId, resolved)
   return {
     path: resolved,
-    name: match?.name?.trim() || match?.project?.trim() || path.basename(resolved),
-    ...(match?.id ? { id: match.id } : {})
+    name: projectLabel(project, context, match?.id, resolved),
+    ...(match?.id ? { id: match.id } : {}),
+    ...(branchHint(match) ? { branch: branchHint(match) } : {})
   }
 }
 
+async function focusedBranch(orca: OrcaWorkerApi, raw?: unknown, project?: OpenedProject | null): Promise<string | undefined> {
+  const context = await focusedContext(orca)
+  const explicitPath = workspacePathFromInput(raw)
+  const workspaceId = explicitPath ? undefined : (workspaceIdFromInput(raw) ?? context?.workspaceId)
+  if (!explicitPath && workspaceId && context?.workspaceId === workspaceId && context.branch) return context.branch
+  if (project?.id) {
+    const local = await localWorkspaceRows(orca)
+    const row = local.find((item) => item.id === project.id)
+    if (row?.branch) return row.branch
+  }
+  return !explicitPath ? context?.branch : undefined
+}
+
+function cachedConfigShow(repoPath: string, cache?: ConfigCache): Promise<CCloudRepoConfig | null> {
+  if (!cache) return readCCloudConfig(repoPath)
+  const key = resolveSafe(repoPath)
+  let promise = cache.get(key)
+  if (!promise) {
+    promise = readCCloudConfig(repoPath)
+    cache.set(key, promise)
+  }
+  return promise
+}
+
 /** Lists local projects whose `.ccloud.yml` has SQL-capable resources (focused first). Explicit dialog action only. */
-async function ccloudProjectsForDialog(orca: OrcaWorkerApi, raw?: unknown): Promise<{ projects: CCloudProject[] }> {
-  const contextId = await focusedWorkspaceId(orca, raw)
-  const local = await localWorkspaceRows(orca)
+async function ccloudProjectsForDialog(
+  orca: OrcaWorkerApi,
+  raw?: unknown,
+  cache?: ConfigCache
+): Promise<{ projects: CCloudProject[] }> {
+  const context = await focusedContext(orca)
+  const contextId = workspaceIdFromInput(raw) ?? context?.workspaceId
+  const [local, projects] = await Promise.all([localWorkspaceRows(orca), localProjectRows(orca)])
   const focused = contextId ? local.find((item) => item.id === contextId) : undefined
   const orderedWorkspaces = [...(focused ? [focused] : []), ...local.filter((item) => item !== focused)]
-  const candidates = [
-    ...orderedWorkspaces.map((item) => ({
-      id: item.id,
-      name: item.name?.trim() || item.project?.trim() || path.basename(path.resolve(item.path)),
-      path: path.resolve(item.path)
-    })),
-    ...(await localProjectRows(orca)).map((item) => ({
-      id: `project:${item.id}`,
-      name: item.name?.trim() || path.basename(path.resolve(item.path)),
-      path: path.resolve(item.path)
-    }))
-  ]
+
+  // Merge worktrees of the same project into one dropdown entry; branch names are hints only.
+  type Group = { rows: LocalWorkspaceRow[]; project?: LocalProjectRow; focused?: LocalWorkspaceRow }
+  const groups = new Map<string, Group>()
+  for (const row of orderedWorkspaces) {
+    const resolved = resolveSafe(row.path)
+    const project = matchProject(projects, row.projectId, resolved)
+    const key = project ? `project:${project.id}` : `path:${resolved}`
+    const group = groups.get(key) ?? { rows: [], project }
+    group.rows.push(row)
+    if (row.id === contextId) group.focused = row
+    groups.set(key, group)
+  }
+  const fromWorkspaces: CCloudProject[] = []
+  for (const group of groups.values()) {
+    const primary = group.focused ?? group.rows[0]
+    const resolved = resolveSafe(primary.path)
+    const branches = [...new Set(group.rows.map(branchHint).filter((branch): branch is string => Boolean(branch)))]
+    fromWorkspaces.push({
+      id: group.focused ? group.focused.id : (group.project ? `project:${group.project.id}` : primary.id),
+      name: projectLabel(group.project, context, group.focused?.id ?? primary.id, resolved),
+      path: resolved,
+      ...(branches[0] ? { branch: branches[0] } : {}),
+      ...(branches.length > 1 ? { branches } : {}),
+      ...(group.project ? { projectId: group.project.id } : {})
+    })
+  }
+  const workspacePaths = new Set(fromWorkspaces.map((item) => item.path))
+  const groupedProjectIds = new Set(
+    [...groups.values()].map((group) => group.project?.id).filter((id): id is string => Boolean(id))
+  )
+  const fromProjects: CCloudProject[] = projects
+    .filter((item) => {
+      if (groupedProjectIds.has(item.id)) return false
+      const resolved = resolveSafe(item.path)
+      return !workspacePaths.has(resolved) && ![...workspacePaths].some((used) => sameOrInside(resolved, used))
+    })
+    .map((item) => {
+      const resolved = resolveSafe(item.path)
+      return {
+        id: `project:${item.id}`,
+        name: projectLabel(item, null, undefined, resolved),
+        path: resolved,
+        ...(item.name?.trim() ? { projectId: item.id } : {})
+      }
+    })
+  const candidates = [...fromWorkspaces, ...fromProjects]
   const unique: CCloudProject[] = []
   const seen = new Set<string>()
   for (const item of candidates) {
@@ -252,22 +386,22 @@ async function ccloudProjectsForDialog(orca: OrcaWorkerApi, raw?: unknown): Prom
     }
     withConfig.push(item)
   }
-  const projects: CCloudProject[] = []
+  const result: CCloudProject[] = []
   const concurrency = 4
   for (let i = 0; i < withConfig.length; i += concurrency) {
     const batch = withConfig.slice(i, i + concurrency)
-    const results = await Promise.all(batch.map(async (item) => {
+    const answers = await Promise.all(batch.map(async (item) => {
       try {
-        const config = await readCCloudConfig(item.path)
+        const config = await cachedConfigShow(item.path, cache)
         if (!config) return null
         return mapCCloudConfig(config, item.path, item.name).length > 0 ? item : null
       } catch {
         return null // unreadable or invalid config; never offer an unusable project
       }
     }))
-    for (const result of results) if (result) projects.push(result)
+    for (const answer of answers) if (answer) result.push(answer)
   }
-  return { projects }
+  return { projects: result }
 }
 
 const CCloudConfigMissing = '当前项目未找到 .ccloud.yml，可在项目根目录运行 ccloud-cli config init'
@@ -275,7 +409,8 @@ const CCloudConfigMissing = '当前项目未找到 .ccloud.yml，可在项目根
 async function ccloudConfigForOpenedProject(
   orca: OrcaWorkerApi,
   raw?: unknown,
-  resolved?: { path: string; name: string; id?: string } | null
+  resolved?: OpenedProject | null,
+  cache?: ConfigCache
 ): Promise<CCloudConfigResponse> {
   const project = resolved === undefined ? await resolveOpenedProject(orca, raw) : resolved
   if (!project) {
@@ -289,24 +424,68 @@ async function ccloudConfigForOpenedProject(
   } catch {
     return fail(CCloudConfigMissing)
   }
-  let config
+  let config: CCloudRepoConfig | null
   try {
-    config = await readCCloudConfig(project.path)
+    config = await cachedConfigShow(project.path, cache)
   } catch (error) {
     return fail(safeError(error))
   }
   if (!config) return fail(CCloudConfigMissing)
-  const resources = mapCCloudConfig(config, project.path, project.name)
-  const appNames = [...new Set((config.apps ?? [])
-    .map((app) => app.appName?.trim())
-    .filter((name): name is string => Boolean(name)))]
+  const branch = await focusedBranch(orca, raw, project)
+  const { environments, appNames, resources } = buildCCloudEnvironmentGroups(config, project.name, project.path)
+  const env = selectDefaultCCloudEnv(resources, branch)
+  const group = environments.find((entry) => entry.env === env)
   return {
     path: project.path,
     name: project.name,
     resources,
     envs: ccloudEnvs(resources),
-    env: selectDefaultCCloudEnv(resources),
-    ...(appNames.length ? { appNames } : {})
+    env,
+    envSource: branch ? 'branch' : 'default',
+    ...(branch ? { branch } : {}),
+    ...(appNames.length ? { appNames } : {}),
+    environments,
+    projectDatabases: group?.projectDatabases ?? [],
+    otherResources: group?.otherResources ?? []
+  }
+}
+
+/** Stable read-only resolution of the current workspace's project, environment and primary database. */
+async function ccloudResolveForWorkspace(orca: OrcaWorkerApi, raw?: unknown): Promise<CCloudResolveResponse> {
+  const empty = (error?: string): CCloudResolveResponse => ({
+    path: '', name: '', env: 'unknown', envs: [], environments: [],
+    primaryDatabase: null, projectDatabases: [], otherResources: [], ...(error ? { error } : {})
+  })
+  const project = await resolveOpenedProject(orca, raw)
+  if (!project) return empty('未找到当前打开的本地项目，请先在 Orca 打开一个项目或文件夹。')
+  let config: CCloudRepoConfig | null
+  try {
+    await fsp.access(path.join(project.path, '.ccloud.yml'))
+    config = await readCCloudConfig(project.path)
+  } catch (error) {
+    return { ...empty(safeError(error)), path: project.path, name: project.name }
+  }
+  if (!config) return { ...empty(CCloudConfigMissing), path: project.path, name: project.name }
+  const branch = await focusedBranch(orca, raw, project)
+  const { environments, resources } = buildCCloudEnvironmentGroups(config, project.name, project.path)
+  const env = selectDefaultCCloudEnv(resources, branch)
+  const group = environments.find((entry) => entry.env === env)
+  const projectDatabases = group?.projectDatabases ?? []
+  const otherResources = group?.otherResources ?? []
+  // Never auto-select a production database.
+  const primaryDatabase: CCloudRankedResource | null = projectDatabases.find((entry) => !entry.item.production) ?? null
+  return {
+    workspaceId: project.id,
+    path: project.path,
+    name: project.name,
+    ...(branch ? { branch } : {}),
+    env,
+    envSource: branch ? 'branch' : 'default',
+    envs: ccloudEnvs(resources),
+    environments,
+    primaryDatabase,
+    projectDatabases,
+    otherResources
   }
 }
 
@@ -451,6 +630,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     { ok: true; connection: ConnectionMeta; reused?: boolean } | { ok: false; error: string }
   > => {
     await migration
+    cachedState = null
     try {
       // Test before saving so saved connections are known to be reachable.
       const validated = validateConnectionInput(connection)
@@ -494,6 +674,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('db.connections.delete', async ({ id }) => {
     await migration
+    cachedState = null
     await pool.evict(id)
     dropTableCache(id)
     const result = await store.delete(id)
@@ -503,6 +684,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('db.connections.active', async ({ id }) => {
     await migration
+    cachedState = null
     const activeId = await store.setActive(id)
     changed(orca, await store.list(), activeId)
     return { activeId }
@@ -799,9 +981,87 @@ export default function activate(orca: OrcaWorkerApi): void {
     return ccloudConfigForOpenedProject(orca, input)
   })
 
+  // Stable read-only resolution for agents: no manual DB selection required.
+  orca.panels.handle('db.ccloud.resolve', async (input): Promise<CCloudResolveResponse> => {
+    await migration
+    return ccloudResolveForWorkspace(orca, input)
+  })
+
+  const computeWorkspaceState = async (workspaceId?: string, override?: FocusedContext): Promise<WorkspaceStateResponse> => {
+    await migration
+    const context = override ?? await focusedContext(orca)
+    const id = workspaceId ?? context?.workspaceId
+    const scope = id ? { workspaceId: id } : undefined
+    const cache: ConfigCache = new Map()
+    const [resolved, projectList, connections, activeId] = await Promise.all([
+      resolveOpenedProject(orca, scope),
+      ccloudProjectsForDialog(orca, scope, cache),
+      store.list(),
+      store.activeId()
+    ])
+    const ccloudConfig = await ccloudConfigForOpenedProject(orca, scope, resolved, cache)
+    let workbenchPath: string | undefined
+    try {
+      workbenchPath = (await resolveWorkbenchFile(orca, id)).path
+    } catch { /* best-effort */ }
+    return {
+      workspaceId: id,
+      branch: context?.branch,
+      displayName: context?.displayName,
+      workbenchPath,
+      ccloudConfig,
+      ccloudProjects: projectList.projects,
+      connections,
+      activeId
+    }
+  }
+  let cachedState: { at: number; workspaceId?: string; state: WorkspaceStateResponse } | null = null
+  const stateForWorkspace = async (workspaceId?: string): Promise<WorkspaceStateResponse> => {
+    if (cachedState && cachedState.workspaceId === workspaceId && Date.now() - cachedState.at < 5000) {
+      return cachedState.state
+    }
+    const state = await computeWorkspaceState(workspaceId)
+    cachedState = { at: Date.now(), workspaceId, state }
+    return state
+  }
+  orca.panels.handle('db.workspace.state', async (input): Promise<WorkspaceStateResponse> => {
+    return stateForWorkspace(workspaceIdFromInput(input))
+  })
+
+  let refreshChain: Promise<void> = Promise.resolve()
+  let seenInitialContext = false
+  orca.events.on('workspace.changed', ({ context }) => {
+    const id = context?.workspaceId
+    // The first delivery is the current context on subscribe, not a focus change.
+    if (!seenInitialContext) {
+      seenInitialContext = true
+      cachedState = null
+      return Promise.resolve()
+    }
+    cachedState = null
+    refreshChain = refreshChain.then(async () => {
+      const state = await computeWorkspaceState(id, {
+        workspaceId: id,
+        branch: context?.branch,
+        displayName: context?.displayName
+      })
+      cachedState = { at: Date.now(), workspaceId: id, state }
+      orca.panels.post('db.workspaceChanged', {
+        workspaceId: id ?? state.workspaceId,
+        branch: state.branch,
+        displayName: state.displayName,
+        workbenchPath: state.workbenchPath
+      })
+    }).catch(() => { /* workspace refresh is best-effort */ })
+    return refreshChain
+  })
+  orca.events.on('workspace.created', () => { cachedState = null })
+  orca.events.on('workspace.removed', () => { cachedState = null })
+
   // Explicit user action from the connection dialog only; writes `.ccloud.yml` in the opened project.
   orca.panels.handle('db.ccloud.init', async (input): Promise<CCloudConfigResponse> => {
     await migration
+    cachedState = null
     const project = await resolveOpenedProject(orca, input)
     if (!project) {
       return { path: '', name: '', resources: [], envs: [], error: '未找到当前打开的本地项目，请先在 Orca 打开一个项目或文件夹。' }

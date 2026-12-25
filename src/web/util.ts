@@ -1,5 +1,7 @@
 // Small helpers for the workbench: escaping, exports, client-side result shaping and host bridge.
-import type { CCloudProject, Cell, FilterSpec, QueryResult, SortSpec } from '../protocol'
+import type {
+  CCloudConfigResponse, CCloudProject, CCloudRankedResource, Cell, FilterSpec, QueryResult, SortSpec
+} from '../protocol'
 
 /** Only default to the focused workspace; never auto-select an arbitrary first CCloud project. */
 export function defaultCCloudProjectId(frameWorkspaceId: string, projects: CCloudProject[]): string {
@@ -42,6 +44,31 @@ export function rankCCloudResources<T extends { name: string; identity?: string;
       .some((field) => field.toLowerCase().includes(query)))
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map(({ item, related }) => ({ item, related }))
+}
+
+/** Uses the worker's project -> environment -> databases mapping when present; keeps client-side filtering. */
+export function ccloudRankedForEnv(
+  config: CCloudConfigResponse | null,
+  env: string,
+  projectName: string,
+  appNames: string[],
+  filter = ''
+): CCloudRankedResource[] {
+  const group = config?.environments?.find((item) => item.env === env)
+  const ranked: CCloudRankedResource[] = group
+    ? [...group.projectDatabases, ...group.otherResources]
+    : rankCCloudResources((config?.resources ?? []).filter((item) => item.env === env), projectName, appNames)
+        .map(({ item, related }, index) => ({ item, related, score: -index }))
+  const query = filter.trim().toLowerCase()
+  if (!query) return ranked
+  return ranked.filter(({ item }) => [item.name, item.identity ?? '', item.masterHost ?? '']
+    .some((field) => field.toLowerCase().includes(query)))
+}
+
+/** Secondary hint for a project dropdown entry; never replaces the real project name. */
+export function ccloudProjectHint(project: CCloudProject): string {
+  const branches = project.branches?.length ? project.branches : project.branch ? [project.branch] : []
+  return `${branches.length ? ` [${branches.join(', ')}]` : ''} · ${project.path}`
 }
 
 /** Compact filter syntax: `>10`, `<=5`, `=x`, `!=x`, `NULL`, `!NULL`, plain text = contains. */

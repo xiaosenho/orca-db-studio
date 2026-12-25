@@ -9,6 +9,8 @@ import type {
   CCloudApp,
   CCloudCluster,
   CCloudConfigResource,
+  CCloudEnvironmentGroup,
+  CCloudRankedResource,
   CCloudRepoConfig,
   CCloudResourceCandidate,
   Cell
@@ -262,6 +264,7 @@ export function mapCCloudConfig(
           : {}),
         production,
         ...(resource.identity ? { identity: String(resource.identity) } : {}),
+        ...(resource.teamId ? { teamId: String(resource.teamId) } : {}),
         repoName,
         repoPath
       })
@@ -286,10 +289,110 @@ export function ccloudEnvs(resources: CCloudResourceCandidate[]): string[] {
   })
 }
 
-/** 'auto' resolves to test (fat/test/qa), then dev, then any non-pro env; never pro. */
-export function selectDefaultCCloudEnv(resources: CCloudResourceCandidate[]): string {
+/** Maps a focused branch to a CCloud environment; production/main/master never auto-select pro. */
+export function deriveCCloudEnvFromBranch(branch?: string): 'dev' | 'test' | 'pro' | undefined {
+  const raw = (branch ?? '').trim().toLowerCase()
+  if (!raw) return undefined
+  if (/(?:^|[/\W_-])dev(?:[/\W_-]|$)|develop|development|开发/.test(raw)) return 'dev'
+  if (/(?:^|[/\W_-])(?:fat|test|qa|uat)(?:[/\W_-]|$)|testing|测试/.test(raw)) return 'test'
+  if (/(?:^|[/\W_-])(?:pro|prod|production|master|main)(?:[/\W_-]|$)|生产/.test(raw)) return 'pro'
+  return undefined
+}
+
+/** Branch-aware 'auto' default: prefer the branch's non-pro env, then test -> dev -> any non-pro; never pro. */
+export function selectDefaultCCloudEnv(resources: CCloudResourceCandidate[], branch?: string): string {
   const envs = ccloudEnvs(resources)
-  if (envs.includes('test')) return 'test'
-  if (envs.includes('dev')) return 'dev'
-  return envs.find((env) => env !== 'pro') ?? 'unknown'
+  const nonPro = envs.filter((env) => env !== 'pro')
+  const branchEnv = deriveCCloudEnvFromBranch(branch)
+  if (branchEnv && branchEnv !== 'pro' && nonPro.includes(branchEnv)) return branchEnv
+  if (nonPro.includes('test')) return 'test'
+  if (nonPro.includes('dev')) return 'dev'
+  return nonPro[0] ?? 'unknown'
+}
+
+const CCLOUD_STOP_TOKENS = new Set([
+  'seewo', 'server', 'service', 'services', 'app', 'apps', 'api', 'backend', 'admin',
+  'web', 'client', 'system', 'dev', 'test', 'fat', 'pro', 'prod', 'uat',
+  '服务', '系统', '平台', '应用', '管理', '测试', '开发', '生产'
+])
+
+function ccloudNormalize(text: string): string {
+  return text.toLowerCase().replace(/seewo[\s_-]*/g, '').replace(/[^a-z0-9\u4e00-\u9fff]/g, '')
+}
+
+function ccloudTokens(text: string): string[] {
+  return text.toLowerCase()
+    .replace(/seewo[\s_-]*/g, ' ')
+    .split(/[^a-z0-9\u4e00-\u9fff]+/u)
+    .filter((token) => token.length >= ( /[\u4e00-\u9fff]/.test(token) ? 2 : 3 ) && !CCLOUD_STOP_TOKENS.has(token))
+}
+
+function appEnv(app: CCloudApp): string {
+  return normalizeCCloudEnv(app.envType ?? app.envName ?? app.displayName ?? '')
+}
+
+function appKey(app: CCloudApp): string {
+  return `${app.teamId ?? ''}|${app.clusterId ?? ''}`
+}
+
+function resourceKey(resource: CCloudResourceCandidate): string {
+  return `${resource.teamId ?? ''}|${resource.clusterId}`
+}
+
+/**
+ * Builds a project -> environment -> databases mapping from a team/cluster-level `.ccloud.yml`.
+ * Resources are linked to the current workspace project through `(teamId, clusterId)` app links and
+ * project/app name similarity, ranked with the current project's DBs first and the remaining
+ * visible resources grouped separately. `production` resources are ranked last.
+ */
+export function buildCCloudEnvironmentGroups(
+  config: CCloudRepoConfig,
+  projectName: string,
+  repoPath: string
+): { environments: CCloudEnvironmentGroup[]; appNames: string[]; resources: CCloudResourceCandidate[] } {
+  const candidates = mapCCloudConfig(config, repoPath, projectName)
+  const apps = config.apps ?? []
+  const appNames = [...new Set(apps.map((app) => app.appName?.trim()).filter((name): name is string => Boolean(name)))]
+  const workspaceTokens = [...new Set(ccloudTokens(`${projectName} ${path.basename(repoPath)}`))]
+  const projectApps = workspaceTokens.length
+    ? apps.filter((app) => ccloudTokens(`${app.projectName ?? ''} ${app.appName ?? ''} ${app.displayName ?? ''}`)
+        .some((token) => workspaceTokens.includes(token)))
+    : []
+  const similarityTokens = [...new Set([
+    ...workspaceTokens,
+    ...ccloudTokens([...projectApps, ...(projectApps.length ? [] : apps)]
+      .map((app) => `${app.projectName ?? ''} ${app.appName ?? ''}`).join(' '))
+  ])]
+  const allAppKeys = new Set(apps.map(appKey))
+  const allClusterIds = new Set(apps.map((app) => app.clusterId).filter((id): id is number => Number.isInteger(id)))
+  const projectAppKeys = new Set(projectApps.map(appKey))
+  const projectClusterIds = new Set(projectApps.map((app) => app.clusterId).filter((id): id is number => Number.isInteger(id)))
+
+  const ranked: CCloudRankedResource[] = candidates.map((item) => {
+    const haystack = ccloudNormalize(`${item.name} ${item.identity ?? ''} ${item.masterHost}`)
+    const nameScore = similarityTokens.reduce((sum, token) => sum + (haystack.includes(token) ? 1 : 0), 0)
+    const key = resourceKey(item)
+    const teamClusterLink = allAppKeys.has(key)
+    const clusterLink = allClusterIds.has(item.clusterId)
+    const projectLink = projectAppKeys.has(key) || projectClusterIds.has(item.clusterId)
+    const related = nameScore > 0 || (projectApps.length > 0 && projectLink)
+    const score = (related ? 100 : 0) + nameScore * 10 + (projectLink ? 5 : 0)
+      + (teamClusterLink ? 3 : clusterLink ? 1 : 0) - (item.production ? 20 : 0)
+    return { item, related, score }
+  })
+  // Never auto-select a production DB: non-production sorts before production within each group.
+  const compare = (a: CCloudRankedResource, b: CCloudRankedResource) =>
+    Number(a.item.production) - Number(b.item.production) ||
+    b.score - a.score ||
+    a.item.name.localeCompare(b.item.name) ||
+    a.item.resourceId - b.item.resourceId
+  const environments: CCloudEnvironmentGroup[] = ccloudEnvs(candidates).map((env) => {
+    const inEnv = ranked.filter((entry) => entry.item.env === env)
+    return {
+      env,
+      projectDatabases: inEnv.filter((entry) => entry.related).sort(compare),
+      otherResources: inEnv.filter((entry) => !entry.related).sort(compare)
+    }
+  })
+  return { environments, appNames, resources: candidates }
 }
