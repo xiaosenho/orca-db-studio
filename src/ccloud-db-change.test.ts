@@ -3,9 +3,9 @@
 // - Routing metadata parsing & strict zero-credential stripping (.ccloud.yml & .dbstudio v2 ccloudHandoff)
 // - CREATE INDEX reminder & dynamic http(s)-only external URL sanitization
 // - Worker RPCs (db.ccloud.sqlAudit, db.ccloud.submitDbChange, db.ccloud.listDbChangePipelines)
-// - PRO DBA approval & verifyStep guards, explicit two-step confirmation, uncertain-state retry lock,
+// - Optional DBA approval & verifyStep contract (PRO & non-PRO), explicit two-step confirmation, uncertain-state retry lock,
 //   [AUTH_REQUIRED], CLI missing, and strict non-CCloud rejection
-// - Webview UI & CSS contracts (CCloud-only panel, --orca-* theme vars, env color badges)
+// - Webview UI & CSS contracts (CCloud Hub restrained visual style, CCloud-only panel, --orca-* theme vars, layout order)
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -279,7 +279,7 @@ test('routing metadata parsing (.ccloud.yml + .dbstudio v2 ccloudHandoff + conne
   }
 })
 
-test('db-change guard validates PRO DBA approval, verifyStep, explicit confirmation, and eligible engines', () => {
+test('db-change guard allows optional DBA approval & verify on PRO, requires non-empty verifyStep only when needVerify === true, and enforces confirmation & eligible engines', () => {
   assert.equal(isEligibleDbChangeEngine('MySQL'), true)
   assert.equal(isEligibleDbChangeEngine('Oceanbase'), true)
   assert.equal(isEligibleDbChangeEngine('PolarDB'), true)
@@ -313,8 +313,24 @@ test('db-change guard validates PRO DBA approval, verifyStep, explicit confirmat
     }).ok,
     false
   )
-  // PRO missing DBA approval
-  const proNoDba = validateDbChangeSubmission({
+  // PRO without needDbaApproval / needVerify passes and omits optional fields
+  const proMinimal = validateDbChangeSubmission({
+    sql: 'ALTER TABLE orders ADD COLUMN tag VARCHAR(32);',
+    confirmed: true,
+    clusterId: 21,
+    resourceId: 4002,
+    engine: 'PolarDB',
+    isPro: true
+  })
+  assert.equal(proMinimal.ok, true)
+  if (proMinimal.ok) {
+    assert.equal(proMinimal.needDbaApproval, undefined)
+    assert.equal(proMinimal.needVerify, undefined)
+    assert.equal(proMinimal.verifyStep, undefined)
+  }
+
+  // Unchecked needVerify ignores stray verifyStep and omits both fields
+  const uncheckedVerify = validateDbChangeSubmission({
     sql: 'ALTER TABLE orders ADD COLUMN tag VARCHAR(32);',
     confirmed: true,
     clusterId: 21,
@@ -322,29 +338,44 @@ test('db-change guard validates PRO DBA approval, verifyStep, explicit confirmat
     engine: 'PolarDB',
     isPro: true,
     needDbaApproval: false,
-    needVerify: true,
-    verifyStep: 'Check count after change'
+    needVerify: false,
+    verifyStep: 'leftover text'
   })
-  assert.equal(proNoDba.ok, false)
-  if (!proNoDba.ok) assert.match(proNoDba.error, /DBA/)
+  assert.equal(uncheckedVerify.ok, true)
+  if (uncheckedVerify.ok) {
+    assert.equal(uncheckedVerify.needDbaApproval, undefined)
+    assert.equal(uncheckedVerify.needVerify, undefined)
+    assert.equal(uncheckedVerify.verifyStep, undefined)
+  }
 
-  // PRO missing verifyStep
-  const proNoVerify = validateDbChangeSubmission({
+  // needVerify === true with empty/whitespace verifyStep is blocked on PRO and non-PRO
+  const proEmptyVerify = validateDbChangeSubmission({
     sql: 'ALTER TABLE orders ADD COLUMN tag VARCHAR(32);',
     confirmed: true,
     clusterId: 21,
     resourceId: 4002,
     engine: 'PolarDB',
     isPro: true,
-    needDbaApproval: true,
     needVerify: true,
     verifyStep: '   '
   })
-  assert.equal(proNoVerify.ok, false)
-  if (!proNoVerify.ok) assert.match(proNoVerify.error, /verifyStep/)
+  assert.equal(proEmptyVerify.ok, false)
+  if (!proEmptyVerify.ok) assert.match(proEmptyVerify.error, /verifyStep/)
 
-  // PRO valid passes
-  const proOk = validateDbChangeSubmission({
+  const nonProEmptyVerify = validateDbChangeSubmission({
+    sql: 'ALTER TABLE orders ADD COLUMN tag VARCHAR(32);',
+    confirmed: true,
+    clusterId: 12,
+    resourceId: 4001,
+    engine: 'MySQL',
+    isPro: false,
+    needVerify: true
+  })
+  assert.equal(nonProEmptyVerify.ok, false)
+  if (!nonProEmptyVerify.ok) assert.match(nonProEmptyVerify.error, /verifyStep/)
+
+  // PRO with explicit optional flags passes cleanly
+  const proWithOptions = validateDbChangeSubmission({
     sql: 'ALTER TABLE orders ADD COLUMN tag VARCHAR(32);',
     confirmed: true,
     clusterId: 21,
@@ -352,13 +383,14 @@ test('db-change guard validates PRO DBA approval, verifyStep, explicit confirmat
     engine: 'PolarDB',
     isPro: true,
     needDbaApproval: true,
+    needVerify: true,
     verifyStep: 'Verify column exists via SHOW FULL COLUMNS'
   })
-  assert.equal(proOk.ok, true)
-  if (proOk.ok) {
-    assert.equal(proOk.needDbaApproval, true)
-    assert.equal(proOk.needVerify, true)
-    assert.equal(proOk.verifyStep, 'Verify column exists via SHOW FULL COLUMNS')
+  assert.equal(proWithOptions.ok, true)
+  if (proWithOptions.ok) {
+    assert.equal(proWithOptions.needDbaApproval, true)
+    assert.equal(proWithOptions.needVerify, true)
+    assert.equal(proWithOptions.verifyStep, 'Verify column exists via SHOW FULL COLUMNS')
   }
 })
 
@@ -452,7 +484,8 @@ test('unit mocked CLI: sqlAudit, submitDbChange (PRO/non-PRO/started_unconfirmed
   assert.equal(missingCliAudit.ok, false)
   assert.equal(missingCliAudit.cliMissing, true)
 
-  // 3. submitDbChange PRO requires DBA + verifyStep and passes flags cleanly
+  // 3. submitDbChange PRO works without optional flags (omits them from CLI), blocks needVerify without verifyStep,
+  //    and passes optional flags only when explicitly enabled.
   const proMeta = makeCCloudMeta({
     name: 'orders_db (pro)',
     production: true,
@@ -471,6 +504,59 @@ test('unit mocked CLI: sqlAudit, submitDbChange (PRO/non-PRO/started_unconfirmed
       database: 'orders_db'
     }
   })
+
+  const proMinimalArgs: string[][] = []
+  const proMinimalRes = await runCCloudSubmitDbChange({
+    meta: proMeta,
+    sql: 'ALTER TABLE orders ADD COLUMN note VARCHAR(64);',
+    confirmed: true,
+    cliPath: '/mock/ccloud-cli',
+    execFileRunner: async (_file, args) => {
+      proMinimalArgs.push([...args])
+      return {
+        stdout: JSON.stringify({
+          data: {
+            psdcloudId: 21,
+            pipelineId: 9000,
+            pipelineState: 'RUNNING',
+            templateCode: 'ALIYUN_DATABASE_CHANGE',
+            pipelineUrl: 'https://ccloud.example.invalid/pipelines/9000',
+            currentSeq: 1
+          }
+        }),
+        stderr: '',
+        exitCode: 0
+      }
+    }
+  })
+  assert.equal(proMinimalRes.ok, true)
+  assert.equal(proMinimalRes.outcome, 'started_confirmed')
+  assert.equal(proMinimalRes.pipelineId, 9000)
+  assert.equal(proMinimalArgs.length, 1)
+  assert.equal(proMinimalArgs[0].includes('--need-dba-approval'), false)
+  assert.equal(proMinimalArgs[0].includes('--no-need-dba-approval'), false)
+  assert.equal(proMinimalArgs[0].includes('--need-verify'), false)
+  assert.equal(proMinimalArgs[0].includes('--no-need-verify'), false)
+  assert.equal(proMinimalArgs[0].includes('--verify-step'), false)
+  assert.ok(proMinimalArgs[0].includes('--yes'))
+
+  let blockedVerifyCalls = 0
+  const proMissingVerifyRes = await runCCloudSubmitDbChange({
+    meta: proMeta,
+    sql: 'ALTER TABLE orders ADD COLUMN note VARCHAR(64);',
+    confirmed: true,
+    needVerify: true,
+    verifyStep: '   ',
+    cliPath: '/mock/ccloud-cli',
+    execFileRunner: async () => {
+      blockedVerifyCalls++
+      return { stdout: '{}', stderr: '', exitCode: 0 }
+    }
+  })
+  assert.equal(proMissingVerifyRes.ok, false)
+  assert.match(proMissingVerifyRes.message, /verifyStep/)
+  assert.equal(blockedVerifyCalls, 0)
+
   const proArgs: string[][] = []
   const proConfirmed = await runCCloudSubmitDbChange({
     meta: proMeta,
@@ -916,7 +1002,8 @@ test('E2E bundled worker: 3 CCloud DB-change RPCs, legacy .ccloud.yml enrichment
     assert.equal(authRes.ok, false)
     assert.equal(authRes.authRequired, true)
 
-    // 6. PRO handoff enforces DBA approval + verifyStep at worker boundary
+    // 6. PRO handoff allows confirmed submission without optional flags (omitting them from CLI),
+    //    and blocks needVerify === true when verifyStep is empty.
     const handoffPro = await worker.request('db.ccloud.handoff', {
       workspaceId: 'ws-dbchange',
       handoff: {
@@ -933,14 +1020,34 @@ test('E2E bundled worker: 3 CCloud DB-change RPCs, legacy .ccloud.yml enrichment
     assert.equal(handoffPro.ok, true)
     if (!handoffPro.ok) return
 
-    const proBlocked = await worker.request('db.ccloud.submitDbChange', {
+    const proMinimalAllowed = await worker.request('db.ccloud.submitDbChange', {
       connectionId: handoffPro.connection.id,
-      sql: 'ALTER TABLE orders ADD COLUMN memo VARCHAR(64);',
-      confirmed: true,
-      needDbaApproval: false
+      sql: 'ALTER TABLE orders ADD COLUMN memo_minimal VARCHAR(64);',
+      confirmed: true
     })
-    assert.equal(proBlocked.ok, false)
-    assert.match(proBlocked.message, /DBA/)
+    assert.equal(proMinimalAllowed.ok, true)
+    assert.equal(proMinimalAllowed.outcome, 'started_confirmed')
+    const loggedCalls = readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { args: string[]; sqlText: string })
+    const minimalCliCall = loggedCalls.find((entry) => entry.sqlText.includes('memo_minimal'))
+    assert.ok(minimalCliCall, 'Expected PRO minimal submit to invoke ccloud-cli')
+    assert.equal(minimalCliCall.args.includes('--need-dba-approval'), false)
+    assert.equal(minimalCliCall.args.includes('--no-need-dba-approval'), false)
+    assert.equal(minimalCliCall.args.includes('--need-verify'), false)
+    assert.equal(minimalCliCall.args.includes('--no-need-verify'), false)
+    assert.equal(minimalCliCall.args.includes('--verify-step'), false)
+
+    const proEmptyVerifyBlocked = await worker.request('db.ccloud.submitDbChange', {
+      connectionId: handoffPro.connection.id,
+      sql: 'ALTER TABLE orders ADD COLUMN memo_bad_verify VARCHAR(64);',
+      confirmed: true,
+      needVerify: true,
+      verifyStep: '   '
+    })
+    assert.equal(proEmptyVerifyBlocked.ok, false)
+    assert.match(proEmptyVerifyBlocked.message, /verifyStep/)
 
     const proAllowed = await worker.request('db.ccloud.submitDbChange', {
       connectionId: handoffPro.connection.id,
@@ -974,20 +1081,26 @@ test('E2E bundled worker: 3 CCloud DB-change RPCs, legacy .ccloud.yml enrichment
   }
 })
 
-test('Webview UI & CSS contracts: CCloud-only collapsible section, write-SQL carry button, PRO controls, uncertain-state lock, and theme tokens', () => {
+test('Webview UI & CSS contracts: CCloud Hub restrained style, optional PRO checkboxes, layout below SQL query/result, and theme tokens', () => {
   const appSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8')
   const cssSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'styles.css'), 'utf8')
 
   // CCloud-only guard so normal direct connections have zero UI interference.
   assert.match(appSrc, /if \(!conn \|\| conn\.engine !== 'ccloud' \|\| !conn\.ccloud\) return ''/)
-  assert.match(appSrc, /带入下方库变更（流水线）/)
+  assert.match(appSrc, /带入下方数据库变更/)
   assert.match(appSrc, /从上方查询带入/)
-  assert.match(appSrc, /库变更（流水线）/)
+  assert.match(appSrc, /数据库变更/)
   assert.match(appSrc, /SQL 预审/)
-  assert.match(appSrc, /发起变更流水线/)
-  assert.match(appSrc, /查询流水线状态/)
+  assert.match(appSrc, /提交数据库变更…/)
+  assert.match(appSrc, /只读状态检查/)
+  assert.match(appSrc, /查询历史变更流水线（只读）/)
+  assert.match(appSrc, /需要 DBA 审批/)
+  assert.match(appSrc, /执行后验证/)
+  assert.match(appSrc, /PRO 环境数据库变更（高危）/)
   assert.match(appSrc, /ccloud-db-change-confirm/)
   assert.match(appSrc, /danger-solid-btn/)
+  assert.match(appSrc, /ccloud-kv/)
+  assert.match(appSrc, /ccloud-readonly-section/)
   assert.match(appSrc, /request\('db\.ccloud\.sqlAudit'/)
   assert.match(appSrc, /request\('db\.ccloud\.submitDbChange'/)
   assert.match(appSrc, /request\('db\.ccloud\.listDbChangePipelines'/)
@@ -995,8 +1108,27 @@ test('Webview UI & CSS contracts: CCloud-only collapsible section, write-SQL car
   assert.match(appSrc, /started_unconfirmed/)
   assert.match(appSrc, /outcome_unknown/)
 
-  // CSS follows --orca-* theme tokens and PRO solid danger styling.
+  // Both optional switches default to false in all environments (including PRO),
+  // with zero raw CLI flags or noisy PRO-mandatory / locked banners in UI templates.
+  assert.match(appSrc, /needDbaApproval:\s*false,\s*\n\s*needVerify:\s*false,/)
+  assert.equal(appSrc.includes('PRO 必选'), false)
+  assert.equal(appSrc.includes('PRO 必填'), false)
+  assert.equal(appSrc.includes('--need-dba-approval'), false)
+  assert.equal(appSrc.includes('--need-verify'), false)
+  assert.equal(appSrc.includes('部分展示元信息缺失'), false)
+  assert.equal(appSrc.includes('🔒 目标锁定'), false)
+
+  // Layout order: DB-change panel renders strictly AFTER SQL editor & result toolbar in query pane.
+  const queryPaneStart = appSrc.indexOf('<div class="pane query-pane"')
+  const editorIdx = appSrc.indexOf('<div class="editor-section"', queryPaneStart)
+  const resultBarIdx = appSrc.indexOf('<div class="result-bar">', queryPaneStart)
+  const dbChangeIdx = appSrc.indexOf('${renderCCloudDbChangeSectionHtml(tab, connection)}', queryPaneStart)
+  assert.ok(queryPaneStart >= 0 && editorIdx > queryPaneStart && resultBarIdx > editorIdx && dbChangeIdx > resultBarIdx)
+
+  // CSS follows --orca-* theme tokens, CCloud Hub borderless KV, neutral left-bar notice, and PRO solid danger button.
   assert.match(cssSrc, /\.ccloud-db-change\s*\{[^}]*var\(--orca-card\)/)
+  assert.match(cssSrc, /\.ccloud-kv\s*\{[^}]*grid-template-columns:\s*max-content\s+minmax\(0,\s*1fr\)/)
+  assert.match(cssSrc, /\.ccloud-notice\s*\{[^}]*border-left:\s*3px\s+solid/)
   assert.match(cssSrc, /\.ccloud-pro-alert\s*\{/)
-  assert.match(cssSrc, /\.danger-solid-btn\s*\{/)
+  assert.match(cssSrc, /\.danger-solid-btn/)
 })

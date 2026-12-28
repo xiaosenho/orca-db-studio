@@ -296,8 +296,8 @@ export type DbChangeValidationResult =
   | {
       ok: true
       sql: string
-      needDbaApproval: boolean
-      needVerify: boolean
+      needDbaApproval?: boolean
+      needVerify?: boolean
       verifyStep?: string
     }
   | { ok: false; error: string }
@@ -308,7 +308,9 @@ export type DbChangeValidationResult =
  * - Explicit `confirmed === true`
  * - Positive integer `clusterId` and `resourceId`
  * - Eligible engine (`MySQL` / `Oceanbase` / `PolarDB`)
- * - PRO environment requires `needDbaApproval === true` AND non-empty `verifyStep`
+ * - Optional `needDbaApproval` and `needVerify` across all environments (including PRO):
+ *   unchecked fields are omitted so CLI defaults are never silently fabricated;
+ *   only when `needVerify === true` is a non-empty `verifyStep` required.
  */
 export function validateDbChangeSubmission(params: {
   sql: unknown
@@ -316,7 +318,7 @@ export function validateDbChangeSubmission(params: {
   clusterId: unknown
   resourceId: unknown
   engine?: string | null
-  isPro: boolean
+  isPro?: boolean
   needDbaApproval?: unknown
   needVerify?: unknown
   verifyStep?: unknown
@@ -346,36 +348,25 @@ export function validateDbChangeSubmission(params: {
   }
 
   const needDbaApproval = params.needDbaApproval === true
+  const needVerify = params.needVerify === true
   const rawVerifyStep = typeof params.verifyStep === 'string' ? params.verifyStep.trim() : ''
-  if (rawVerifyStep && CONTROL_CHARS_RE.test(rawVerifyStep.replace(/[\r\n\t]/g, ''))) {
-    return { ok: false, error: '验证步骤（verifyStep）包含非法控制字符。' }
-  }
-  if (rawVerifyStep.length > MAX_VERIFY_STEP_LENGTH) {
-    return { ok: false, error: `验证步骤（verifyStep）长度不能超过 ${MAX_VERIFY_STEP_LENGTH} 字符。` }
-  }
 
-  if (params.isPro) {
-    if (!needDbaApproval) {
-      return { ok: false, error: 'PRO 生产环境发起变更必须勾选 DBA 审批（--need-dba-approval）。' }
+  if (needVerify) {
+    if (!rawVerifyStep) {
+      return { ok: false, error: '勾选「执行后验证」时必须填写非空的验收步骤（verifyStep）。' }
     }
-    if (params.needVerify === false || !rawVerifyStep) {
-      return { ok: false, error: 'PRO 生产环境发起变更必须填写验证步骤（verifyStep）。' }
+    if (CONTROL_CHARS_RE.test(rawVerifyStep.replace(/[\r\n\t]/g, ''))) {
+      return { ok: false, error: '验收步骤（verifyStep）包含非法控制字符。' }
     }
-    return {
-      ok: true,
-      sql,
-      needDbaApproval: true,
-      needVerify: true,
-      verifyStep: rawVerifyStep
+    if (rawVerifyStep.length > MAX_VERIFY_STEP_LENGTH) {
+      return { ok: false, error: `验收步骤（verifyStep）长度不能超过 ${MAX_VERIFY_STEP_LENGTH} 字符。` }
     }
   }
 
-  const needVerify = params.needVerify === true || Boolean(rawVerifyStep)
   return {
     ok: true,
     sql,
-    needDbaApproval,
-    needVerify,
-    ...(needVerify && rawVerifyStep ? { verifyStep: rawVerifyStep } : {})
+    ...(needDbaApproval ? { needDbaApproval: true } : {}),
+    ...(needVerify ? { needVerify: true, verifyStep: rawVerifyStep } : {})
   }
 }

@@ -2701,9 +2701,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       return await runCCloudSqlAudit({
         meta: resolved.meta,
         sql: typeof rawInput?.sql === 'string' ? rawInput.sql : '',
-        needDbaApproval: rawInput?.needDbaApproval === true,
-        needVerify: rawInput?.needVerify === true,
-        verifyStep: typeof rawInput?.verifyStep === 'string' ? rawInput.verifyStep : undefined,
+        ...(rawInput?.needDbaApproval === true ? { needDbaApproval: true } : {}),
+        ...(rawInput?.needVerify === true
+          ? {
+              needVerify: true,
+              ...(typeof rawInput.verifyStep === 'string' ? { verifyStep: rawInput.verifyStep } : {})
+            }
+          : {}),
         signal: context.signal
       })
     } catch (error) {
@@ -2744,9 +2748,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         meta: resolved.meta,
         sql: typeof rawInput?.sql === 'string' ? rawInput.sql : '',
         confirmed: rawInput?.confirmed === true,
-        needDbaApproval: rawInput?.needDbaApproval === true,
-        needVerify: rawInput?.needVerify === true,
-        verifyStep: typeof rawInput?.verifyStep === 'string' ? rawInput.verifyStep : undefined,
+        ...(rawInput?.needDbaApproval === true ? { needDbaApproval: true } : {}),
+        ...(rawInput?.needVerify === true
+          ? {
+              needVerify: true,
+              ...(typeof rawInput.verifyStep === 'string' ? { verifyStep: rawInput.verifyStep } : {})
+            }
+          : {}),
         signal: context.signal
       })
     } catch (error) {

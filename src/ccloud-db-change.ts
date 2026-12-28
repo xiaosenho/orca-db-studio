@@ -705,6 +705,21 @@ export async function runCCloudSqlAudit(params: {
     }
   }
 
+  const verifyStep = typeof params.verifyStep === 'string' ? params.verifyStep.trim() : ''
+  if (params.needVerify === true && !verifyStep) {
+    return {
+      ok: false,
+      passed: null,
+      summary: '缺少验收步骤',
+      warnings: [],
+      details: [],
+      localNotices,
+      hasCreateIndexWarning,
+      routingMeta,
+      error: '勾选「执行后验证」时必须填写非空的验收步骤（verifyStep）。'
+    }
+  }
+
   const runner = params.execFileRunner ?? defaultCCloudExecFileRunner
   const cliPath = params.cliPath ?? (await resolveCCloudPipelineCli())
 
@@ -713,9 +728,8 @@ export async function runCCloudSqlAudit(params: {
       clusterId: routingMeta.clusterId,
       resourceId: routingMeta.resourceId,
       sqlFilePath,
-      needDbaApproval: params.needDbaApproval,
-      needVerify: params.needVerify,
-      verifyStep: params.verifyStep
+      ...(params.needDbaApproval === true ? { needDbaApproval: true } : {}),
+      ...(params.needVerify === true ? { needVerify: true, verifyStep } : {})
     })
     const res = await runner(cliPath, args, {
       cwd: params.meta.ccloud?.repoPath,
@@ -853,9 +867,10 @@ export async function runCCloudSubmitDbChange(params: {
       clusterId: routingMeta.clusterId,
       resourceId: routingMeta.resourceId,
       sqlFilePath,
-      needDbaApproval: validation.needDbaApproval,
-      needVerify: validation.needVerify,
-      verifyStep: validation.verifyStep
+      ...(validation.needDbaApproval === true ? { needDbaApproval: true } : {}),
+      ...(validation.needVerify === true
+        ? { needVerify: true, ...(validation.verifyStep ? { verifyStep: validation.verifyStep } : {}) }
+        : {})
     })
 
     const res = await runner(cliPath, args, {

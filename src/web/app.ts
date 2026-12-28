@@ -1750,21 +1750,13 @@ async function loadQueryTabContext(tab: QueryTab, schema?: string): Promise<void
   }
 }
 
-function ensureCCloudDbChangeState(tab: QueryTab, conn: ConnectionMeta | null): CCloudDbChangeState {
+function ensureCCloudDbChangeState(tab: QueryTab, _conn?: ConnectionMeta | null): CCloudDbChangeState {
   if (!tab.dbChange) {
-    const isPro = Boolean(
-      conn?.engine === 'ccloud' &&
-      isCCloudProEnvironment({
-        env: conn.ccloud?.env,
-        isPro: conn.ccloud?.isPro,
-        production: conn.production
-      })
-    )
     tab.dbChange = {
       expanded: false,
       sql: '',
-      needDbaApproval: isPro,
-      needVerify: isPro,
+      needDbaApproval: false,
+      needVerify: false,
       verifyStep: '',
       auditing: false,
       auditResult: null,
@@ -1798,24 +1790,50 @@ function getEditorEffectiveSql(tab: QueryTab): string {
 function ccloudTargetDisplay(conn: ConnectionMeta, routingMeta?: CCloudDbChangeRoutingMeta | null) {
   const info = conn.ccloud
   const env = routingMeta?.env ?? info?.env ?? (conn.production ? 'pro' : 'unknown')
+  const envLabel = env && env !== 'unknown' ? env.toUpperCase() : ''
   const isPro = routingMeta?.isPro ?? isCCloudProEnvironment({ env, isPro: info?.isPro, production: conn.production })
-  const clusterLabel = routingMeta?.clusterName
-    || info?.clusterName
-    || (info?.clusterId ? `集群 #${info.clusterId}` : '未知集群')
+  const clusterId = routingMeta?.clusterId ?? info?.clusterId ?? 0
+  const resourceId = routingMeta?.resourceId ?? info?.resourceId ?? 0
+  const hasRequiredRouting =
+    Number.isInteger(clusterId) && clusterId > 0 && Number.isInteger(resourceId) && resourceId > 0
   const appLabel = routingMeta?.appName
     || info?.appName
     || routingMeta?.appId
     || info?.appId
     || info?.repoName
-    || '未关联应用'
+    || ''
   const database = routingMeta?.database || info?.database || conn.database || conn.name
   const engine = routingMeta?.engine || info?.engine || info?.resourceType || ''
-  const missingFields: string[] = routingMeta?.missingFields ?? [
-    ...(!info?.clusterName ? ['clusterName'] : []),
-    ...(!info?.appName && !info?.appId ? ['appName'] : [])
-  ]
-  const summary = `${env} · ${clusterLabel} · ${appLabel} · ${database}`
-  return { env, isPro, clusterLabel, appLabel, database, engine, missingFields, summary }
+  const host = conn.host?.trim() ?? ''
+  const hostPort = host
+    ? (conn.port && !host.includes(':') ? `${host}:${conn.port}` : host)
+    : ''
+  const connectTarget = hostPort
+    ? (database ? `${hostPort}/${database}` : hostPort)
+    : ''
+  const targetDbLabel = engine ? `${engine} · ${database}` : database
+  const resourceParts = [
+    envLabel,
+    appLabel,
+    clusterId > 0 ? `集群 ${clusterId}` : ''
+  ].filter(Boolean)
+  const resourceSummary = [...new Set(resourceParts)].join(' · ') || '—'
+  const summary = resourceSummary !== '—' ? `${resourceSummary} · ${database}` : database
+  return {
+    env,
+    envLabel: envLabel || 'UNKNOWN',
+    isPro,
+    clusterId,
+    resourceId,
+    hasRequiredRouting,
+    appLabel,
+    database,
+    engine,
+    connectTarget,
+    targetDbLabel,
+    resourceSummary,
+    summary
+  }
 }
 
 function renderCCloudWriteBannerHtml(tab: QueryTab, conn: ConnectionMeta | null): string {
@@ -1826,10 +1844,10 @@ function renderCCloudWriteBannerHtml(tab: QueryTab, conn: ConnectionMeta | null)
   return `
     <div class="ccloud-write-banner" role="status">
       <span class="ccloud-write-banner-text">
-        <b>只读拦截</b>：检测到写语句（<code>${esc(detected.keyword ?? 'WRITE')}</code>），CCloud 上方查询保持严格只读，请通过下方「库变更（流水线）」提交。
+        <b>只读拦截</b>：检测到写语句（<code>${esc(detected.keyword ?? 'WRITE')}</code>），CCloud 上方查询保持严格只读，请通过下方「数据库变更」提交。
       </span>
       ${isEligible
-        ? '<button type="button" class="mini-btn ccloud-carry-btn" data-act="ccloud-carry-write-sql">带入下方库变更（流水线）</button>'
+        ? '<button type="button" class="ccloud-btn ccloud-carry-btn" data-act="ccloud-carry-write-sql">带入下方数据库变更</button>'
         : '<span class="ccloud-write-banner-note">当前引擎暂不支持数据库变更流水线</span>'}
     </div>`
 }
@@ -1890,6 +1908,10 @@ async function runCCloudAuditAction(tab: QueryTab): Promise<void> {
     toast('请先填写或从上方带入变更 SQL。', 'error')
     return
   }
+  if (dc.needVerify && !dc.verifyStep.trim()) {
+    toast('勾选「执行后验证」时必须填写非空的验收步骤（verifyStep）。', 'error')
+    return
+  }
   dc.auditing = true
   dc.auditResult = null
   renderPane()
@@ -1897,9 +1919,8 @@ async function runCCloudAuditAction(tab: QueryTab): Promise<void> {
     const res = await request('db.ccloud.sqlAudit', {
       connectionId: conn.id,
       sql,
-      needDbaApproval: dc.needDbaApproval,
-      needVerify: dc.needVerify,
-      ...(dc.verifyStep.trim() ? { verifyStep: dc.verifyStep.trim() } : {})
+      ...(dc.needDbaApproval ? { needDbaApproval: true } : {}),
+      ...(dc.needVerify ? { needVerify: true, verifyStep: dc.verifyStep.trim() } : {})
     })
     dc.auditResult = res
     if (res.routingMeta) dc.routingMeta = res.routingMeta
@@ -1945,9 +1966,8 @@ function openCCloudDbChangeConfirm(tab: QueryTab): void {
     resourceId: conn.ccloud.resourceId,
     engine: target.engine,
     isPro: target.isPro,
-    needDbaApproval: dc.needDbaApproval,
-    needVerify: target.isPro ? true : dc.needVerify,
-    verifyStep: dc.verifyStep
+    ...(dc.needDbaApproval ? { needDbaApproval: true } : {}),
+    ...(dc.needVerify ? { needVerify: true, verifyStep: dc.verifyStep } : {})
   })
   if (!check.ok) {
     toast(check.error, 'error')
@@ -1957,11 +1977,11 @@ function openCCloudDbChangeConfirm(tab: QueryTab): void {
     kind: 'ccloud-db-change-confirm',
     tabId: tab.id,
     connectionId: conn.id,
-    targetSummary: `${target.summary}${target.engine ? ` (${target.engine})` : ''}`,
+    targetSummary: `${target.targetDbLabel} · ${target.resourceSummary}`,
     isPro: target.isPro,
     sql: check.sql,
-    needDbaApproval: check.needDbaApproval,
-    needVerify: check.needVerify,
+    needDbaApproval: check.needDbaApproval === true,
+    needVerify: check.needVerify === true,
     verifyStep: check.verifyStep ?? '',
     auditSummary: dc.auditResult ? dc.auditResult.summary : null,
     auditPassed: dc.auditResult ? dc.auditResult.passed : null,
@@ -2000,9 +2020,8 @@ async function submitCCloudDbChangeConfirmed(
       connectionId: conn.id,
       sql: dlg.sql,
       confirmed: true,
-      needDbaApproval: dlg.needDbaApproval,
-      needVerify: dlg.needVerify,
-      ...(dlg.verifyStep ? { verifyStep: dlg.verifyStep } : {})
+      ...(dlg.needDbaApproval ? { needDbaApproval: true } : {}),
+      ...(dlg.needVerify ? { needVerify: true, verifyStep: dlg.verifyStep } : {})
     })
     dc.submitResult = res
     if (res.routingMeta) dc.routingMeta = res.routingMeta
@@ -2084,35 +2103,37 @@ function renderCCloudDbChangeSectionHtml(tab: QueryTab, conn: ConnectionMeta | n
   const envTone = ccloudEnvTone(target.env)
   const eligible = isEligibleDbChangeEngine(target.engine)
   const hasCreateIndex = containsCreateIndexStatement(dc.sql, ccloudDialectFor(conn))
-  const submitDisabled = !eligible || dc.submitting || dc.uncertainLocked || !dc.sql.trim()
+  const submitDisabled = !eligible || !target.hasRequiredRouting || dc.submitting || dc.uncertainLocked || !dc.sql.trim()
 
   let auditHtml = ''
   if (dc.auditResult) {
     const a = dc.auditResult
     const toneClass = a.authRequired || a.cliMissing || !a.ok || a.passed === false
-      ? 'bad'
+      ? 'error'
       : a.passed === true
-        ? 'ok'
-        : 'info'
-    const statusLabel = a.authRequired
-      ? '未登录'
+        ? 'success'
+        : ''
+    const icon = toneClass === 'success' ? '✓' : toneClass === 'error' ? '⛔' : 'ℹ'
+    const title = a.authRequired
+      ? 'ccloud-cli 未登录'
       : a.cliMissing
-        ? '缺少 CLI'
+        ? '未检测到 ccloud-cli'
         : a.passed === true
-          ? '预审通过'
+          ? 'SQL 预审通过'
           : a.passed === false
-            ? '预审未通过'
-            : '预审完成'
+            ? 'SQL 预审未通过'
+            : 'SQL 预审完成'
     auditHtml = `
-      <div class="ccloud-change-card ${toneClass}">
-        <div class="ccloud-change-card-head">
-          <span class="ccloud-status-pill ${toneClass}">${esc(statusLabel)}</span>
-          <strong>${esc(a.summary)}</strong>
+      <div class="ccloud-notice ${toneClass}">
+        <span class="ccloud-notice-icon" aria-hidden="true">${icon}</span>
+        <div class="ccloud-notice-body">
+          <strong>${esc(title)}</strong>
+          <span>${esc(a.summary)}</span>
+          ${a.authRequired ? '<div class="ccloud-notice-meta">请在终端运行 <code>ccloud-cli auth login</code> 后重试。</div>' : ''}
+          ${a.localNotices.map((item) => `<div class="ccloud-notice-meta">⚠ ${esc(item)}</div>`).join('')}
+          ${a.warnings.map((item) => `<div class="ccloud-notice-meta">⚠ ${esc(item)}</div>`).join('')}
+          ${a.details.map((item) => `<div class="ccloud-notice-meta">${esc(item)}</div>`).join('')}
         </div>
-        ${a.authRequired ? '<div class="ccloud-change-hint">请在终端运行 <code>ccloud-cli auth login</code> 后重试。</div>' : ''}
-        ${a.localNotices.length ? `<ul class="ccloud-change-list warn">${a.localNotices.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
-        ${a.warnings.length ? `<ul class="ccloud-change-list warn">${a.warnings.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
-        ${a.details.length ? `<ul class="ccloud-change-list">${a.details.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>` : ''}
       </div>`
   }
 
@@ -2122,41 +2143,49 @@ function renderCCloudDbChangeSectionHtml(tab: QueryTab, conn: ConnectionMeta | n
     const safeUrl = sanitizeExternalUrl(s.pipelineUrl)
     const isUncertain = s.outcome === 'started_unconfirmed' || s.outcome === 'outcome_unknown'
     const toneClass = s.outcome === 'started_confirmed'
-      ? 'ok'
+      ? 'success'
       : isUncertain
-        ? 'warn'
-        : 'bad'
-    const outcomeLabel = s.outcome === 'started_confirmed'
-      ? '已发起'
+        ? ''
+        : 'error'
+    const icon = toneClass === 'success' ? '✓' : toneClass === 'error' ? '⛔' : '⚠'
+    const outcomeTitle = s.outcome === 'started_confirmed'
+      ? '数据库变更流水线已创建'
       : s.outcome === 'started_unconfirmed'
-        ? '状态待确认 (started_unconfirmed)'
+        ? '提交结果待确认（started_unconfirmed）'
         : s.outcome === 'outcome_unknown'
-          ? '结果未知 (outcome_unknown)'
-          : '发起失败'
+          ? '提交结果未知（outcome_unknown）'
+          : '数据库变更提交失败'
     submitHtml = `
-      <div class="ccloud-change-card ${toneClass}">
-        <div class="ccloud-change-card-head">
-          <span class="ccloud-status-pill ${toneClass}">${esc(outcomeLabel)}</span>
-          <strong>${esc(s.message)}</strong>
-        </div>
-        ${s.warning ? `<div class="ccloud-change-hint">${esc(s.warning)}</div>` : ''}
-        ${s.pipelineId ? `<div class="ccloud-change-meta">流水线 #${s.pipelineId}${s.pipelineState ? ` · ${esc(s.pipelineState)}` : ''}${s.currentSeq !== null ? ` · 第 ${s.currentSeq} 次` : ''}</div>` : ''}
-        ${s.authRequired ? '<div class="ccloud-change-hint">请在终端运行 <code>ccloud-cli auth login</code> 后重试。</div>' : ''}
-        <div class="ccloud-change-card-actions">
-          ${safeUrl ? `<button type="button" class="mini-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">打开流水线 ↗</button>` : ''}
-          ${dc.uncertainLocked ? `<button type="button" class="primary-btn" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? 'disabled' : ''}>${dc.loadingPipelines ? '查询中…' : '查询流水线状态（只读）'}</button>` : ''}
-          ${dc.uncertainLocked && dc.checkedAfterLock ? '<button type="button" class="mini-btn" data-act="ccloud-unlock-after-check">已核实状态，重置以编写新变更</button>' : ''}
+      <div class="ccloud-notice ${toneClass}">
+        <span class="ccloud-notice-icon" aria-hidden="true">${icon}</span>
+        <div class="ccloud-notice-body">
+          <strong>${esc(outcomeTitle)}</strong>
+          <span>${esc(s.message)}${s.warning ? ` · ${esc(s.warning)}` : ''}</span>
+          ${s.pipelineId ? `<div class="ccloud-notice-meta mono">流水线 #${s.pipelineId}${s.pipelineState ? ` · ${esc(s.pipelineState)}` : ''}${s.currentSeq !== null ? ` · 第 ${s.currentSeq} 次` : ''}</div>` : ''}
+          ${s.authRequired ? '<div class="ccloud-notice-meta">请在终端运行 <code>ccloud-cli auth login</code> 后重试。</div>' : ''}
+          ${(safeUrl || dc.uncertainLocked) ? `
+            <div class="ccloud-notice-actions">
+              ${safeUrl ? `<button type="button" class="ccloud-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">打开流水线 ↗</button>` : ''}
+              ${dc.uncertainLocked ? `<button type="button" class="ccloud-btn" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? 'disabled' : ''}>${dc.loadingPipelines ? '查询中…' : '查询历史变更流水线（只读）'}</button>` : ''}
+              ${dc.uncertainLocked && dc.checkedAfterLock ? '<button type="button" class="ccloud-btn" data-act="ccloud-unlock-after-check">已核实状态，编写新变更</button>' : ''}
+            </div>` : ''}
         </div>
       </div>`
   }
 
   let pipelinesHtml = ''
   if (dc.pipelinesError) {
-    pipelinesHtml = `<div class="ccloud-change-card bad"><strong>流水线查询失败</strong><div class="ccloud-change-hint">${esc(dc.pipelinesError)}</div></div>`
+    pipelinesHtml = `
+      <div class="ccloud-notice error">
+        <span class="ccloud-notice-icon" aria-hidden="true">⛔</span>
+        <div class="ccloud-notice-body">
+          <strong>只读状态查询失败</strong>
+          <span>${esc(dc.pipelinesError)}</span>
+        </div>
+      </div>`
   } else if (dc.pipelines.length > 0) {
     pipelinesHtml = `
       <div class="ccloud-pipeline-list">
-        <div class="ccloud-pipeline-list-title">关联数据库变更流水线（只读 · ${dc.pipelines.length}）</div>
         ${dc.pipelines.map((item) => {
           const safeUrl = sanitizeExternalUrl(item.pipelineUrl)
           return `
@@ -2172,7 +2201,7 @@ function renderCCloudDbChangeSectionHtml(tab: QueryTab, conn: ConnectionMeta | n
                   ${item.updateTime ? `<span>更新：${esc(item.updateTime)}</span>` : ''}
                 </div>
               </div>
-              ${safeUrl ? `<button type="button" class="mini-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">打开流水线 ↗</button>` : ''}
+              ${safeUrl ? `<button type="button" class="ccloud-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">打开流水线 ↗</button>` : ''}
             </div>`
         }).join('')}
       </div>`
@@ -2184,76 +2213,77 @@ function renderCCloudDbChangeSectionHtml(tab: QueryTab, conn: ConnectionMeta | n
     <section class="ccloud-db-change ${dc.expanded ? 'expanded' : 'collapsed'}" id="ccloud-db-change-panel">
       <div class="ccloud-db-change-header" data-act="ccloud-toggle-db-change" role="button" tabindex="0" aria-expanded="${dc.expanded ? 'true' : 'false'}">
         <span class="ccloud-db-change-twisty">${dc.expanded ? '▾' : '▸'}</span>
-        <span class="ccloud-db-change-title">库变更（流水线）</span>
-        <span class="conn-tag env-${attr(envTone)}">${esc(target.env)}</span>
-        <span class="ccloud-db-change-summary" title="${attr(target.summary)}">${esc(target.summary)}</span>
+        <span class="ccloud-db-change-title">数据库变更</span>
+        <span class="conn-tag env-${attr(envTone)}">${esc(target.envLabel)}</span>
+        <span class="ccloud-db-change-summary" title="${attr(target.database)}">${esc(target.database)}</span>
         ${dc.uncertainLocked ? '<span class="ccloud-status-pill warn">状态待确认 · 禁止重试</span>' : ''}
         <span class="pane-spacer"></span>
-        <span class="ccloud-db-change-hint">${dc.expanded ? '点击收起' : '点击展开走 CCloud 变更流水线'}</span>
+        <span class="ccloud-db-change-hint">${dc.expanded ? '收起' : '展开'}</span>
       </div>
       ${dc.expanded ? `
         <div class="ccloud-db-change-body">
-          <div class="ccloud-locked-target">
-            <span class="ccloud-lock-badge" title="目标库自动锁定为当前 CCloud 连接">🔒 目标锁定</span>
-            <span class="conn-tag env-${attr(envTone)}">${esc(target.env)}</span>
-            <span class="ccloud-target-sep">·</span>
-            <span class="ccloud-target-part">${esc(target.clusterLabel)}</span>
-            <span class="ccloud-target-sep">·</span>
-            <span class="ccloud-target-part">${esc(target.appLabel)}</span>
-            <span class="ccloud-target-sep">·</span>
-            <span class="ccloud-target-part strong">${esc(target.database)}</span>
-            ${target.engine ? `<span class="ccloud-pill">${esc(target.engine)}</span>` : ''}
+          <div class="ccloud-kv">
+            <span>目标数据库</span>
+            <b class="ccloud-kv-val">${esc(target.targetDbLabel)}</b>
+            ${target.connectTarget ? `<span>连接目标</span><b class="ccloud-kv-val mono" title="${attr(target.connectTarget)}">${esc(target.connectTarget)}</b>` : ''}
+            <span>资源</span>
+            <b class="ccloud-kv-val">${esc(target.resourceSummary)}</b>
           </div>
-          ${target.missingFields.length ? '<div class="ccloud-change-notice info">部分展示元信息缺失，可点击「查询流水线状态」自动只读补全，或从 CCloud Hub / .ccloud.yml 重新导入。</div>' : ''}
-          ${!eligible ? `<div class="ccloud-change-notice warn">CCloud 数据库变更流水线仅支持 MySQL / Oceanbase / PolarDB，当前引擎（${esc(target.engine || '未知')}）暂不支持发起变更。</div>` : ''}
-          ${target.isPro ? '<div class="ccloud-pro-alert" role="alert"><b>PRO 生产环境高危操作</b>：变更将直接提交至生产库流水线，必须启用 DBA 审批并填写验证步骤（verifyStep），请先完成 SQL 预审并二次核对。</div>' : ''}
-          ${dc.uncertainLocked ? '<div class="ccloud-change-notice warn"><b>不确定态锁定</b>：上次提交处于 started_unconfirmed / outcome_unknown 状态，已禁用再次提交以避免重复变更；请使用只读「查询流水线状态」核验。</div>' : ''}
-          <div class="ccloud-sql-head">
-            <label for="ccloud-change-sql-input">变更 SQL</label>
-            <button type="button" class="mini-btn" data-act="ccloud-copy-from-query" ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>从上方查询带入</button>
-          </div>
-          <textarea id="ccloud-change-sql-input" class="ccloud-change-textarea" rows="4"
-            data-act="ccloud-change-sql"
-            placeholder="输入 DDL / DML 变更 SQL（如 ALTER TABLE ... / UPDATE ... WHERE ...）"
-            ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>${esc(dc.sql)}</textarea>
-          <div id="ccloud-create-index-alert">${hasCreateIndex ? `<div class="ccloud-change-notice warn">${esc(CREATE_INDEX_REMINDER)}</div>` : ''}</div>
-          <div class="ccloud-controls-row">
-            <label class="ccloud-check">
-              <input type="checkbox" data-act="ccloud-toggle-dba" ${dc.needDbaApproval ? 'checked' : ''} ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>
-              <span>需要 DBA 审批 (--need-dba-approval)</span>
-              ${target.isPro ? '<span class="ccloud-req-tag">PRO 必选</span>' : ''}
-            </label>
-            ${!target.isPro ? `
+          ${!target.hasRequiredRouting ? '<div class="ccloud-notice"><span class="ccloud-notice-icon" aria-hidden="true">⚠</span><div class="ccloud-notice-body"><strong>缺少路由标识</strong><span>当前连接缺少 clusterId 或 resourceId，请从 CCloud Hub 或 .ccloud.yml 重新导入。</span></div></div>' : ''}
+          ${!eligible ? `<div class="ccloud-notice"><span class="ccloud-notice-icon" aria-hidden="true">⚠</span><div class="ccloud-notice-body"><strong>暂不支持的数据库引擎</strong><span>仅支持 MySQL / Oceanbase / PolarDB，当前引擎（${esc(target.engine || '未知')}）无法提交变更。</span></div></div>` : ''}
+          ${target.isPro ? '<div class="ccloud-notice error ccloud-pro-alert" role="alert"><span class="ccloud-notice-icon" aria-hidden="true">⛔</span><div class="ccloud-notice-body"><strong>PRO 环境数据库变更（高危）</strong><span>变更将提交至生产库变更流水线，提交前请仔细核对 SQL 与影响范围。</span></div></div>' : ''}
+          ${dc.uncertainLocked ? '<div class="ccloud-notice"><span class="ccloud-notice-icon" aria-hidden="true">🔒</span><div class="ccloud-notice-body"><strong>不确定态锁定，禁止重复提交</strong><span>上次提交处于 started_unconfirmed / outcome_unknown 状态，请使用下方「只读状态检查」核验。</span></div></div>' : ''}
+          <div class="ccloud-change-form">
+            <div class="ccloud-sql-head">
+              <label for="ccloud-change-sql-input">SQL 语句</label>
+              <button type="button" class="ccloud-btn" data-act="ccloud-copy-from-query" ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>从上方查询带入</button>
+            </div>
+            <textarea id="ccloud-change-sql-input" class="ccloud-change-textarea" rows="4"
+              data-act="ccloud-change-sql"
+              placeholder="输入待预审 SQL，例如 ALTER TABLE ..."
+              ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>${esc(dc.sql)}</textarea>
+            <div id="ccloud-create-index-alert">${hasCreateIndex ? `<div class="ccloud-notice"><span class="ccloud-notice-icon" aria-hidden="true">⚠</span><div class="ccloud-notice-body"><strong>检测到 CREATE INDEX 语句</strong><span>${esc(CREATE_INDEX_REMINDER)}</span></div></div>` : ''}</div>
+            <div class="ccloud-controls-col">
+              <label class="ccloud-check">
+                <input type="checkbox" data-act="ccloud-toggle-dba" ${dc.needDbaApproval ? 'checked' : ''} ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>
+                <span>需要 DBA 审批</span>
+              </label>
               <label class="ccloud-check">
                 <input type="checkbox" data-act="ccloud-toggle-verify" ${dc.needVerify ? 'checked' : ''} ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>
-                <span>需要验证步骤 (--need-verify)</span>
-              </label>` : ''}
+                <span>执行后验证</span>
+              </label>
+            </div>
+            ${dc.needVerify ? `
+              <div class="ccloud-verify-row">
+                <label for="ccloud-verify-step-input">验收步骤</label>
+                <input id="ccloud-verify-step-input" type="text" class="ccloud-verify-input"
+                  data-act="ccloud-verify-step"
+                  value="${attr(dc.verifyStep)}"
+                  placeholder="例如：验证新表结构与数据行数"
+                  ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>
+              </div>` : ''}
+            ${auditHtml}
+            <div class="ccloud-form-actions">
+              <button type="button" class="ccloud-btn" data-act="ccloud-sql-audit" ${!eligible || !target.hasRequiredRouting || dc.auditing || dc.submitting || !dc.sql.trim() ? 'disabled' : ''}>
+                ${dc.auditing ? '预审中…' : 'SQL 预审'}
+              </button>
+              <button type="button" class="ccloud-btn ${target.isPro ? 'danger-solid-btn' : 'primary'}" id="ccloud-submit-trigger-btn"
+                data-act="ccloud-open-submit-confirm" ${submitDisabled ? 'disabled' : ''}
+                title="${dc.uncertainLocked ? '不确定态已锁定重试，请先只读查询流水线状态' : '打开二次确认弹窗提交数据库变更'}">
+                ${dc.submitting ? '提交中…' : '提交数据库变更…'}
+              </button>
+            </div>
           </div>
-          ${(target.isPro || dc.needVerify) ? `
-            <div class="ccloud-verify-row">
-              <label for="ccloud-verify-step-input">验证步骤（verifyStep${target.isPro ? '，PRO 必填' : ''}）</label>
-              <input id="ccloud-verify-step-input" type="text" class="ccloud-verify-input"
-                data-act="ccloud-verify-step"
-                value="${attr(dc.verifyStep)}"
-                placeholder="例如：变更后执行 SELECT COUNT(*) 核验受影响记录，并检查业务接口返回"
-                ${dc.uncertainLocked || dc.submitting ? 'disabled' : ''}>
-            </div>` : ''}
-          <div class="ccloud-actions-row">
-            <button type="button" class="mini-btn" data-act="ccloud-sql-audit" ${!eligible || dc.auditing || dc.submitting || !dc.sql.trim() ? 'disabled' : ''}>
-              ${dc.auditing ? '预审中…' : 'SQL 预审'}
-            </button>
-            <button type="button" class="${target.isPro ? 'danger-solid-btn' : 'primary-btn'}" id="ccloud-submit-trigger-btn"
-              data-act="ccloud-open-submit-confirm" ${submitDisabled ? 'disabled' : ''}
-              title="${dc.uncertainLocked ? '不确定态已锁定重试，请先只读查询流水线状态' : '打开二次确认弹窗发起变更流水线'}">
-              ${dc.submitting ? '提交中…' : '发起变更流水线'}
-            </button>
-            <button type="button" class="${dc.uncertainLocked ? 'primary-btn' : 'mini-btn'}" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? 'disabled' : ''}>
-              ${dc.loadingPipelines ? '查询中…' : '查询流水线状态'}
-            </button>
-          </div>
-          ${auditHtml}
           ${submitHtml}
-          ${pipelinesHtml}
+          <div class="ccloud-readonly-section">
+            <div class="ccloud-section-title">只读状态检查</div>
+            <div class="ccloud-readonly-actions">
+              <button type="button" class="ccloud-btn" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? 'disabled' : ''}>
+                ${dc.loadingPipelines ? '查询中…' : '查询历史变更流水线（只读）'}
+              </button>
+            </div>
+            ${pipelinesHtml}
+          </div>
         </div>` : ''}
     </section>`
 }
@@ -2266,7 +2296,7 @@ async function runQuery(tab: QueryTab, allowProduction = false): Promise<void> {
   if (conn?.engine === 'ccloud') {
     const detected = detectWriteSqlStatement(sql, ccloudDialectFor(conn))
     if (detected.isWrite) {
-      tab.error = `CCloud 上方查询严格只读，已拦截 ${detected.keyword ?? '写入'} 语句。请点击「带入下方库变更（流水线）」提交变更。`
+      tab.error = `CCloud 上方查询严格只读，已拦截 ${detected.keyword ?? '写入'} 语句。请点击「带入下方数据库变更」提交变更。`
       renderPane()
       renderStatus()
       return
@@ -3452,24 +3482,24 @@ function renderDialog(): void {
         </div>`
       break
     case 'ccloud-db-change-confirm':
-      body = `<div class="dialog-head"><h3>${dialog.isPro ? '⚠️ PRO 生产环境库变更二次确认' : '确认发起数据库变更流水线'}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
+      body = `<div class="dialog-head"><h3>${dialog.isPro ? 'PRO 环境数据库变更二次确认' : '确认提交数据库变更'}</h3><button class="icon-btn" data-act="close-dialog">×</button></div>
         <div class="dialog-body">
-          ${dialog.isPro ? '<div class="ccloud-pro-alert" role="alert"><b>高危操作警示（PRO）</b>：即将向生产环境发起数据库变更流水线，请仔细核对目标库、变更 SQL、DBA 审批与验证步骤。</div>' : ''}
-          <div class="ccloud-confirm-meta">
-            <div><span>目标库</span><b>${esc(dialog.targetSummary)}</b></div>
-            <div><span>DBA 审批</span><b>${dialog.needDbaApproval ? '是 (--need-dba-approval)' : '否'}</b></div>
-            ${dialog.needVerify || dialog.verifyStep ? `<div><span>验证步骤</span><b>${esc(dialog.verifyStep || '已启用 (--need-verify)')}</b></div>` : ''}
-            <div><span>SQL 预审</span><b>${dialog.auditSummary ? esc(dialog.auditSummary) : '尚未执行本地预审（建议先执行 SQL 预审）'}</b></div>
+          ${dialog.isPro ? '<div class="ccloud-notice error ccloud-pro-alert" role="alert"><span class="ccloud-notice-icon" aria-hidden="true">⛔</span><div class="ccloud-notice-body"><strong>PRO 环境数据库变更（高危）</strong><span>变更将提交至生产库变更流水线，提交前请仔细核对 SQL 与影响范围。</span></div></div>' : ''}
+          <div class="ccloud-kv ccloud-confirm-kv">
+            <span>目标库</span><b class="ccloud-kv-val">${esc(dialog.targetSummary)}</b>
+            <span>DBA 审批</span><b class="ccloud-kv-val">${dialog.needDbaApproval ? '需要' : '未指定（按默认策略）'}</b>
+            ${dialog.needVerify ? `<span>验收步骤</span><b class="ccloud-kv-val">${esc(dialog.verifyStep)}</b>` : ''}
+            <span>SQL 预审</span><b class="ccloud-kv-val">${dialog.auditSummary ? esc(dialog.auditSummary) : '尚未执行本地预审（建议先执行 SQL 预审）'}</b>
           </div>
           <pre class="code-block">${esc(dialog.sql)}</pre>
           <label class="ccloud-confirm-ack">
             <input type="checkbox" data-act="ccloud-confirm-check" ${dialog.acknowledged ? 'checked' : ''}>
-            <span>我已核对目标环境与变更 SQL，确认通过 CCloud 流水线发起本次库变更（不自动重试）。</span>
+            <span>我已核对目标环境与变更 SQL，确认通过 CCloud 流水线提交本次数据库变更（不自动重试）。</span>
           </label>
           <div class="dialog-actions">
-            <button class="mini-btn" data-act="close-dialog">取消</button>
-            <button class="${dialog.isPro ? 'danger-solid-btn' : 'primary-btn'}" data-act="ccloud-confirm-submit" ${dialog.acknowledged ? '' : 'disabled'}>
-              ${dialog.isPro ? '确认发起 PRO 生产变更' : '确认发起变更流水线'}
+            <button class="ccloud-btn" data-act="close-dialog">取消</button>
+            <button class="ccloud-btn ${dialog.isPro ? 'danger-solid-btn' : 'primary'}" data-act="ccloud-confirm-submit" ${dialog.acknowledged ? '' : 'disabled'}>
+              ${dialog.isPro ? '确认提交 PRO 变更' : '确认提交数据库变更'}
             </button>
           </div>
         </div>`
@@ -4531,14 +4561,21 @@ function onInput(event: Event): void {
       const alertHost = document.getElementById('ccloud-create-index-alert')
       if (alertHost) {
         alertHost.innerHTML = containsCreateIndexStatement(dc.sql, ccloudDialectFor(conn))
-          ? `<div class="ccloud-change-notice warn">${esc(CREATE_INDEX_REMINDER)}</div>`
+          ? `<div class="ccloud-notice"><span class="ccloud-notice-icon" aria-hidden="true">⚠</span><div class="ccloud-notice-body"><strong>检测到 CREATE INDEX 语句</strong><span>${esc(CREATE_INDEX_REMINDER)}</span></div></div>`
           : ''
       }
       const eligible = isEligibleDbChangeEngine(conn?.ccloud?.engine ?? conn?.ccloud?.resourceType)
+      const hasRequiredRouting = Boolean(
+        conn?.ccloud &&
+        Number.isInteger(conn.ccloud.clusterId) &&
+        conn.ccloud.clusterId > 0 &&
+        Number.isInteger(conn.ccloud.resourceId) &&
+        conn.ccloud.resourceId > 0
+      )
       const auditBtn = document.querySelector<HTMLButtonElement>('[data-act="ccloud-sql-audit"]')
-      if (auditBtn) auditBtn.disabled = !eligible || dc.auditing || dc.submitting || !dc.sql.trim()
+      if (auditBtn) auditBtn.disabled = !eligible || !hasRequiredRouting || dc.auditing || dc.submitting || !dc.sql.trim()
       const submitBtn = document.getElementById('ccloud-submit-trigger-btn') as HTMLButtonElement | null
-      if (submitBtn) submitBtn.disabled = !eligible || dc.submitting || dc.uncertainLocked || !dc.sql.trim()
+      if (submitBtn) submitBtn.disabled = !eligible || !hasRequiredRouting || dc.submitting || dc.uncertainLocked || !dc.sql.trim()
     }
     return
   }
