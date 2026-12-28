@@ -22999,7 +22999,8 @@ function validateCCloudHandoff(raw) {
   if (typeof v.resourceId !== "number" || !Number.isSafeInteger(v.resourceId) || v.resourceId <= 0) {
     return { ok: false, error: "\u65E0\u6548\u7684 CCloud resourceId\uFF08\u9700\u4E3A\u6B63\u6574\u6570\uFF09\u3002" };
   }
-  if (typeof v.resourceType !== "string" || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.resourceType)) {
+  const rawType = typeof v.resourceType === "string" ? v.resourceType : typeof v.engine === "string" ? v.engine : "";
+  if (!rawType || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(rawType)) {
     return { ok: false, error: "\u4E0D\u652F\u6301\u7684 CCloud \u8D44\u6E90\u7C7B\u578B\uFF08\u4EC5\u652F\u6301 MySQL/PolarDB/Oceanbase/EdgeMySQL/PostgreSQL\uFF09\u3002" };
   }
   const database = cleanStringNoNull(v.database, 128);
@@ -23008,11 +23009,17 @@ function validateCCloudHandoff(raw) {
   }
   const name2 = cleanStringNoNull(v.name, 80);
   const env = cleanStringNoNull(v.env, 32);
+  const isPro = typeof v.isPro === "boolean" ? v.isPro : void 0;
   const host = cleanStringNoNull(v.host, 255);
   const port = typeof v.port === "number" && Number.isInteger(v.port) && v.port >= 1 && v.port <= 65535 ? v.port : void 0;
+  const appId = cleanStringNoNull(v.appId, 128);
   const appName = cleanStringNoNull(v.appName, 120);
+  const clusterName = cleanStringNoNull(v.clusterName, 120);
+  const teamId = cleanStringNoNull(v.teamId, 120);
+  const psdcloudId = typeof v.psdcloudId === "number" && Number.isSafeInteger(v.psdcloudId) && v.psdcloudId > 0 ? v.psdcloudId : void 0;
   const instanceId = cleanStringNoNull(v.instanceId, 120);
   const requestedAt = typeof v.requestedAt === "number" && Number.isFinite(v.requestedAt) && v.requestedAt > 0 ? v.requestedAt : void 0;
+  const engine = typeof v.engine === "string" && CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.engine) ? v.engine : void 0;
   return {
     ok: true,
     handoff: {
@@ -23020,13 +23027,19 @@ function validateCCloudHandoff(raw) {
       source: "ccloud-hub",
       clusterId: v.clusterId,
       resourceId: v.resourceId,
-      resourceType: v.resourceType,
+      resourceType: rawType,
+      ...engine ? { engine } : {},
       database,
       ...name2 ? { name: name2 } : {},
       ...env ? { env } : {},
+      ...isPro !== void 0 ? { isPro } : {},
       ...host ? { host } : {},
       ...port !== void 0 ? { port } : {},
+      ...appId ? { appId } : {},
       ...appName ? { appName } : {},
+      ...clusterName ? { clusterName } : {},
+      ...teamId ? { teamId } : {},
+      ...psdcloudId !== void 0 ? { psdcloudId } : {},
       ...instanceId ? { instanceId } : {},
       ...requestedAt !== void 0 ? { requestedAt } : {}
     }
@@ -23052,6 +23065,303 @@ function cleanString(value, max = 512) {
   if (typeof value !== "string") return void 0;
   const trimmed = value.trim();
   return trimmed ? trimmed.slice(0, max) : void 0;
+}
+
+// src/ccloud-sql.ts
+var CCLOUD_DB_CHANGE_ENGINE_MAP = {
+  mysql: "MySQL",
+  oceanbase: "Oceanbase",
+  polardb: "PolarDB"
+};
+var CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+var WRITE_VERB_SET = /* @__PURE__ */ new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "ALTER",
+  "CREATE",
+  "DROP",
+  "TRUNCATE",
+  "REPLACE"
+]);
+var EMBEDDED_WRITE_RE = /\b(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|REPLACE(?!\s*\())\b/i;
+var CREATE_INDEX_RE = /\bCREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX\b/i;
+var MAX_DB_CHANGE_SQL_LENGTH = 1048576;
+var MAX_VERIFY_STEP_LENGTH = 1e3;
+function isMysqlLike(dialect3) {
+  return dialect3 === "mysql" || dialect3 === "ccloud";
+}
+function isPostgresLike(dialect3) {
+  return dialect3 === "postgres" || dialect3 === "standard";
+}
+function readDollarTag(sql2, index) {
+  if (sql2[index] !== "$") return null;
+  if (sql2[index + 1] === "$") return "$$";
+  const match = /^\$[A-Za-z_][A-Za-z0-9_]*\$/.exec(sql2.slice(index));
+  return match ? match[0] : null;
+}
+function stripSqlCommentsAndLiterals(sql2, dialect3 = "ccloud") {
+  if (!sql2) return "";
+  let out = "";
+  let i = 0;
+  const n = sql2.length;
+  const mysql = isMysqlLike(dialect3);
+  const pg = isPostgresLike(dialect3);
+  while (i < n) {
+    const ch = sql2[i];
+    const next = sql2[i + 1];
+    if (ch === "-" && next === "-" && (i + 2 === n || /\s/.test(sql2[i + 2]))) {
+      while (i < n && sql2[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (mysql && ch === "#") {
+      while (i < n && sql2[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      if (sql2[i + 2] === "!") {
+        i += 3;
+        while (i < n && /[0-9]/.test(sql2[i])) i++;
+        const end = sql2.indexOf("*/", i);
+        const inner = end < 0 ? sql2.slice(i) : sql2.slice(i, end);
+        out += " " + stripSqlCommentsAndLiterals(inner, dialect3) + " ";
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      i += 2;
+      while (i < n && !(sql2[i] === "*" && sql2[i + 1] === "/")) i++;
+      i = i < n ? i + 2 : n;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      const prev = i > 0 ? sql2[i - 1] : "";
+      const prevPrev = i > 1 ? sql2[i - 2] : "";
+      const pgEscape = pg && quote === "'" && (prev === "E" || prev === "e") && !/[A-Za-z0-9_$]/.test(prevPrev);
+      const allowBackslash = mysql && quote !== "`" || pgEscape;
+      i++;
+      while (i < n) {
+        if (allowBackslash && sql2[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql2[i] === quote) {
+          if (sql2[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += quote + quote;
+      continue;
+    }
+    if (pg && ch === "$") {
+      const tag = readDollarTag(sql2, i);
+      if (tag) {
+        const end = sql2.indexOf(tag, i + tag.length);
+        i = end < 0 ? n : end + tag.length;
+        out += "''";
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+function extractExecutableComments(sql2, dialect3) {
+  const bodies = [];
+  let i = 0;
+  const n = sql2.length;
+  const mysql = isMysqlLike(dialect3);
+  const pg = isPostgresLike(dialect3);
+  while (i < n) {
+    const ch = sql2[i];
+    const next = sql2[i + 1];
+    if (ch === "-" && next === "-" && (i + 2 === n || /\s/.test(sql2[i + 2]))) {
+      while (i < n && sql2[i] !== "\n") i++;
+      continue;
+    }
+    if (mysql && ch === "#") {
+      while (i < n && sql2[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      if (sql2[i + 2] === "!") {
+        i += 3;
+        while (i < n && /[0-9]/.test(sql2[i])) i++;
+        const end = sql2.indexOf("*/", i);
+        const inner = end < 0 ? sql2.slice(i) : sql2.slice(i, end);
+        bodies.push(inner);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      i += 2;
+      while (i < n && !(sql2[i] === "*" && sql2[i + 1] === "/")) i++;
+      i = i < n ? i + 2 : n;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      const prev = i > 0 ? sql2[i - 1] : "";
+      const prevPrev = i > 1 ? sql2[i - 2] : "";
+      const pgEscape = pg && quote === "'" && (prev === "E" || prev === "e") && !/[A-Za-z0-9_$]/.test(prevPrev);
+      const allowBackslash = mysql && quote !== "`" || pgEscape;
+      i++;
+      while (i < n) {
+        if (allowBackslash && sql2[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql2[i] === quote) {
+          if (sql2[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (pg && ch === "$") {
+      const tag = readDollarTag(sql2, i);
+      if (tag) {
+        const end = sql2.indexOf(tag, i + tag.length);
+        i = end < 0 ? n : end + tag.length;
+        continue;
+      }
+    }
+    i++;
+  }
+  return bodies;
+}
+function detectWriteSqlStatement(sql2, dialect3 = "ccloud") {
+  if (typeof sql2 !== "string" || !sql2.trim()) {
+    return { isWrite: false, keyword: null };
+  }
+  for (const body of extractExecutableComments(sql2, dialect3)) {
+    const cleanBody = stripSqlCommentsAndLiterals(body, dialect3);
+    const hit = EMBEDDED_WRITE_RE.exec(cleanBody);
+    if (hit?.[1]) {
+      return { isWrite: true, keyword: hit[1].toUpperCase() };
+    }
+  }
+  const clean = stripSqlCommentsAndLiterals(sql2, dialect3);
+  const statements = clean.split(";").map((part) => part.trim()).filter(Boolean);
+  for (const stmt of statements) {
+    const firstMatch = /^([A-Za-z_]+)/.exec(stmt);
+    const first = firstMatch ? firstMatch[1].toUpperCase() : "";
+    if (!first) continue;
+    if (WRITE_VERB_SET.has(first)) {
+      return { isWrite: true, keyword: first };
+    }
+    if (first === "WITH" || first === "EXPLAIN") {
+      const embedded = EMBEDDED_WRITE_RE.exec(stmt);
+      if (embedded?.[1]) {
+        return { isWrite: true, keyword: embedded[1].toUpperCase() };
+      }
+    }
+  }
+  return { isWrite: false, keyword: null };
+}
+function containsCreateIndexStatement(sql2, dialect3 = "ccloud") {
+  if (typeof sql2 !== "string" || !sql2.trim()) return false;
+  const clean = stripSqlCommentsAndLiterals(sql2, dialect3);
+  return CREATE_INDEX_RE.test(clean);
+}
+var CREATE_INDEX_REMINDER = "\u68C0\u6D4B\u5230 CREATE INDEX \u8BED\u53E5\uFF1ACCloud \u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u4E0D\u652F\u6301\u72EC\u7ACB\u7684 CREATE INDEX\uFF0C\u5EFA\u8BAE\u6539\u5199\u4E3A ALTER TABLE <\u8868\u540D> ADD [UNIQUE] INDEX <\u7D22\u5F15\u540D> (<\u5217\u540D>);";
+function normalizeDbChangeEngine(engine) {
+  if (typeof engine !== "string") return null;
+  const key = engine.trim().toLowerCase();
+  return CCLOUD_DB_CHANGE_ENGINE_MAP[key] ?? null;
+}
+function isEligibleDbChangeEngine(engine) {
+  return normalizeDbChangeEngine(engine) !== null;
+}
+function isCCloudProEnvironment(params) {
+  if (params.isPro === true || params.production === true) return true;
+  const raw = (params.env ?? "").trim().toLowerCase();
+  if (!raw) return false;
+  return raw === "pro" || raw === "prod" || raw === "production" || /^(?:pro|prod|production)(?:[-_.\s\d]|$)/.test(raw);
+}
+function sanitizeExternalUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.toString();
+}
+function validateDbChangeSubmission(params) {
+  if (typeof params.clusterId !== "number" || !Number.isInteger(params.clusterId) || params.clusterId <= 0) {
+    return { ok: false, error: "\u5F53\u524D CCloud \u8FDE\u63A5\u7F3A\u5C11\u6709\u6548\u7684 clusterId\uFF0C\u8BF7\u5148\u4ECE .ccloud.yml \u6216 CCloud Hub \u91CD\u65B0\u5BFC\u5165\u8FDE\u63A5\u3002" };
+  }
+  if (typeof params.resourceId !== "number" || !Number.isInteger(params.resourceId) || params.resourceId <= 0) {
+    return { ok: false, error: "\u5F53\u524D CCloud \u8FDE\u63A5\u7F3A\u5C11\u6709\u6548\u7684 resourceId\uFF0C\u8BF7\u5148\u4ECE .ccloud.yml \u6216 CCloud Hub \u91CD\u65B0\u5BFC\u5165\u8FDE\u63A5\u3002" };
+  }
+  if (!isEligibleDbChangeEngine(params.engine)) {
+    const label = params.engine?.trim() || "\u672A\u77E5\u5F15\u64CE";
+    return {
+      ok: false,
+      error: `\u4EC5 MySQL / Oceanbase / PolarDB \u652F\u6301\u53D1\u8D77\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\uFF0C\u5F53\u524D\u5F15\u64CE\uFF08${label}\uFF09\u6682\u4E0D\u652F\u6301\u3002`
+    };
+  }
+  const sql2 = typeof params.sql === "string" ? params.sql.trim() : "";
+  if (!sql2) {
+    return { ok: false, error: "\u53D8\u66F4 SQL \u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u8BF7\u5148\u586B\u5199\u5F85\u53D8\u66F4\u7684 SQL \u8BED\u53E5\u3002" };
+  }
+  if (sql2.length > MAX_DB_CHANGE_SQL_LENGTH) {
+    return { ok: false, error: "\u53D8\u66F4 SQL \u8D85\u8FC7 1 MB \u4E0A\u9650\uFF0C\u8BF7\u62C6\u5206\u540E\u63D0\u4EA4\u3002" };
+  }
+  if (params.confirmed !== true) {
+    return { ok: false, error: "\u53D1\u8D77\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u524D\u5FC5\u987B\u5B8C\u6210\u663E\u5F0F\u4E8C\u6B21\u786E\u8BA4\u3002" };
+  }
+  const needDbaApproval = params.needDbaApproval === true;
+  const rawVerifyStep = typeof params.verifyStep === "string" ? params.verifyStep.trim() : "";
+  if (rawVerifyStep && CONTROL_CHARS_RE.test(rawVerifyStep.replace(/[\r\n\t]/g, ""))) {
+    return { ok: false, error: "\u9A8C\u8BC1\u6B65\u9AA4\uFF08verifyStep\uFF09\u5305\u542B\u975E\u6CD5\u63A7\u5236\u5B57\u7B26\u3002" };
+  }
+  if (rawVerifyStep.length > MAX_VERIFY_STEP_LENGTH) {
+    return { ok: false, error: `\u9A8C\u8BC1\u6B65\u9AA4\uFF08verifyStep\uFF09\u957F\u5EA6\u4E0D\u80FD\u8D85\u8FC7 ${MAX_VERIFY_STEP_LENGTH} \u5B57\u7B26\u3002` };
+  }
+  if (params.isPro) {
+    if (!needDbaApproval) {
+      return { ok: false, error: "PRO \u751F\u4EA7\u73AF\u5883\u53D1\u8D77\u53D8\u66F4\u5FC5\u987B\u52FE\u9009 DBA \u5BA1\u6279\uFF08--need-dba-approval\uFF09\u3002" };
+    }
+    if (params.needVerify === false || !rawVerifyStep) {
+      return { ok: false, error: "PRO \u751F\u4EA7\u73AF\u5883\u53D1\u8D77\u53D8\u66F4\u5FC5\u987B\u586B\u5199\u9A8C\u8BC1\u6B65\u9AA4\uFF08verifyStep\uFF09\u3002" };
+    }
+    return {
+      ok: true,
+      sql: sql2,
+      needDbaApproval: true,
+      needVerify: true,
+      verifyStep: rawVerifyStep
+    };
+  }
+  const needVerify = params.needVerify === true || Boolean(rawVerifyStep);
+  return {
+    ok: true,
+    sql: sql2,
+    needDbaApproval,
+    needVerify,
+    ...needVerify && rawVerifyStep ? { verifyStep: rawVerifyStep } : {}
+  };
 }
 
 // src/web/app.ts
@@ -23248,8 +23558,15 @@ function buildConnectionInput(draft, ccloudConfig = null) {
         resourceId: resource.resourceId,
         ...resource.psdcloudId ? { psdcloudId: resource.psdcloudId } : {},
         resourceType: resource.resourceType,
+        engine: resource.resourceType,
         env,
-        repoName: ccloudConfig.name
+        ...resource.production || env === "pro" ? { isPro: true } : {},
+        repoName: ccloudConfig.name,
+        ...resource.appId ? { appId: resource.appId } : {},
+        ...resource.appName ? { appName: resource.appName } : {},
+        ...resource.clusterName ? { clusterName: resource.clusterName } : {},
+        ...resource.teamId ? { teamId: resource.teamId } : {},
+        database: resource.identity?.trim() || resource.name
       }
     };
   }
@@ -24474,20 +24791,482 @@ async function loadQueryTabContext(tab, schema) {
     toast(message(error), "error");
   }
 }
+function ensureCCloudDbChangeState(tab, conn) {
+  if (!tab.dbChange) {
+    const isPro = Boolean(
+      conn?.engine === "ccloud" && isCCloudProEnvironment({
+        env: conn.ccloud?.env,
+        isPro: conn.ccloud?.isPro,
+        production: conn.production
+      })
+    );
+    tab.dbChange = {
+      expanded: false,
+      sql: "",
+      needDbaApproval: isPro,
+      needVerify: isPro,
+      verifyStep: "",
+      auditing: false,
+      auditResult: null,
+      submitting: false,
+      submitResult: null,
+      uncertainLocked: false,
+      checkedAfterLock: false,
+      loadingPipelines: false,
+      pipelines: [],
+      pipelinesError: null,
+      pipelinesLoaded: false,
+      routingMeta: null
+    };
+  }
+  return tab.dbChange;
+}
+function ccloudDialectFor(conn) {
+  return (conn?.ccloud?.resourceType ?? "").toLowerCase() === "postgresql" ? "postgres" : "ccloud";
+}
+function getEditorEffectiveSql(tab) {
+  const handle = editors.get(tab.id);
+  if (handle) {
+    const { from, to } = handle.getSelection();
+    if (from !== to) return tab.sql.slice(from, to);
+  }
+  return tab.sql;
+}
+function ccloudTargetDisplay(conn, routingMeta) {
+  const info = conn.ccloud;
+  const env = routingMeta?.env ?? info?.env ?? (conn.production ? "pro" : "unknown");
+  const isPro = routingMeta?.isPro ?? isCCloudProEnvironment({ env, isPro: info?.isPro, production: conn.production });
+  const clusterLabel = routingMeta?.clusterName || info?.clusterName || (info?.clusterId ? `\u96C6\u7FA4 #${info.clusterId}` : "\u672A\u77E5\u96C6\u7FA4");
+  const appLabel = routingMeta?.appName || info?.appName || routingMeta?.appId || info?.appId || info?.repoName || "\u672A\u5173\u8054\u5E94\u7528";
+  const database = routingMeta?.database || info?.database || conn.database || conn.name;
+  const engine = routingMeta?.engine || info?.engine || info?.resourceType || "";
+  const missingFields = routingMeta?.missingFields ?? [
+    ...!info?.clusterName ? ["clusterName"] : [],
+    ...!info?.appName && !info?.appId ? ["appName"] : []
+  ];
+  const summary = `${env} \xB7 ${clusterLabel} \xB7 ${appLabel} \xB7 ${database}`;
+  return { env, isPro, clusterLabel, appLabel, database, engine, missingFields, summary };
+}
+function renderCCloudWriteBannerHtml(tab, conn) {
+  if (conn?.engine !== "ccloud") return "";
+  const detected = detectWriteSqlStatement(tab.sql, ccloudDialectFor(conn));
+  if (!detected.isWrite) return "";
+  const isEligible = isEligibleDbChangeEngine(conn.ccloud?.engine ?? conn.ccloud?.resourceType);
+  return `
+    <div class="ccloud-write-banner" role="status">
+      <span class="ccloud-write-banner-text">
+        <b>\u53EA\u8BFB\u62E6\u622A</b>\uFF1A\u68C0\u6D4B\u5230\u5199\u8BED\u53E5\uFF08<code>${esc(detected.keyword ?? "WRITE")}</code>\uFF09\uFF0CCCloud \u4E0A\u65B9\u67E5\u8BE2\u4FDD\u6301\u4E25\u683C\u53EA\u8BFB\uFF0C\u8BF7\u901A\u8FC7\u4E0B\u65B9\u300C\u5E93\u53D8\u66F4\uFF08\u6D41\u6C34\u7EBF\uFF09\u300D\u63D0\u4EA4\u3002
+      </span>
+      ${isEligible ? '<button type="button" class="mini-btn ccloud-carry-btn" data-act="ccloud-carry-write-sql">\u5E26\u5165\u4E0B\u65B9\u5E93\u53D8\u66F4\uFF08\u6D41\u6C34\u7EBF\uFF09</button>' : '<span class="ccloud-write-banner-note">\u5F53\u524D\u5F15\u64CE\u6682\u4E0D\u652F\u6301\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF</span>'}
+    </div>`;
+}
+function updateCCloudWriteBannerInPlace(tab) {
+  const host = document.getElementById("ccloud-write-banner-host");
+  if (!host) return;
+  host.innerHTML = renderCCloudWriteBannerHtml(tab, connectionFor(tab));
+}
+function carryQuerySqlToDbChange(tab) {
+  const conn = connectionFor(tab);
+  if (!conn || conn.engine !== "ccloud") return;
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  if (dc.uncertainLocked) {
+    toast("\u5F53\u524D\u63D0\u4EA4\u5904\u4E8E\u4E0D\u786E\u5B9A\u6001\uFF0C\u5DF2\u7981\u6B62\u7F16\u8F91/\u91CD\u8BD5\uFF0C\u8BF7\u5148\u70B9\u51FB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u53EA\u8BFB\u786E\u8BA4\u3002", "error");
+    return;
+  }
+  const sql2 = getEditorEffectiveSql(tab).trim();
+  if (!sql2) {
+    toast("\u4E0A\u65B9 SQL \u67E5\u8BE2\u533A\u4E3A\u7A7A\uFF0C\u6682\u65E0\u53EF\u5E26\u5165\u7684 SQL\u3002", "info");
+    return;
+  }
+  dc.sql = sql2;
+  dc.expanded = true;
+  dc.auditResult = null;
+  tab.error = null;
+  renderPane();
+  const textarea = document.getElementById("ccloud-change-sql-input");
+  if (textarea) {
+    textarea.focus();
+    textarea.scrollIntoView({ block: "nearest" });
+  }
+}
+function openExternalSafe(rawUrl) {
+  const safe = sanitizeExternalUrl(rawUrl);
+  if (!safe) {
+    toast("\u65E0\u6548\u7684\u5916\u90E8\u94FE\u63A5\uFF08\u4EC5\u5141\u8BB8 http/https\uFF09\u3002", "error");
+    return;
+  }
+  if (orca.shell?.openExternal) {
+    void orca.shell.openExternal(safe).catch((error) => toast(message(error), "error"));
+    return;
+  }
+  window.open(safe, "_blank", "noopener,noreferrer");
+}
+async function runCCloudAuditAction(tab) {
+  const conn = connectionFor(tab);
+  if (!conn || conn.engine !== "ccloud") {
+    toast("\u4EC5 CCloud \u6765\u6E90\u8FDE\u63A5\u652F\u6301 SQL \u9884\u5BA1\u3002", "error");
+    return;
+  }
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  const sql2 = dc.sql.trim();
+  if (!sql2) {
+    toast("\u8BF7\u5148\u586B\u5199\u6216\u4ECE\u4E0A\u65B9\u5E26\u5165\u53D8\u66F4 SQL\u3002", "error");
+    return;
+  }
+  dc.auditing = true;
+  dc.auditResult = null;
+  renderPane();
+  try {
+    const res = await request("db.ccloud.sqlAudit", {
+      connectionId: conn.id,
+      sql: sql2,
+      needDbaApproval: dc.needDbaApproval,
+      needVerify: dc.needVerify,
+      ...dc.verifyStep.trim() ? { verifyStep: dc.verifyStep.trim() } : {}
+    });
+    dc.auditResult = res;
+    if (res.routingMeta) dc.routingMeta = res.routingMeta;
+    if (res.authRequired) toast("ccloud-cli \u672A\u767B\u5F55\uFF0C\u8BF7\u5148\u6267\u884C ccloud-cli auth login", "error");
+    else if (res.cliMissing) toast("\u672A\u68C0\u6D4B\u5230\u672C\u5730 ccloud-cli", "error");
+    else if (res.ok && res.passed === true) toast("SQL \u9884\u5BA1\u901A\u8FC7", "success");
+    else if (!res.ok) toast(res.error || res.summary, "error");
+  } catch (error) {
+    const msg = message(error);
+    dc.auditResult = {
+      ok: false,
+      passed: false,
+      summary: "SQL \u9884\u5BA1\u5931\u8D25",
+      warnings: [msg],
+      details: [],
+      localNotices: containsCreateIndexStatement(sql2) ? [CREATE_INDEX_REMINDER] : [],
+      hasCreateIndexWarning: containsCreateIndexStatement(sql2),
+      error: msg
+    };
+    toast(msg, "error");
+  } finally {
+    dc.auditing = false;
+    renderPane();
+  }
+}
+function openCCloudDbChangeConfirm(tab) {
+  const conn = connectionFor(tab);
+  if (!conn || conn.engine !== "ccloud" || !conn.ccloud) {
+    toast("\u4EC5 CCloud \u6765\u6E90\u8FDE\u63A5\u652F\u6301\u53D1\u8D77\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u3002", "error");
+    return;
+  }
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  if (dc.uncertainLocked) {
+    toast("\u4E0A\u6B21\u53D1\u8D77\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u5DF2\u9501\u5B9A\u91CD\u8BD5\uFF0C\u8BF7\u70B9\u51FB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u53EA\u8BFB\u786E\u8BA4\u3002", "error");
+    return;
+  }
+  const target = ccloudTargetDisplay(conn, dc.routingMeta);
+  const check = validateDbChangeSubmission({
+    sql: dc.sql,
+    confirmed: true,
+    clusterId: conn.ccloud.clusterId,
+    resourceId: conn.ccloud.resourceId,
+    engine: target.engine,
+    isPro: target.isPro,
+    needDbaApproval: dc.needDbaApproval,
+    needVerify: target.isPro ? true : dc.needVerify,
+    verifyStep: dc.verifyStep
+  });
+  if (!check.ok) {
+    toast(check.error, "error");
+    return;
+  }
+  state.dialog = {
+    kind: "ccloud-db-change-confirm",
+    tabId: tab.id,
+    connectionId: conn.id,
+    targetSummary: `${target.summary}${target.engine ? ` (${target.engine})` : ""}`,
+    isPro: target.isPro,
+    sql: check.sql,
+    needDbaApproval: check.needDbaApproval,
+    needVerify: check.needVerify,
+    verifyStep: check.verifyStep ?? "",
+    auditSummary: dc.auditResult ? dc.auditResult.summary : null,
+    auditPassed: dc.auditResult ? dc.auditResult.passed : null,
+    acknowledged: false
+  };
+  renderDialog();
+}
+async function submitCCloudDbChangeConfirmed(dlg) {
+  if (!dlg.acknowledged) {
+    toast("\u8BF7\u5148\u52FE\u9009\u4E8C\u6B21\u786E\u8BA4\u590D\u9009\u6846\u3002", "error");
+    return;
+  }
+  const tab = state.tabs.find((t2) => t2.kind === "query" && t2.id === dlg.tabId);
+  const conn = tab ? connectionFor(tab) : null;
+  if (!tab || !conn || conn.engine !== "ccloud") {
+    state.dialog = null;
+    renderDialog();
+    return;
+  }
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  if (dc.uncertainLocked || dc.submitting) {
+    state.dialog = null;
+    renderDialog();
+    return;
+  }
+  state.dialog = null;
+  renderDialog();
+  dc.submitting = true;
+  dc.submitResult = null;
+  renderPane();
+  try {
+    const res = await request("db.ccloud.submitDbChange", {
+      connectionId: conn.id,
+      sql: dlg.sql,
+      confirmed: true,
+      needDbaApproval: dlg.needDbaApproval,
+      needVerify: dlg.needVerify,
+      ...dlg.verifyStep ? { verifyStep: dlg.verifyStep } : {}
+    });
+    dc.submitResult = res;
+    if (res.routingMeta) dc.routingMeta = res.routingMeta;
+    if (res.outcome === "started_unconfirmed" || res.outcome === "outcome_unknown" || res.retryBlocked) {
+      dc.uncertainLocked = true;
+      dc.checkedAfterLock = false;
+      toast("\u53D1\u8D77\u7ED3\u679C\u4E0D\u786E\u5B9A\uFF0C\u5DF2\u7981\u6B62\u91CD\u8BD5\uFF0C\u8BF7\u70B9\u51FB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u53EA\u8BFB\u786E\u8BA4\u3002", "error");
+    } else if (res.ok && res.outcome === "started_confirmed") {
+      toast(res.message, "success");
+    } else {
+      toast(res.message, "error");
+    }
+  } catch (error) {
+    const msg = message(error);
+    dc.submitResult = {
+      ok: false,
+      outcome: "outcome_unknown",
+      psdcloudId: null,
+      pipelineId: null,
+      pipelineState: null,
+      templateCode: null,
+      pipelineUrl: null,
+      currentSeq: null,
+      warning: `\u8C03\u7528\u5F02\u5E38\uFF08${msg}\uFF09\uFF0C\u540E\u7AEF\u53EF\u80FD\u5DF2\u53D7\u7406\uFF0C\u5DF2\u7981\u6B62\u91CD\u8BD5\uFF0C\u8BF7\u70B9\u51FB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u53EA\u8BFB\u6838\u9A8C\u3002`,
+      message: "\u53D8\u66F4\u53D1\u8D77\u5F02\u5E38\uFF08\u72B6\u6001\u672A\u77E5\uFF0C\u5DF2\u7981\u6B62\u91CD\u8BD5\uFF09",
+      retryBlocked: true
+    };
+    dc.uncertainLocked = true;
+    dc.checkedAfterLock = false;
+    toast("\u53D1\u8D77\u5F02\u5E38\uFF0C\u5DF2\u9501\u5B9A\u91CD\u8BD5\uFF0C\u8BF7\u53EA\u8BFB\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u3002", "error");
+  } finally {
+    dc.submitting = false;
+    renderPane();
+  }
+}
+async function listCCloudDbChangePipelinesAction(tab) {
+  const conn = connectionFor(tab);
+  if (!conn || conn.engine !== "ccloud") {
+    toast("\u4EC5 CCloud \u6765\u6E90\u8FDE\u63A5\u652F\u6301\u67E5\u8BE2\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u3002", "error");
+    return;
+  }
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  dc.loadingPipelines = true;
+  dc.pipelinesError = null;
+  renderPane();
+  try {
+    const res = await request("db.ccloud.listDbChangePipelines", {
+      connectionId: conn.id,
+      ...dc.submitResult?.pipelineId ? { pipelineId: dc.submitResult.pipelineId } : {},
+      ...dc.submitResult?.psdcloudId ? { psdcloudId: dc.submitResult.psdcloudId } : {},
+      size: 10
+    });
+    if (res.routingMeta) dc.routingMeta = res.routingMeta;
+    dc.pipelinesLoaded = true;
+    if (dc.uncertainLocked) dc.checkedAfterLock = true;
+    if (res.ok) {
+      dc.pipelines = res.pipelines;
+      dc.pipelinesError = null;
+      toast(res.pipelines.length ? `\u5DF2\u67E5\u8BE2\u5230 ${res.pipelines.length} \u6761\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF` : "\u6682\u65E0\u5339\u914D\u7684\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF", "info");
+    } else {
+      dc.pipelines = res.pipelines ?? [];
+      dc.pipelinesError = res.error ?? "\u67E5\u8BE2\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u5931\u8D25";
+      toast(dc.pipelinesError, "error");
+    }
+  } catch (error) {
+    dc.pipelinesError = message(error);
+    toast(dc.pipelinesError, "error");
+  } finally {
+    dc.loadingPipelines = false;
+    renderPane();
+  }
+}
+function renderCCloudDbChangeSectionHtml(tab, conn) {
+  if (!conn || conn.engine !== "ccloud" || !conn.ccloud) return "";
+  const dc = ensureCCloudDbChangeState(tab, conn);
+  const target = ccloudTargetDisplay(conn, dc.routingMeta);
+  const envTone = ccloudEnvTone(target.env);
+  const eligible = isEligibleDbChangeEngine(target.engine);
+  const hasCreateIndex = containsCreateIndexStatement(dc.sql, ccloudDialectFor(conn));
+  const submitDisabled = !eligible || dc.submitting || dc.uncertainLocked || !dc.sql.trim();
+  let auditHtml = "";
+  if (dc.auditResult) {
+    const a = dc.auditResult;
+    const toneClass = a.authRequired || a.cliMissing || !a.ok || a.passed === false ? "bad" : a.passed === true ? "ok" : "info";
+    const statusLabel = a.authRequired ? "\u672A\u767B\u5F55" : a.cliMissing ? "\u7F3A\u5C11 CLI" : a.passed === true ? "\u9884\u5BA1\u901A\u8FC7" : a.passed === false ? "\u9884\u5BA1\u672A\u901A\u8FC7" : "\u9884\u5BA1\u5B8C\u6210";
+    auditHtml = `
+      <div class="ccloud-change-card ${toneClass}">
+        <div class="ccloud-change-card-head">
+          <span class="ccloud-status-pill ${toneClass}">${esc(statusLabel)}</span>
+          <strong>${esc(a.summary)}</strong>
+        </div>
+        ${a.authRequired ? '<div class="ccloud-change-hint">\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C <code>ccloud-cli auth login</code> \u540E\u91CD\u8BD5\u3002</div>' : ""}
+        ${a.localNotices.length ? `<ul class="ccloud-change-list warn">${a.localNotices.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+        ${a.warnings.length ? `<ul class="ccloud-change-list warn">${a.warnings.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+        ${a.details.length ? `<ul class="ccloud-change-list">${a.details.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+      </div>`;
+  }
+  let submitHtml = "";
+  if (dc.submitResult) {
+    const s = dc.submitResult;
+    const safeUrl = sanitizeExternalUrl(s.pipelineUrl);
+    const isUncertain = s.outcome === "started_unconfirmed" || s.outcome === "outcome_unknown";
+    const toneClass = s.outcome === "started_confirmed" ? "ok" : isUncertain ? "warn" : "bad";
+    const outcomeLabel = s.outcome === "started_confirmed" ? "\u5DF2\u53D1\u8D77" : s.outcome === "started_unconfirmed" ? "\u72B6\u6001\u5F85\u786E\u8BA4 (started_unconfirmed)" : s.outcome === "outcome_unknown" ? "\u7ED3\u679C\u672A\u77E5 (outcome_unknown)" : "\u53D1\u8D77\u5931\u8D25";
+    submitHtml = `
+      <div class="ccloud-change-card ${toneClass}">
+        <div class="ccloud-change-card-head">
+          <span class="ccloud-status-pill ${toneClass}">${esc(outcomeLabel)}</span>
+          <strong>${esc(s.message)}</strong>
+        </div>
+        ${s.warning ? `<div class="ccloud-change-hint">${esc(s.warning)}</div>` : ""}
+        ${s.pipelineId ? `<div class="ccloud-change-meta">\u6D41\u6C34\u7EBF #${s.pipelineId}${s.pipelineState ? ` \xB7 ${esc(s.pipelineState)}` : ""}${s.currentSeq !== null ? ` \xB7 \u7B2C ${s.currentSeq} \u6B21` : ""}</div>` : ""}
+        ${s.authRequired ? '<div class="ccloud-change-hint">\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C <code>ccloud-cli auth login</code> \u540E\u91CD\u8BD5\u3002</div>' : ""}
+        <div class="ccloud-change-card-actions">
+          ${safeUrl ? `<button type="button" class="mini-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">\u6253\u5F00\u6D41\u6C34\u7EBF \u2197</button>` : ""}
+          ${dc.uncertainLocked ? `<button type="button" class="primary-btn" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? "disabled" : ""}>${dc.loadingPipelines ? "\u67E5\u8BE2\u4E2D\u2026" : "\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\uFF08\u53EA\u8BFB\uFF09"}</button>` : ""}
+          ${dc.uncertainLocked && dc.checkedAfterLock ? '<button type="button" class="mini-btn" data-act="ccloud-unlock-after-check">\u5DF2\u6838\u5B9E\u72B6\u6001\uFF0C\u91CD\u7F6E\u4EE5\u7F16\u5199\u65B0\u53D8\u66F4</button>' : ""}
+        </div>
+      </div>`;
+  }
+  let pipelinesHtml = "";
+  if (dc.pipelinesError) {
+    pipelinesHtml = `<div class="ccloud-change-card bad"><strong>\u6D41\u6C34\u7EBF\u67E5\u8BE2\u5931\u8D25</strong><div class="ccloud-change-hint">${esc(dc.pipelinesError)}</div></div>`;
+  } else if (dc.pipelines.length > 0) {
+    pipelinesHtml = `
+      <div class="ccloud-pipeline-list">
+        <div class="ccloud-pipeline-list-title">\u5173\u8054\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\uFF08\u53EA\u8BFB \xB7 ${dc.pipelines.length}\uFF09</div>
+        ${dc.pipelines.map((item) => {
+      const safeUrl = sanitizeExternalUrl(item.pipelineUrl);
+      return `
+            <div class="ccloud-pipeline-row">
+              <div class="ccloud-pipeline-main">
+                <div class="ccloud-pipeline-top">
+                  <span class="ccloud-pipeline-name">${esc(item.name)}</span>
+                  <span class="ccloud-status-pill info">${esc(item.state)}</span>
+                </div>
+                <div class="ccloud-pipeline-meta">
+                  <span>#${item.pipelineId}</span>
+                  ${item.currentNode ? `<span>\u8282\u70B9\uFF1A${esc(item.currentNode.title)}${item.currentNode.state ? `\uFF08${esc(item.currentNode.state)}\uFF09` : ""}</span>` : ""}
+                  ${item.updateTime ? `<span>\u66F4\u65B0\uFF1A${esc(item.updateTime)}</span>` : ""}
+                </div>
+              </div>
+              ${safeUrl ? `<button type="button" class="mini-btn" data-act="ccloud-open-external" data-url="${attr(safeUrl)}">\u6253\u5F00\u6D41\u6C34\u7EBF \u2197</button>` : ""}
+            </div>`;
+    }).join("")}
+      </div>`;
+  } else if (dc.pipelinesLoaded) {
+    pipelinesHtml = '<div class="ccloud-change-empty">\u6682\u65E0\u5339\u914D\u7684\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u8BB0\u5F55\u3002</div>';
+  }
+  return `
+    <section class="ccloud-db-change ${dc.expanded ? "expanded" : "collapsed"}" id="ccloud-db-change-panel">
+      <div class="ccloud-db-change-header" data-act="ccloud-toggle-db-change" role="button" tabindex="0" aria-expanded="${dc.expanded ? "true" : "false"}">
+        <span class="ccloud-db-change-twisty">${dc.expanded ? "\u25BE" : "\u25B8"}</span>
+        <span class="ccloud-db-change-title">\u5E93\u53D8\u66F4\uFF08\u6D41\u6C34\u7EBF\uFF09</span>
+        <span class="conn-tag env-${attr(envTone)}">${esc(target.env)}</span>
+        <span class="ccloud-db-change-summary" title="${attr(target.summary)}">${esc(target.summary)}</span>
+        ${dc.uncertainLocked ? '<span class="ccloud-status-pill warn">\u72B6\u6001\u5F85\u786E\u8BA4 \xB7 \u7981\u6B62\u91CD\u8BD5</span>' : ""}
+        <span class="pane-spacer"></span>
+        <span class="ccloud-db-change-hint">${dc.expanded ? "\u70B9\u51FB\u6536\u8D77" : "\u70B9\u51FB\u5C55\u5F00\u8D70 CCloud \u53D8\u66F4\u6D41\u6C34\u7EBF"}</span>
+      </div>
+      ${dc.expanded ? `
+        <div class="ccloud-db-change-body">
+          <div class="ccloud-locked-target">
+            <span class="ccloud-lock-badge" title="\u76EE\u6807\u5E93\u81EA\u52A8\u9501\u5B9A\u4E3A\u5F53\u524D CCloud \u8FDE\u63A5">\u{1F512} \u76EE\u6807\u9501\u5B9A</span>
+            <span class="conn-tag env-${attr(envTone)}">${esc(target.env)}</span>
+            <span class="ccloud-target-sep">\xB7</span>
+            <span class="ccloud-target-part">${esc(target.clusterLabel)}</span>
+            <span class="ccloud-target-sep">\xB7</span>
+            <span class="ccloud-target-part">${esc(target.appLabel)}</span>
+            <span class="ccloud-target-sep">\xB7</span>
+            <span class="ccloud-target-part strong">${esc(target.database)}</span>
+            ${target.engine ? `<span class="ccloud-pill">${esc(target.engine)}</span>` : ""}
+          </div>
+          ${target.missingFields.length ? '<div class="ccloud-change-notice info">\u90E8\u5206\u5C55\u793A\u5143\u4FE1\u606F\u7F3A\u5931\uFF0C\u53EF\u70B9\u51FB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u81EA\u52A8\u53EA\u8BFB\u8865\u5168\uFF0C\u6216\u4ECE CCloud Hub / .ccloud.yml \u91CD\u65B0\u5BFC\u5165\u3002</div>' : ""}
+          ${!eligible ? `<div class="ccloud-change-notice warn">CCloud \u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\u4EC5\u652F\u6301 MySQL / Oceanbase / PolarDB\uFF0C\u5F53\u524D\u5F15\u64CE\uFF08${esc(target.engine || "\u672A\u77E5")}\uFF09\u6682\u4E0D\u652F\u6301\u53D1\u8D77\u53D8\u66F4\u3002</div>` : ""}
+          ${target.isPro ? '<div class="ccloud-pro-alert" role="alert"><b>PRO \u751F\u4EA7\u73AF\u5883\u9AD8\u5371\u64CD\u4F5C</b>\uFF1A\u53D8\u66F4\u5C06\u76F4\u63A5\u63D0\u4EA4\u81F3\u751F\u4EA7\u5E93\u6D41\u6C34\u7EBF\uFF0C\u5FC5\u987B\u542F\u7528 DBA \u5BA1\u6279\u5E76\u586B\u5199\u9A8C\u8BC1\u6B65\u9AA4\uFF08verifyStep\uFF09\uFF0C\u8BF7\u5148\u5B8C\u6210 SQL \u9884\u5BA1\u5E76\u4E8C\u6B21\u6838\u5BF9\u3002</div>' : ""}
+          ${dc.uncertainLocked ? '<div class="ccloud-change-notice warn"><b>\u4E0D\u786E\u5B9A\u6001\u9501\u5B9A</b>\uFF1A\u4E0A\u6B21\u63D0\u4EA4\u5904\u4E8E started_unconfirmed / outcome_unknown \u72B6\u6001\uFF0C\u5DF2\u7981\u7528\u518D\u6B21\u63D0\u4EA4\u4EE5\u907F\u514D\u91CD\u590D\u53D8\u66F4\uFF1B\u8BF7\u4F7F\u7528\u53EA\u8BFB\u300C\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001\u300D\u6838\u9A8C\u3002</div>' : ""}
+          <div class="ccloud-sql-head">
+            <label for="ccloud-change-sql-input">\u53D8\u66F4 SQL</label>
+            <button type="button" class="mini-btn" data-act="ccloud-copy-from-query" ${dc.uncertainLocked || dc.submitting ? "disabled" : ""}>\u4ECE\u4E0A\u65B9\u67E5\u8BE2\u5E26\u5165</button>
+          </div>
+          <textarea id="ccloud-change-sql-input" class="ccloud-change-textarea" rows="4"
+            data-act="ccloud-change-sql"
+            placeholder="\u8F93\u5165 DDL / DML \u53D8\u66F4 SQL\uFF08\u5982 ALTER TABLE ... / UPDATE ... WHERE ...\uFF09"
+            ${dc.uncertainLocked || dc.submitting ? "disabled" : ""}>${esc(dc.sql)}</textarea>
+          <div id="ccloud-create-index-alert">${hasCreateIndex ? `<div class="ccloud-change-notice warn">${esc(CREATE_INDEX_REMINDER)}</div>` : ""}</div>
+          <div class="ccloud-controls-row">
+            <label class="ccloud-check">
+              <input type="checkbox" data-act="ccloud-toggle-dba" ${dc.needDbaApproval ? "checked" : ""} ${dc.uncertainLocked || dc.submitting ? "disabled" : ""}>
+              <span>\u9700\u8981 DBA \u5BA1\u6279 (--need-dba-approval)</span>
+              ${target.isPro ? '<span class="ccloud-req-tag">PRO \u5FC5\u9009</span>' : ""}
+            </label>
+            ${!target.isPro ? `
+              <label class="ccloud-check">
+                <input type="checkbox" data-act="ccloud-toggle-verify" ${dc.needVerify ? "checked" : ""} ${dc.uncertainLocked || dc.submitting ? "disabled" : ""}>
+                <span>\u9700\u8981\u9A8C\u8BC1\u6B65\u9AA4 (--need-verify)</span>
+              </label>` : ""}
+          </div>
+          ${target.isPro || dc.needVerify ? `
+            <div class="ccloud-verify-row">
+              <label for="ccloud-verify-step-input">\u9A8C\u8BC1\u6B65\u9AA4\uFF08verifyStep${target.isPro ? "\uFF0CPRO \u5FC5\u586B" : ""}\uFF09</label>
+              <input id="ccloud-verify-step-input" type="text" class="ccloud-verify-input"
+                data-act="ccloud-verify-step"
+                value="${attr(dc.verifyStep)}"
+                placeholder="\u4F8B\u5982\uFF1A\u53D8\u66F4\u540E\u6267\u884C SELECT COUNT(*) \u6838\u9A8C\u53D7\u5F71\u54CD\u8BB0\u5F55\uFF0C\u5E76\u68C0\u67E5\u4E1A\u52A1\u63A5\u53E3\u8FD4\u56DE"
+                ${dc.uncertainLocked || dc.submitting ? "disabled" : ""}>
+            </div>` : ""}
+          <div class="ccloud-actions-row">
+            <button type="button" class="mini-btn" data-act="ccloud-sql-audit" ${!eligible || dc.auditing || dc.submitting || !dc.sql.trim() ? "disabled" : ""}>
+              ${dc.auditing ? "\u9884\u5BA1\u4E2D\u2026" : "SQL \u9884\u5BA1"}
+            </button>
+            <button type="button" class="${target.isPro ? "danger-solid-btn" : "primary-btn"}" id="ccloud-submit-trigger-btn"
+              data-act="ccloud-open-submit-confirm" ${submitDisabled ? "disabled" : ""}
+              title="${dc.uncertainLocked ? "\u4E0D\u786E\u5B9A\u6001\u5DF2\u9501\u5B9A\u91CD\u8BD5\uFF0C\u8BF7\u5148\u53EA\u8BFB\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001" : "\u6253\u5F00\u4E8C\u6B21\u786E\u8BA4\u5F39\u7A97\u53D1\u8D77\u53D8\u66F4\u6D41\u6C34\u7EBF"}">
+              ${dc.submitting ? "\u63D0\u4EA4\u4E2D\u2026" : "\u53D1\u8D77\u53D8\u66F4\u6D41\u6C34\u7EBF"}
+            </button>
+            <button type="button" class="${dc.uncertainLocked ? "primary-btn" : "mini-btn"}" data-act="ccloud-list-pipelines" ${dc.loadingPipelines ? "disabled" : ""}>
+              ${dc.loadingPipelines ? "\u67E5\u8BE2\u4E2D\u2026" : "\u67E5\u8BE2\u6D41\u6C34\u7EBF\u72B6\u6001"}
+            </button>
+          </div>
+          ${auditHtml}
+          ${submitHtml}
+          ${pipelinesHtml}
+        </div>` : ""}
+    </section>`;
+}
 async function runQuery(tab, allowProduction = false) {
   if (!tab.connectionId) {
     toast("\u8BF7\u5148\u9009\u62E9\u6216\u65B0\u5EFA\u8FDE\u63A5", "error");
     return;
   }
-  const handle = editors.get(tab.id);
-  let sql2 = tab.sql;
-  if (handle) {
-    const { from, to } = handle.getSelection();
-    if (from !== to) sql2 = tab.sql.slice(from, to);
-  }
+  const sql2 = getEditorEffectiveSql(tab);
   if (!sql2.trim()) {
     toast("\u8BF7\u8F93\u5165 SQL \u8BED\u53E5", "error");
     return;
+  }
+  const conn = connectionFor(tab);
+  if (conn?.engine === "ccloud") {
+    const detected = detectWriteSqlStatement(sql2, ccloudDialectFor(conn));
+    if (detected.isWrite) {
+      tab.error = `CCloud \u4E0A\u65B9\u67E5\u8BE2\u4E25\u683C\u53EA\u8BFB\uFF0C\u5DF2\u62E6\u622A ${detected.keyword ?? "\u5199\u5165"} \u8BED\u53E5\u3002\u8BF7\u70B9\u51FB\u300C\u5E26\u5165\u4E0B\u65B9\u5E93\u53D8\u66F4\uFF08\u6D41\u6C34\u7EBF\uFF09\u300D\u63D0\u4EA4\u53D8\u66F4\u3002`;
+      renderPane();
+      renderStatus();
+      return;
+    }
   }
   const loadId = ++tab.loadId;
   tab.running = true;
@@ -25373,6 +26152,7 @@ function renderPane() {
             </select>
           </div>
           <div class="cm-host" id="cm-host"></div>
+          <div id="ccloud-write-banner-host">${renderCCloudWriteBannerHtml(tab, connection2)}</div>
           ${tab.error ? `<div class="inline-error">${esc(tab.error)}</div>` : ""}
         </div>
         <div class="splitter-h" id="splitter-h" title="\u62D6\u52A8\u8C03\u6574\u7ED3\u679C\u533A\u9AD8\u5EA6"></div>
@@ -25385,6 +26165,7 @@ function renderPane() {
           </div>
           ${tab.running ? loadingHtml(tabLoadingLabel(tab)) : tab.result ? gridHtml(tab, false) : '<div class="grid-empty">\u8FD0\u884C\u67E5\u8BE2\u4EE5\u67E5\u770B\u7ED3\u679C</div>'}
         </div>
+        ${renderCCloudDbChangeSectionHtml(tab, connection2)}
       </div>`;
     mountEditor(tab);
     renderStatus();
@@ -25444,6 +26225,7 @@ function mountEditor(tab) {
       engine,
       (sql2) => {
         tab.sql = sql2;
+        updateCCloudWriteBannerInPlace(tab);
         persistNow(false);
       },
       () => void runQuery(tab),
@@ -25619,6 +26401,29 @@ function renderDialog() {
           <div class="dialog-actions">
             <button class="mini-btn" data-act="close-dialog">\u53D6\u6D88</button>
             <button class="primary-btn" data-act="confirm-yes">${esc(dialog.confirmText)}</button>
+          </div>
+        </div>`;
+      break;
+    case "ccloud-db-change-confirm":
+      body = `<div class="dialog-head"><h3>${dialog.isPro ? "\u26A0\uFE0F PRO \u751F\u4EA7\u73AF\u5883\u5E93\u53D8\u66F4\u4E8C\u6B21\u786E\u8BA4" : "\u786E\u8BA4\u53D1\u8D77\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF"}</h3><button class="icon-btn" data-act="close-dialog">\xD7</button></div>
+        <div class="dialog-body">
+          ${dialog.isPro ? '<div class="ccloud-pro-alert" role="alert"><b>\u9AD8\u5371\u64CD\u4F5C\u8B66\u793A\uFF08PRO\uFF09</b>\uFF1A\u5373\u5C06\u5411\u751F\u4EA7\u73AF\u5883\u53D1\u8D77\u6570\u636E\u5E93\u53D8\u66F4\u6D41\u6C34\u7EBF\uFF0C\u8BF7\u4ED4\u7EC6\u6838\u5BF9\u76EE\u6807\u5E93\u3001\u53D8\u66F4 SQL\u3001DBA \u5BA1\u6279\u4E0E\u9A8C\u8BC1\u6B65\u9AA4\u3002</div>' : ""}
+          <div class="ccloud-confirm-meta">
+            <div><span>\u76EE\u6807\u5E93</span><b>${esc(dialog.targetSummary)}</b></div>
+            <div><span>DBA \u5BA1\u6279</span><b>${dialog.needDbaApproval ? "\u662F (--need-dba-approval)" : "\u5426"}</b></div>
+            ${dialog.needVerify || dialog.verifyStep ? `<div><span>\u9A8C\u8BC1\u6B65\u9AA4</span><b>${esc(dialog.verifyStep || "\u5DF2\u542F\u7528 (--need-verify)")}</b></div>` : ""}
+            <div><span>SQL \u9884\u5BA1</span><b>${dialog.auditSummary ? esc(dialog.auditSummary) : "\u5C1A\u672A\u6267\u884C\u672C\u5730\u9884\u5BA1\uFF08\u5EFA\u8BAE\u5148\u6267\u884C SQL \u9884\u5BA1\uFF09"}</b></div>
+          </div>
+          <pre class="code-block">${esc(dialog.sql)}</pre>
+          <label class="ccloud-confirm-ack">
+            <input type="checkbox" data-act="ccloud-confirm-check" ${dialog.acknowledged ? "checked" : ""}>
+            <span>\u6211\u5DF2\u6838\u5BF9\u76EE\u6807\u73AF\u5883\u4E0E\u53D8\u66F4 SQL\uFF0C\u786E\u8BA4\u901A\u8FC7 CCloud \u6D41\u6C34\u7EBF\u53D1\u8D77\u672C\u6B21\u5E93\u53D8\u66F4\uFF08\u4E0D\u81EA\u52A8\u91CD\u8BD5\uFF09\u3002</span>
+          </label>
+          <div class="dialog-actions">
+            <button class="mini-btn" data-act="close-dialog">\u53D6\u6D88</button>
+            <button class="${dialog.isPro ? "danger-solid-btn" : "primary-btn"}" data-act="ccloud-confirm-submit" ${dialog.acknowledged ? "" : "disabled"}>
+              ${dialog.isPro ? "\u786E\u8BA4\u53D1\u8D77 PRO \u751F\u4EA7\u53D8\u66F4" : "\u786E\u8BA4\u53D1\u8D77\u53D8\u66F4\u6D41\u6C34\u7EBF"}
+            </button>
           </div>
         </div>`;
       break;
@@ -26178,6 +26983,46 @@ function onClick(event) {
     case "execute":
       if (tab?.kind === "query") void runQuery(tab);
       break;
+    case "ccloud-carry-write-sql":
+    case "ccloud-copy-from-query":
+      if (tab?.kind === "query") carryQuerySqlToDbChange(tab);
+      break;
+    case "ccloud-toggle-db-change":
+      if (tab?.kind === "query") {
+        const dc = ensureCCloudDbChangeState(tab, connectionFor(tab));
+        dc.expanded = !dc.expanded;
+        renderPane();
+      }
+      break;
+    case "ccloud-sql-audit":
+      if (tab?.kind === "query") void runCCloudAuditAction(tab);
+      break;
+    case "ccloud-open-submit-confirm":
+      if (tab?.kind === "query") openCCloudDbChangeConfirm(tab);
+      break;
+    case "ccloud-confirm-submit":
+      if (state.dialog?.kind === "ccloud-db-change-confirm") {
+        void submitCCloudDbChangeConfirmed(state.dialog);
+      }
+      break;
+    case "ccloud-list-pipelines":
+      if (tab?.kind === "query") void listCCloudDbChangePipelinesAction(tab);
+      break;
+    case "ccloud-unlock-after-check":
+      if (tab?.kind === "query") {
+        const dc = ensureCCloudDbChangeState(tab, connectionFor(tab));
+        dc.uncertainLocked = false;
+        dc.checkedAfterLock = false;
+        dc.submitResult = null;
+        dc.auditResult = null;
+        renderPane();
+      }
+      break;
+    case "ccloud-open-external": {
+      const url = element.dataset.url ?? "";
+      if (url) openExternalSafe(url);
+      break;
+    }
     case "export":
       if (tab) {
         state.dialog = { kind: "export", tabId: tab.id, format: "csv" };
@@ -26473,6 +27318,31 @@ function onChange(event) {
   const element = event.target;
   if (!(element instanceof HTMLSelectElement) && !(element instanceof HTMLInputElement)) return;
   const act = element.dataset.act;
+  if (act === "ccloud-toggle-dba" && element instanceof HTMLInputElement) {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      const dc = ensureCCloudDbChangeState(query, connectionFor(query));
+      dc.needDbaApproval = element.checked;
+      renderPane();
+    }
+    return;
+  }
+  if (act === "ccloud-toggle-verify" && element instanceof HTMLInputElement) {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      const dc = ensureCCloudDbChangeState(query, connectionFor(query));
+      dc.needVerify = element.checked;
+      renderPane();
+    }
+    return;
+  }
+  if (act === "ccloud-confirm-check" && element instanceof HTMLInputElement) {
+    if (state.dialog?.kind === "ccloud-db-change-confirm") {
+      state.dialog.acknowledged = element.checked;
+      renderDialog();
+    }
+    return;
+  }
   if (act === "set-connection") {
     setConnection(element.value);
     return;
@@ -26481,6 +27351,7 @@ function onChange(event) {
     const query = activeTab();
     if (query?.kind === "query") {
       query.connectionId = element.value;
+      query.dbChange = void 0;
       persistNow();
       void loadQueryTabContext(query);
     }
@@ -26588,7 +27459,33 @@ function onChange(event) {
 }
 function onInput(event) {
   const element = event.target;
+  if (element instanceof HTMLTextAreaElement && element.dataset.act === "ccloud-change-sql") {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      const conn = connectionFor(query);
+      const dc = ensureCCloudDbChangeState(query, conn);
+      dc.sql = element.value;
+      const alertHost = document.getElementById("ccloud-create-index-alert");
+      if (alertHost) {
+        alertHost.innerHTML = containsCreateIndexStatement(dc.sql, ccloudDialectFor(conn)) ? `<div class="ccloud-change-notice warn">${esc(CREATE_INDEX_REMINDER)}</div>` : "";
+      }
+      const eligible = isEligibleDbChangeEngine(conn?.ccloud?.engine ?? conn?.ccloud?.resourceType);
+      const auditBtn = document.querySelector('[data-act="ccloud-sql-audit"]');
+      if (auditBtn) auditBtn.disabled = !eligible || dc.auditing || dc.submitting || !dc.sql.trim();
+      const submitBtn = document.getElementById("ccloud-submit-trigger-btn");
+      if (submitBtn) submitBtn.disabled = !eligible || dc.submitting || dc.uncertainLocked || !dc.sql.trim();
+    }
+    return;
+  }
   if (!(element instanceof HTMLInputElement)) return;
+  if (element.dataset.act === "ccloud-verify-step") {
+    const query = activeTab();
+    if (query?.kind === "query") {
+      const dc = ensureCCloudDbChangeState(query, connectionFor(query));
+      dc.verifyStep = element.value;
+    }
+    return;
+  }
   if (element.classList.contains("cell-input")) {
     element.dataset.touched = "1";
     return;
@@ -26632,6 +27529,16 @@ function onKeyDown(event) {
     renderDialog();
     return;
   }
+  if ((event.key === "Enter" || event.key === " ") && event.target instanceof HTMLElement && event.target.dataset.act === "ccloud-toggle-db-change") {
+    event.preventDefault();
+    const query = activeTab();
+    if (query?.kind === "query") {
+      const dc = ensureCCloudDbChangeState(query, connectionFor(query));
+      dc.expanded = !dc.expanded;
+      renderPane();
+    }
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "t") {
     event.preventDefault();
     newQuery();
@@ -26639,7 +27546,7 @@ function onKeyDown(event) {
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
     const tab2 = activeTab();
-    if (tab2?.selected && tab2.result && !(event.target instanceof HTMLInputElement) && !(event.target instanceof Element && event.target.closest(".cm-editor"))) {
+    if (tab2?.selected && tab2.result && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof Element && event.target.closest(".cm-editor"))) {
       const cell2 = tab2.result.rows[tab2.selected.row]?.[tab2.selected.col];
       if (cell2 !== null && cell2 !== void 0) {
         event.preventDefault();
@@ -26649,7 +27556,7 @@ function onKeyDown(event) {
     return;
   }
   const tab = activeTab();
-  if (!tab || !tab.selected || event.target instanceof HTMLInputElement) return;
+  if (!tab || !tab.selected || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
   if (event.target instanceof Element && event.target.closest(".cm-editor")) return;
   const moves = {
     ArrowUp: [-1, 0],

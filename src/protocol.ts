@@ -1,16 +1,23 @@
 // Shared contract for the DB Studio workbench <-> worker bridge.
 export type Engine = 'mysql' | 'postgres' | 'sqlite' | 'ccloud'
 
-/** CCloud quick-query target resolved from a local repository's `.ccloud.yml`. */
+/** CCloud quick-query & db-change routing metadata (strictly zero credentials). */
 export type CCloudConnectionInfo = {
   repoPath: string
   clusterId: number
   resourceId: number
   psdcloudId?: number
   resourceType: string
+  /** Canonical database engine (e.g. MySQL / PolarDB / Oceanbase / EdgeMySQL / PostgreSQL). */
+  engine?: string
   env?: string
+  isPro?: boolean
   repoName?: string
+  appId?: string
   appName?: string
+  clusterName?: string
+  teamId?: string
+  database?: string
   instanceId?: string
 }
 
@@ -23,12 +30,18 @@ export type CCloudHandoff = {
   clusterId: number
   resourceId: number
   resourceType: CCloudHandoffResourceType
+  engine?: CCloudHandoffResourceType
   database: string
   name?: string
   env?: string
+  isPro?: boolean
   host?: string
   port?: number
+  appId?: string
   appName?: string
+  clusterName?: string
+  teamId?: string
+  psdcloudId?: number
   instanceId?: string
   requestedAt?: number
 }
@@ -121,6 +134,10 @@ export type CCloudResourceCandidate = {
   envSource?: CCloudEnvSource
   /** Cluster name from `.ccloud.yml` clusters, when available. */
   clusterName?: string
+  /** Matched CCloud appId from `.ccloud.yml` apps, when available. */
+  appId?: string
+  /** Matched CCloud appName from `.ccloud.yml` apps, when available. */
+  appName?: string
   /** Team id from the resource entry, used with clusterId to link `.ccloud.yml` apps. */
   teamId?: string
   psdcloudId?: number
@@ -552,6 +569,114 @@ export type SessionHydrateResponse = {
   hydrated: boolean
 }
 
+export type CCloudDbChangeRoutingMeta = {
+  appId: string | null
+  appName: string | null
+  clusterId: number
+  clusterName: string | null
+  env: string
+  isPro: boolean
+  resourceId: number
+  database: string
+  engine: string
+  teamId: string | null
+  psdcloudId: number | null
+  missingFields: string[]
+}
+
+export type CCloudSqlAuditInput = {
+  connectionId?: string | null
+  sql: string
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+}
+
+export type CCloudSqlAuditResult = {
+  ok: boolean
+  passed: boolean | null
+  summary: string
+  warnings: string[]
+  details: string[]
+  localNotices: string[]
+  hasCreateIndexWarning: boolean
+  authRequired?: boolean
+  cliMissing?: boolean
+  routingMeta?: CCloudDbChangeRoutingMeta
+  error?: string | null
+}
+
+export type CCloudDbChangeOutcome =
+  | 'started_confirmed'
+  | 'started_unconfirmed'
+  | 'outcome_unknown'
+  | 'failed'
+
+export type CCloudSubmitDbChangeInput = {
+  connectionId?: string | null
+  sql: string
+  confirmed: boolean
+  needDbaApproval?: boolean
+  needVerify?: boolean
+  verifyStep?: string
+}
+
+export type CCloudSubmitDbChangeResult = {
+  ok: boolean
+  outcome: CCloudDbChangeOutcome
+  psdcloudId: number | null
+  pipelineId: number | null
+  pipelineState: string | null
+  templateCode: string | null
+  pipelineUrl: string | null
+  currentSeq: number | null
+  warning: string | null
+  message: string
+  retryBlocked: boolean
+  authRequired?: boolean
+  cliMissing?: boolean
+  routingMeta?: CCloudDbChangeRoutingMeta
+}
+
+export type CCloudPipelineNodeSummary = {
+  title: string
+  state: string | null
+  processorName: string | null
+  nodeId: number | null
+}
+
+export type CCloudDbChangePipelineItem = {
+  psdcloudId: number
+  pipelineId: number
+  name: string
+  teamId: string | null
+  teamName: string | null
+  templateName: string | null
+  templateCode: string | null
+  state: string
+  currentSeq: number | null
+  currentNode: CCloudPipelineNodeSummary | null
+  updateTime: string | null
+  pipelineUrl: string | null
+  source: 'db-change' | 'summary'
+}
+
+export type CCloudListDbChangePipelinesInput = {
+  connectionId?: string | null
+  pipelineId?: number | null
+  psdcloudId?: number | null
+  size?: number
+}
+
+export type CCloudListDbChangePipelinesResult = {
+  ok: boolean
+  pipelines: CCloudDbChangePipelineItem[]
+  routingMeta?: CCloudDbChangeRoutingMeta
+  authRequired?: boolean
+  cliMissing?: boolean
+  error?: string | null
+}
+
 export type SessionSaveInput = {
   workspaceId?: string
   workbenchKey?: string
@@ -689,6 +814,18 @@ declare module 'orca' {
     'db.ccloud.handoff': {
       input: { handoff: unknown; dbKey?: unknown; workspaceId?: string }
       output: CCloudHandoffResponse
+    }
+    'db.ccloud.sqlAudit': {
+      input: CCloudSqlAuditInput
+      output: CCloudSqlAuditResult
+    }
+    'db.ccloud.submitDbChange': {
+      input: CCloudSubmitDbChangeInput
+      output: CCloudSubmitDbChangeResult
+    }
+    'db.ccloud.listDbChangePipelines': {
+      input: CCloudListDbChangePipelinesInput
+      output: CCloudListDbChangePipelinesResult
     }
     'db.workspace.state': {
       input: { workspaceId?: string; refresh?: boolean } | undefined
