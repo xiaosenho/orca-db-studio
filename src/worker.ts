@@ -17,10 +17,16 @@ import {
   mapCCloudConfig,
   normalizeCCloudEnv,
   readCCloudConfig,
+  resolveCCloudResourceMetadataFromConfig,
   runCCloudCli,
   scanLocalConfigClues,
   selectDefaultCCloudEnv
 } from './ccloud'
+import {
+  runCCloudListDbChangePipelines,
+  runCCloudSqlAudit,
+  runCCloudSubmitDbChange
+} from './ccloud-db-change'
 import { DriverPool, withDriver } from './drivers'
 import type { DriverConfig } from './drivers'
 import type {
@@ -28,12 +34,15 @@ import type {
   CachedTabSnapshot,
   CCloudConfigResponse,
   CCloudHandoffResponse,
+  CCloudListDbChangePipelinesResult,
   CCloudProbeMatch,
   CCloudProbeResponse,
   CCloudProject,
   CCloudRankedResource,
   CCloudRepoConfig,
   CCloudResolveResponse,
+  CCloudSqlAuditResult,
+  CCloudSubmitDbChangeResult,
   ColumnInfo,
   ConnectionInput,
   ConnectionMeta,
@@ -1669,12 +1678,25 @@ export default function activate(orca: OrcaWorkerApi): void {
             && current.resourceType === target.resourceType
         }) : undefined
         if (existing) {
+          const mergedCCloud = target && existing.ccloud
+            ? {
+                ...existing.ccloud,
+                ...(target.appId && !existing.ccloud.appId ? { appId: target.appId } : {}),
+                ...(target.appName && !existing.ccloud.appName ? { appName: target.appName } : {}),
+                ...(target.clusterName && !existing.ccloud.clusterName ? { clusterName: target.clusterName } : {}),
+                ...(target.teamId && !existing.ccloud.teamId ? { teamId: target.teamId } : {}),
+                ...(target.database && !existing.ccloud.database ? { database: target.database } : {}),
+                ...(target.engine && !existing.ccloud.engine ? { engine: target.engine } : {}),
+                ...(target.isPro ? { isPro: true } : {})
+              }
+            : existing.ccloud
           const mergedInput = {
             ...existing,
             name: validated.connection.name,
             ...(validated.connection.group ? { group: validated.connection.group } : existing.group ? { group: existing.group } : {}),
             color: validated.connection.color ?? existing.color,
-            pinned: validated.connection.pinned === true
+            pinned: validated.connection.pinned === true,
+            ...(mergedCCloud ? { ccloud: mergedCCloud } : {})
           }
           const updated = await store.save({ id: existing.id, connection: mergedInput }, randomUUID)
           await store.setActive(updated.id)
@@ -2491,13 +2513,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           && !normDb(item.database)
         )
 
-      const normalizedEnv = handoff.env
-        ? normalizeCCloudEnv(handoff.env)
-        : (existing?.ccloud?.env ? normalizeCCloudEnv(existing.ccloud.env) : 'unknown')
-      const envColor = ccloudEnvColor(normalizedEnv)
-      const envGroup = `CCloud · ${normalizedEnv}`
-      const isProduction = Boolean(existing?.production || normalizedEnv === 'pro')
-
       let repoPath = existing?.ccloud?.repoPath?.trim()
       if (!repoPath) {
         const wsId = workspaceIdFromInput(rawInput)
@@ -2505,6 +2520,45 @@ export default function activate(orca: OrcaWorkerApi): void {
         const match = (wsId ? local.find((row) => row.id === wsId) : undefined) ?? local[0]
         repoPath = match?.path?.trim() || homedir()
       }
+
+      // Smoothly enrich missing non-secret routing metadata (`appId`, `appName`, `clusterName`, `teamId`, `psdcloudId`)
+      // from local `.ccloud.yml` when available (pure-fs, mtime cached, zero CLI spawns).
+      let cfgMeta: ReturnType<typeof resolveCCloudResourceMetadataFromConfig> = {}
+      if (repoPath) {
+        try {
+          const localCfg = await readCCloudConfig(repoPath)
+          if (localCfg) {
+            cfgMeta = resolveCCloudResourceMetadataFromConfig(localCfg, {
+              clusterId: handoff.clusterId,
+              resourceId: handoff.resourceId,
+              ...(handoff.env ? { env: handoff.env } : existing?.ccloud?.env ? { env: existing.ccloud.env } : {}),
+              ...(handoff.teamId ? { teamId: handoff.teamId } : existing?.ccloud?.teamId ? { teamId: existing.ccloud.teamId } : {})
+            })
+          }
+        } catch { /* local .ccloud.yml absent or unreadable */ }
+      }
+
+      const normalizedEnv = handoff.env
+        ? normalizeCCloudEnv(handoff.env)
+        : (existing?.ccloud?.env && existing.ccloud.env !== 'unknown'
+            ? normalizeCCloudEnv(existing.ccloud.env)
+            : (cfgMeta.env ?? 'unknown'))
+      const envColor = ccloudEnvColor(normalizedEnv)
+      const envGroup = `CCloud · ${normalizedEnv}`
+      const isProduction = Boolean(
+        existing?.production ||
+        handoff.isPro === true ||
+        existing?.ccloud?.isPro === true ||
+        cfgMeta.isPro === true ||
+        normalizedEnv === 'pro'
+      )
+
+      const mergedAppId = handoff.appId ?? existing?.ccloud?.appId ?? cfgMeta.appId
+      const mergedAppName = handoff.appName ?? existing?.ccloud?.appName ?? cfgMeta.appName
+      const mergedClusterName = handoff.clusterName ?? existing?.ccloud?.clusterName ?? cfgMeta.clusterName
+      const mergedTeamId = handoff.teamId ?? existing?.ccloud?.teamId ?? cfgMeta.teamId
+      const mergedPsdcloudId = handoff.psdcloudId ?? existing?.ccloud?.psdcloudId ?? cfgMeta.psdcloudId
+      const mergedEngine = handoff.engine ?? handoff.resourceType
 
       const fallbackName = handoff.name
         || (normalizedEnv !== 'unknown' ? `${handoff.database} (${normalizedEnv})` : handoff.database)
@@ -2531,11 +2585,17 @@ export default function activate(orca: OrcaWorkerApi): void {
             repoPath,
             clusterId: handoff.clusterId,
             resourceId: handoff.resourceId,
-            ...(existing.ccloud?.psdcloudId ? { psdcloudId: existing.ccloud.psdcloudId } : {}),
+            ...(mergedPsdcloudId ? { psdcloudId: mergedPsdcloudId } : {}),
             resourceType: handoff.resourceType,
+            engine: mergedEngine,
             env: normalizedEnv,
+            ...(isProduction ? { isPro: true } : {}),
             ...(existing.ccloud?.repoName ? { repoName: existing.ccloud.repoName } : {}),
-            ...(handoff.appName || existing.ccloud?.appName ? { appName: handoff.appName ?? existing.ccloud?.appName } : {}),
+            ...(mergedAppId ? { appId: mergedAppId } : {}),
+            ...(mergedAppName ? { appName: mergedAppName } : {}),
+            ...(mergedClusterName ? { clusterName: mergedClusterName } : {}),
+            ...(mergedTeamId ? { teamId: mergedTeamId } : {}),
+            database: handoff.database,
             ...(handoff.instanceId || existing.ccloud?.instanceId ? { instanceId: handoff.instanceId ?? existing.ccloud?.instanceId } : {})
           }
         }
@@ -2571,9 +2631,16 @@ export default function activate(orca: OrcaWorkerApi): void {
             repoPath,
             clusterId: handoff.clusterId,
             resourceId: handoff.resourceId,
+            ...(mergedPsdcloudId ? { psdcloudId: mergedPsdcloudId } : {}),
             resourceType: handoff.resourceType,
+            engine: mergedEngine,
             env: normalizedEnv,
-            ...(handoff.appName ? { appName: handoff.appName } : {}),
+            ...(isProduction ? { isPro: true } : {}),
+            ...(mergedAppId ? { appId: mergedAppId } : {}),
+            ...(mergedAppName ? { appName: mergedAppName } : {}),
+            ...(mergedClusterName ? { clusterName: mergedClusterName } : {}),
+            ...(mergedTeamId ? { teamId: mergedTeamId } : {}),
+            database: handoff.database,
             ...(handoff.instanceId ? { instanceId: handoff.instanceId } : {})
           }
         }
@@ -2610,6 +2677,127 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     } catch (error) {
       return { ok: false, error: sanitizeErrorMessage(error) }
+    }
+  })
+
+  // --- CCloud Database Change Pipeline RPCs (CCloud-only; strictly reject non-CCloud connections) ---
+
+  orca.panels.handle('db.ccloud.sqlAudit', async (rawInput, context): Promise<CCloudSqlAuditResult> => {
+    await migration
+    try {
+      const resolved = await resolveConfig(store, rawInput?.connectionId)
+      if (resolved.meta.engine !== 'ccloud' || !resolved.meta.ccloud) {
+        return {
+          ok: false,
+          passed: null,
+          summary: '非 CCloud 连接已拒绝',
+          warnings: [],
+          details: [],
+          localNotices: [],
+          hasCreateIndexWarning: false,
+          error: '仅 CCloud 来源数据库连接支持数据库变更流水线预审。'
+        }
+      }
+      return await runCCloudSqlAudit({
+        meta: resolved.meta,
+        sql: typeof rawInput?.sql === 'string' ? rawInput.sql : '',
+        ...(rawInput?.needDbaApproval === true ? { needDbaApproval: true } : {}),
+        ...(rawInput?.needVerify === true
+          ? {
+              needVerify: true,
+              ...(typeof rawInput.verifyStep === 'string' ? { verifyStep: rawInput.verifyStep } : {})
+            }
+          : {}),
+        signal: context.signal
+      })
+    } catch (error) {
+      const msg = sanitizeErrorMessage(error)
+      return {
+        ok: false,
+        passed: null,
+        summary: 'SQL 预审失败',
+        warnings: [msg],
+        details: [],
+        localNotices: [],
+        hasCreateIndexWarning: false,
+        error: msg
+      }
+    }
+  })
+
+  orca.panels.handle('db.ccloud.submitDbChange', async (rawInput, context): Promise<CCloudSubmitDbChangeResult> => {
+    await migration
+    try {
+      const resolved = await resolveConfig(store, rawInput?.connectionId)
+      if (resolved.meta.engine !== 'ccloud' || !resolved.meta.ccloud) {
+        return {
+          ok: false,
+          outcome: 'failed',
+          psdcloudId: null,
+          pipelineId: null,
+          pipelineState: null,
+          templateCode: null,
+          pipelineUrl: null,
+          currentSeq: null,
+          warning: null,
+          message: '仅 CCloud 来源数据库连接支持发起数据库变更流水线。',
+          retryBlocked: false
+        }
+      }
+      return await runCCloudSubmitDbChange({
+        meta: resolved.meta,
+        sql: typeof rawInput?.sql === 'string' ? rawInput.sql : '',
+        confirmed: rawInput?.confirmed === true,
+        ...(rawInput?.needDbaApproval === true ? { needDbaApproval: true } : {}),
+        ...(rawInput?.needVerify === true
+          ? {
+              needVerify: true,
+              ...(typeof rawInput.verifyStep === 'string' ? { verifyStep: rawInput.verifyStep } : {})
+            }
+          : {}),
+        signal: context.signal
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        outcome: 'failed',
+        psdcloudId: null,
+        pipelineId: null,
+        pipelineState: null,
+        templateCode: null,
+        pipelineUrl: null,
+        currentSeq: null,
+        warning: null,
+        message: sanitizeErrorMessage(error),
+        retryBlocked: false
+      }
+    }
+  })
+
+  orca.panels.handle('db.ccloud.listDbChangePipelines', async (rawInput, context): Promise<CCloudListDbChangePipelinesResult> => {
+    await migration
+    try {
+      const resolved = await resolveConfig(store, rawInput?.connectionId)
+      if (resolved.meta.engine !== 'ccloud' || !resolved.meta.ccloud) {
+        return {
+          ok: false,
+          pipelines: [],
+          error: '仅 CCloud 来源数据库连接支持查询数据库变更流水线。'
+        }
+      }
+      return await runCCloudListDbChangePipelines({
+        meta: resolved.meta,
+        pipelineId: typeof rawInput?.pipelineId === 'number' ? rawInput.pipelineId : null,
+        psdcloudId: typeof rawInput?.psdcloudId === 'number' ? rawInput.psdcloudId : null,
+        size: typeof rawInput?.size === 'number' ? rawInput.size : undefined,
+        signal: context.signal
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        pipelines: [],
+        error: sanitizeErrorMessage(error)
+      }
     }
   })
 

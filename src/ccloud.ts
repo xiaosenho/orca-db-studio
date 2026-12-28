@@ -661,6 +661,99 @@ function envSortOrder(env: string): number {
   return idx < 0 ? 50 : idx
 }
 
+/** Selects the best matching CCloud app from `.ccloud.yml` for a given resource (non-secret metadata only). */
+function matchAppForResource(
+  config: CCloudRepoConfig,
+  clusterId: number,
+  env: string,
+  teamId?: string
+): { appId?: string; appName?: string } {
+  const apps = (config.apps ?? []).filter((app: CCloudApp) => Number(app.clusterId) === clusterId)
+  if (!apps.length) return {}
+  const teamMatched = teamId ? apps.filter((app) => String(app.teamId ?? '') === String(teamId)) : []
+  const pool = teamMatched.length ? teamMatched : apps
+  const envMatched = env && env !== 'unknown'
+    ? pool.filter((app) => normalizeCCloudEnv(app.envType ?? app.envName ?? app.displayName ?? '') === env)
+    : []
+  const picked = envMatched[0] ?? pool[0]
+  if (!picked) return {}
+  const appId = typeof picked.appId === 'string' && picked.appId.trim() ? picked.appId.trim() : undefined
+  const appName = typeof picked.appName === 'string' && picked.appName.trim() ? picked.appName.trim() : undefined
+  return { ...(appId ? { appId } : {}), ...(appName ? { appName } : {}) }
+}
+
+/** Resolves non-secret routing metadata for a `(clusterId, resourceId)` pair from a local `.ccloud.yml`. */
+export function resolveCCloudResourceMetadataFromConfig(
+  config: CCloudRepoConfig,
+  target: { clusterId: number; resourceId: number; env?: string; teamId?: string }
+): {
+  appId?: string
+  appName?: string
+  clusterName?: string
+  teamId?: string
+  env?: string
+  isPro?: boolean
+  database?: string
+  engine?: string
+  psdcloudId?: number
+} {
+  const cluster = (config.clusters ?? []).find((item: CCloudCluster) => Number(item.id) === target.clusterId)
+  const clusterName = typeof cluster?.name === 'string' && cluster.name.trim() ? cluster.name.trim() : undefined
+
+  let matchedResource: CCloudConfigResource | undefined
+  let matchedGroupType: string | undefined
+  if (config.resources && typeof config.resources === 'object') {
+    for (const [groupName, list] of Object.entries(config.resources)) {
+      if (!Array.isArray(list)) continue
+      const hit = list.find((res) =>
+        Number(res.clusterId) === target.clusterId && Number(res.resourceId) === target.resourceId
+      )
+      if (hit) {
+        matchedResource = hit
+        matchedGroupType = groupName
+        break
+      }
+    }
+  }
+
+  let env = target.env && target.env !== 'unknown' ? normalizeCCloudEnv(target.env) : undefined
+  let isPro = env === 'pro'
+  let resolvedClusterName = clusterName
+  if (matchedResource) {
+    const inferred = inferCCloudResourceEnv(config, matchedResource)
+    if (!env && inferred.env !== 'unknown') env = inferred.env
+    isPro = isPro || inferred.production
+    if (!resolvedClusterName && inferred.clusterName) resolvedClusterName = inferred.clusterName
+  } else if (!env) {
+    const byCluster = deriveCCloudEnv(config, target.clusterId, target.teamId)
+    if (byCluster.env !== 'unknown') env = byCluster.env
+    isPro = isPro || byCluster.production
+    if (!resolvedClusterName && byCluster.clusterName) resolvedClusterName = byCluster.clusterName
+  }
+
+  const teamId = (matchedResource?.teamId ? String(matchedResource.teamId).trim() : undefined) || target.teamId
+  const appMatch = matchAppForResource(config, target.clusterId, env ?? 'unknown', teamId)
+  const database = (typeof matchedResource?.identity === 'string' && matchedResource.identity.trim())
+    || (typeof matchedResource?.name === 'string' && matchedResource.name.trim())
+    || undefined
+  const engine = (typeof matchedResource?.resourceType === 'string' && matchedResource.resourceType.trim())
+    || (matchedGroupType && CCLOUD_SQL_TYPES.has(matchedGroupType) ? matchedGroupType : undefined)
+  const psdcloudNum = Number(matchedResource?.psdcloudId)
+  const psdcloudId = Number.isInteger(psdcloudNum) && psdcloudNum > 0 ? psdcloudNum : undefined
+
+  return {
+    ...(appMatch.appId ? { appId: appMatch.appId } : {}),
+    ...(appMatch.appName ? { appName: appMatch.appName } : {}),
+    ...(resolvedClusterName ? { clusterName: resolvedClusterName } : {}),
+    ...(teamId ? { teamId } : {}),
+    ...(env ? { env } : {}),
+    ...(isPro ? { isPro: true } : {}),
+    ...(database ? { database } : {}),
+    ...(engine ? { engine } : {}),
+    ...(psdcloudId !== undefined ? { psdcloudId } : {})
+  }
+}
+
 /** Extracts read-only SQL-capable candidates from a repo's `.ccloud.yml`. */
 export function mapCCloudConfig(
   config: CCloudRepoConfig,
@@ -686,6 +779,8 @@ export function mapCCloudConfig(
       if (seen.has(key)) continue
       seen.add(key)
       const { env, envSource, clusterName, production } = inferCCloudResourceEnv(config, resource)
+      const teamId = resource.teamId ? String(resource.teamId) : undefined
+      const appMatch = matchAppForResource(config, clusterId, env, teamId)
       const name = String(resource.name ?? resource.identity ?? `resource-${resourceId}`)
       candidates.push({
         clusterId,
@@ -698,11 +793,13 @@ export function mapCCloudConfig(
         env,
         envSource,
         ...(clusterName ? { clusterName } : {}),
+        ...(appMatch.appId ? { appId: appMatch.appId } : {}),
+        ...(appMatch.appName ? { appName: appMatch.appName } : {}),
         ...(psdcloudId !== undefined ? { psdcloudId } : {}),
         production,
         ...(resource.identity ? { identity: String(resource.identity) } : {}),
         ...(resource.desc ? { desc: String(resource.desc) } : {}),
-        ...(resource.teamId ? { teamId: String(resource.teamId) } : {}),
+        ...(teamId ? { teamId } : {}),
         repoName,
         repoPath
       })

@@ -45,7 +45,8 @@ export function validateCCloudInfo(raw: unknown): { ok: true; ccloud: CCloudConn
   if (!raw || typeof raw !== 'object') return { ok: false, error: 'CCloud target information is required.' }
   const v = raw as Record<string, unknown>
   const repoPath = cleanString(v.repoPath, 1024)
-  const resourceType = cleanString(v.resourceType, 64)
+  const resourceType = cleanStringNoNull(v.resourceType, 64) ?? cleanStringNoNull(v.engine, 64)
+  const engine = cleanStringNoNull(v.engine, 64) ?? resourceType
   const clusterId = Number(v.clusterId)
   const resourceId = Number(v.resourceId)
   if (!repoPath || repoPath.includes('\0')) return { ok: false, error: 'CCloud repository path is required.' }
@@ -56,6 +57,18 @@ export function validateCCloudInfo(raw: unknown): { ok: true; ccloud: CCloudConn
   if (psdcloudId !== undefined && (!Number.isInteger(psdcloudId) || psdcloudId < 1)) {
     return { ok: false, error: 'Invalid CCloud psdcloudId.' }
   }
+  const envRaw = cleanStringNoNull(v.env, 32)
+  const env = envRaw ? normalizeCCloudEnvName(envRaw) : undefined
+  const isPro = typeof v.isPro === 'boolean'
+    ? v.isPro
+    : (env === 'pro' ? true : undefined)
+  const repoName = cleanStringNoNull(v.repoName, 120)
+  const appId = cleanStringNoNull(v.appId, 128)
+  const appName = cleanStringNoNull(v.appName, 120)
+  const clusterName = cleanStringNoNull(v.clusterName, 120)
+  const teamId = cleanStringNoNull(v.teamId, 120)
+  const database = cleanStringNoNull(v.database, 128)
+  const instanceId = cleanStringNoNull(v.instanceId, 120)
   return {
     ok: true,
     ccloud: {
@@ -64,10 +77,16 @@ export function validateCCloudInfo(raw: unknown): { ok: true; ccloud: CCloudConn
       resourceId,
       ...(psdcloudId !== undefined ? { psdcloudId } : {}),
       resourceType,
-      ...(cleanString(v.env, 32) ? { env: cleanString(v.env, 32) } : {}),
-      ...(cleanString(v.repoName, 120) ? { repoName: cleanString(v.repoName, 120) } : {}),
-      ...(cleanString(v.appName, 120) ? { appName: cleanString(v.appName, 120) } : {}),
-      ...(cleanString(v.instanceId, 120) ? { instanceId: cleanString(v.instanceId, 120) } : {})
+      ...(engine ? { engine } : {}),
+      ...(env ? { env } : {}),
+      ...(isPro !== undefined ? { isPro } : {}),
+      ...(repoName ? { repoName } : {}),
+      ...(appId ? { appId } : {}),
+      ...(appName ? { appName } : {}),
+      ...(clusterName ? { clusterName } : {}),
+      ...(teamId ? { teamId } : {}),
+      ...(database ? { database } : {}),
+      ...(instanceId ? { instanceId } : {})
     }
   }
 }
@@ -119,7 +138,8 @@ export function validateCCloudHandoff(
   if (typeof v.resourceId !== 'number' || !Number.isSafeInteger(v.resourceId) || v.resourceId <= 0) {
     return { ok: false, error: '无效的 CCloud resourceId（需为正整数）。' }
   }
-  if (typeof v.resourceType !== 'string' || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.resourceType)) {
+  const rawType = typeof v.resourceType === 'string' ? v.resourceType : (typeof v.engine === 'string' ? v.engine : '')
+  if (!rawType || !CCLOUD_HANDOFF_SQL_TYPE_SET.has(rawType)) {
     return { ok: false, error: '不支持的 CCloud 资源类型（仅支持 MySQL/PolarDB/Oceanbase/EdgeMySQL/PostgreSQL）。' }
   }
   const database = cleanStringNoNull(v.database, 128)
@@ -129,14 +149,24 @@ export function validateCCloudHandoff(
 
   const name = cleanStringNoNull(v.name, 80)
   const env = cleanStringNoNull(v.env, 32)
+  const isPro = typeof v.isPro === 'boolean' ? v.isPro : undefined
   const host = cleanStringNoNull(v.host, 255)
   const port = typeof v.port === 'number' && Number.isInteger(v.port) && v.port >= 1 && v.port <= 65535
     ? v.port
     : undefined
+  const appId = cleanStringNoNull(v.appId, 128)
   const appName = cleanStringNoNull(v.appName, 120)
+  const clusterName = cleanStringNoNull(v.clusterName, 120)
+  const teamId = cleanStringNoNull(v.teamId, 120)
+  const psdcloudId = typeof v.psdcloudId === 'number' && Number.isSafeInteger(v.psdcloudId) && v.psdcloudId > 0
+    ? v.psdcloudId
+    : undefined
   const instanceId = cleanStringNoNull(v.instanceId, 120)
   const requestedAt = typeof v.requestedAt === 'number' && Number.isFinite(v.requestedAt) && v.requestedAt > 0
     ? v.requestedAt
+    : undefined
+  const engine = typeof v.engine === 'string' && CCLOUD_HANDOFF_SQL_TYPE_SET.has(v.engine)
+    ? (v.engine as CCloudHandoffResourceType)
     : undefined
 
   return {
@@ -146,13 +176,19 @@ export function validateCCloudHandoff(
       source: 'ccloud-hub',
       clusterId: v.clusterId,
       resourceId: v.resourceId,
-      resourceType: v.resourceType as CCloudHandoffResourceType,
+      resourceType: rawType as CCloudHandoffResourceType,
+      ...(engine ? { engine } : {}),
       database,
       ...(name ? { name } : {}),
       ...(env ? { env } : {}),
+      ...(isPro !== undefined ? { isPro } : {}),
       ...(host ? { host } : {}),
       ...(port !== undefined ? { port } : {}),
+      ...(appId ? { appId } : {}),
       ...(appName ? { appName } : {}),
+      ...(clusterName ? { clusterName } : {}),
+      ...(teamId ? { teamId } : {}),
+      ...(psdcloudId !== undefined ? { psdcloudId } : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(requestedAt !== undefined ? { requestedAt } : {})
     }
@@ -207,7 +243,7 @@ export function validateConnectionInput(
   // CCloud quick query is always strictly read-only and never stores DB credentials.
   const readOnly = engine === 'ccloud' ? true : input.readOnly === true
   const pinned = input.pinned === true
-  const production = input.production === true
+  let production = input.production === true
 
   let host: string | undefined
   let port: number | undefined
@@ -219,9 +255,16 @@ export function validateConnectionInput(
   if (engine === 'ccloud') {
     const validated = validateCCloudInfo(input.ccloud)
     if (!validated.ok) return validated
-    ccloud = validated.ccloud
     host = cleanString(input.host, 255)
-    database = cleanString(input.database, 128)
+    database = cleanString(input.database, 128) ?? validated.ccloud.database
+    const isPro = validated.ccloud.isPro === true || production || normalizeCCloudEnvName(validated.ccloud.env) === 'pro'
+    if (isPro) production = true
+    ccloud = {
+      ...validated.ccloud,
+      ...(database ? { database } : {}),
+      ...(validated.ccloud.engine ? {} : { engine: validated.ccloud.resourceType }),
+      ...(isPro ? { isPro: true } : {})
+    }
     if (input.port !== undefined && input.port !== null && input.port !== '') {
       const portValue = Number(input.port)
       if (Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535) {
