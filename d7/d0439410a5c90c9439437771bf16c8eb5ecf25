@@ -1,0 +1,43 @@
+orca-plugin.json
+  7527f22e38466038 5
+dist/web/app.css
+  7527f22e38466038 600,611,616-617,696
+dist/web/app.js
+  7527f22e38466038 25979,26097
+src/web/app.ts
+  7527f22e38466038 3013,3149
+src/web/styles.css
+  7527f22e38466038 259,264,268,299
+package.json
+  7527f22e38466038 3
+src/perf-ux.test.ts
+  7527f22e38466038 1098-1133
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.9",
+  "base_commit_sha": "d7d0439410a5c90c9439437771bf16c8eb5ecf25",
+  "prompts": {
+    "7527f22e38466038": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "fcf9198b-83da-4327-af31-2eb1646dbf49",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "zhouxiaojie <zhouxiaojie@cvte.com>",
+      "messages": [],
+      "total_additions": 51,
+      "total_deletions": 10,
+      "accepted_lines": 51,
+      "overriden_lines": 0,
+      "messages_url": "https://gitai.cvte.com/cas/c903fe2a6365cde5b414b5d9978e1a03d89bc227e32a5b31e49c69f54f1da10b",
+      "token_usage": {
+        "input_tokens": 23689,
+        "output_tokens": 15465,
+        "cache_read_tokens": 949463,
+        "cache_creation_tokens": null,
+        "total_cost": null
+      }
+    }
+  }
+}
