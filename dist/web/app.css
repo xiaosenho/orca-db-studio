@@ -597,6 +597,7 @@ button:disabled {
   opacity: 0;
   pointer-events: none;
   width: 0;
+  flex-basis: 0;
   padding: 0;
   border-width: 0;
   overflow: hidden;
@@ -607,10 +608,13 @@ button:disabled {
   opacity: 1;
   pointer-events: auto;
   width: 18px;
+  flex-basis: 18px;
 }
 .tree-row:hover .row-actions .row-btn.wb-open-btn,
 .tree-row:focus-within .row-actions .row-btn.wb-open-btn {
   width: auto;
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding: 0 5px;
   border: 1px solid var(--orca-border);
 }
@@ -689,6 +693,7 @@ button:disabled {
 .table-row .ddl-btn {
   width: auto;
   flex: 0 0 auto;
+  white-space: nowrap;
   padding: 0 5px;
   font-size: var(--db-font-sm);
   border: 1px solid var(--orca-border);

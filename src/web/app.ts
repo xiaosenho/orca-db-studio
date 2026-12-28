@@ -3010,7 +3010,7 @@ function renderSchemaNode(connection: ConnectionMeta, connSchema: ConnSchemaStat
   const pinKey = `${connection.id}:${schema}`
   const pinned = state.pinnedDatabases.has(pinKey)
   const openDbButton = IS_NAVIGATOR
-    ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="打开该数据库的独立工作台页面">工作台</button>`
+    ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="打开该数据库的独立工作台页面" aria-label="打开该数据库的独立工作台页面">工作台</button>`
     : ''
   const pinButton = `<button class="row-btn pin-btn ${pinned ? 'pinned always-visible' : ''}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? '取消置顶数据库' : '置顶数据库'}">${treeIcon('pin')}</button>`
   if (!active) {
@@ -3146,7 +3146,7 @@ function renderConnection(connection: ConnectionMeta, term: string, groupName = 
         <span class="node-label">${esc(connection.name)}</span>
         ${indicator.html}
         <span class="row-actions ${connection.pinned ? 'has-pinned' : ''}">
-          ${IS_NAVIGATOR && isSingleDbMeta(connection) ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(connSchema.activeSchema || connection.database || '')}" title="打开该数据库的独立工作台页面">工作台</button>` : ''}
+          ${IS_NAVIGATOR && isSingleDbMeta(connection) ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(connSchema.activeSchema || connection.database || '')}" title="打开该数据库的独立工作台页面" aria-label="打开该数据库的独立工作台页面">工作台</button>` : ''}
           <button class="row-btn pin-star ${connection.pinned ? 'pinned always-visible' : ''}" data-act="toggle-pin" data-id="${attr(connection.id)}" title="${connection.pinned ? '取消置顶' : '置顶连接'}">${connection.pinned ? '★' : '☆'}</button>
           ${connection.engine === 'ccloud' ? '' : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="编辑连接">✎</button>`}
           <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="从列表移除连接">×</button>

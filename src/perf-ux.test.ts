@@ -1095,3 +1095,39 @@ process.stdout.write(JSON.stringify({ resource: 'resource', action: 'query', dat
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Sidebar workbench open button (.wb-open-btn) expands cleanly without flex-basis clipping and includes aria-label', () => {
+  const cssFiles = [
+    path.join(process.cwd(), 'src', 'web', 'styles.css'),
+    path.join(process.cwd(), 'dist', 'web', 'app.css')
+  ]
+  for (const cssFile of cssFiles) {
+    const css = readFileSync(cssFile, 'utf8')
+    assert.match(
+      css,
+      /\.row-actions\s+\.row-btn:not\(\.always-visible\)\s*\{[^}]*width:\s*0;[^}]*flex-basis:\s*0;/,
+      `${path.basename(cssFile)} hidden row-btn rule must collapse flex-basis to 0`
+    )
+    assert.match(
+      css,
+      /\.tree-row:hover\s+\.row-actions\s+\.row-btn,\s*\.tree-row:focus-within\s+\.row-actions\s+\.row-btn\s*\{[^}]*width:\s*18px;[^}]*flex-basis:\s*18px;/,
+      `${path.basename(cssFile)} hovered/focused icon row-btn rule must restore flex-basis to 18px`
+    )
+    assert.match(
+      css,
+      /\.tree-row:hover\s+\.row-actions\s+\.row-btn\.wb-open-btn,\s*\.tree-row:focus-within\s+\.row-actions\s+\.row-btn\.wb-open-btn\s*\{[^}]*width:\s*auto;[^}]*flex:\s*0\s+0\s+auto;[^}]*white-space:\s*nowrap;/,
+      `${path.basename(cssFile)} expanded .wb-open-btn rule must set width: auto, flex: 0 0 auto, and white-space: nowrap`
+    )
+    assert.match(
+      css,
+      /\.table-row\s+\.ddl-btn\s*\{[^}]*width:\s*auto;[^}]*flex:\s*0\s+0\s+auto;[^}]*white-space:\s*nowrap;/,
+      `${path.basename(cssFile)} .ddl-btn rule must keep width: auto, flex: 0 0 auto, and white-space: nowrap`
+    )
+  }
+
+  const appSrc = readFileSync(path.join(process.cwd(), 'src', 'web', 'app.ts'), 'utf8')
+  const wbBtnMatches = appSrc.match(
+    /<button class="row-btn wb-open-btn"[^>]*title="打开该数据库的独立工作台页面"[^>]*aria-label="打开该数据库的独立工作台页面">工作台<\/button>/g
+  ) ?? []
+  assert.equal(wbBtnMatches.length, 2, 'both database and single-db connection rows must render .wb-open-btn with aria-label')
+})

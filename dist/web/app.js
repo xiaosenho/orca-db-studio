@@ -25976,7 +25976,7 @@ function renderSchemaNode(connection, connSchema, schema, term) {
   const schemaOpen = state.expanded.has(schemaKey);
   const pinKey = `${connection.id}:${schema}`;
   const pinned = state.pinnedDatabases.has(pinKey);
-  const openDbButton = IS_NAVIGATOR ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762">\u5DE5\u4F5C\u53F0</button>` : "";
+  const openDbButton = IS_NAVIGATOR ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762" aria-label="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762">\u5DE5\u4F5C\u53F0</button>` : "";
   const pinButton = `<button class="row-btn pin-btn ${pinned ? "pinned always-visible" : ""}" data-act="toggle-db-pin" data-connection="${attr(connection.id)}" data-schema="${attr(schema)}" title="${pinned ? "\u53D6\u6D88\u7F6E\u9876\u6570\u636E\u5E93" : "\u7F6E\u9876\u6570\u636E\u5E93"}">${treeIcon("pin")}</button>`;
   if (!active) {
     if (term && !schema.toLowerCase().includes(term)) return "";
@@ -26094,7 +26094,7 @@ function renderConnection(connection, term, groupName = "") {
         <span class="node-label">${esc(connection.name)}</span>
         ${indicator.html}
         <span class="row-actions ${connection.pinned ? "has-pinned" : ""}">
-          ${IS_NAVIGATOR && isSingleDbMeta(connection) ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(connSchema.activeSchema || connection.database || "")}" title="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762">\u5DE5\u4F5C\u53F0</button>` : ""}
+          ${IS_NAVIGATOR && isSingleDbMeta(connection) ? `<button class="row-btn wb-open-btn" data-act="open-database" data-connection="${attr(connection.id)}" data-schema="${attr(connSchema.activeSchema || connection.database || "")}" title="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762" aria-label="\u6253\u5F00\u8BE5\u6570\u636E\u5E93\u7684\u72EC\u7ACB\u5DE5\u4F5C\u53F0\u9875\u9762">\u5DE5\u4F5C\u53F0</button>` : ""}
           <button class="row-btn pin-star ${connection.pinned ? "pinned always-visible" : ""}" data-act="toggle-pin" data-id="${attr(connection.id)}" title="${connection.pinned ? "\u53D6\u6D88\u7F6E\u9876" : "\u7F6E\u9876\u8FDE\u63A5"}">${connection.pinned ? "\u2605" : "\u2606"}</button>
           ${connection.engine === "ccloud" ? "" : `<button class="row-btn" data-act="edit-connection" data-id="${attr(connection.id)}" title="\u7F16\u8F91\u8FDE\u63A5">\u270E</button>`}
           <button class="row-btn danger-btn" data-act="remove-connection" data-id="${attr(connection.id)}" title="\u4ECE\u5217\u8868\u79FB\u9664\u8FDE\u63A5">\xD7</button>
